@@ -523,7 +523,8 @@ export function AdminDashboard({
             <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-[460px] overflow-y-auto">
               {filteredUsers.map((u) => {
                 const online = onlineUserIds.includes(u.id);
-                const canDelete = !u.isAdmin && u.id !== currentUser.id && u.id !== 'lycee_de_ruhango';
+                const isOfficial = Boolean(u.isAdmin || u.id === currentUser.id);
+                const canDelete = !isOfficial;
                 const confirming = confirmDeleteUserId === u.id;
                 const deleting = deletingUserId === u.id;
                 return (
@@ -535,9 +536,9 @@ export function AdminDashboard({
                           <div className="text-sm font-semibold text-slate-900 dark:text-white flex items-center gap-1 truncate">
                             <span className="truncate">{u.name}</span>
                             {u.verified && <VerifiedBadge className="w-3.5 h-3.5" />}
-                            {u.isAdmin && (
+                            {isOfficial && (
                               <span className="ml-1 px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/60 text-[#0066FF] dark:text-[#60A5FA] text-[10px] font-bold">
-                                Admin
+                                Official Admin
                               </span>
                             )}
                           </div>
@@ -549,17 +550,23 @@ export function AdminDashboard({
                         </div>
                       </div>
                       <div className="flex items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => onToggleUserVerified(u.id)}
-                          className={`px-3 py-1.5 rounded-xl text-xs font-semibold tap-bounce ${
-                            u.verified
-                              ? 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-red-50 hover:text-red-600'
-                              : 'bg-[#0066FF] hover:bg-[#1D4ED8] text-white'
-                          }`}
-                        >
-                          {u.verified ? 'Revoke Badge' : 'Give Verified'}
-                        </button>
+                        {isOfficial ? (
+                          <span className="px-3 py-1.5 rounded-xl text-xs font-semibold bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400">
+                            Verified Official
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => onToggleUserVerified(u.id)}
+                            className={`px-3 py-1.5 rounded-xl text-xs font-semibold tap-bounce ${
+                              u.verified
+                                ? 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-red-50 hover:text-red-600'
+                                : 'bg-[#0066FF] hover:bg-[#1D4ED8] text-white'
+                            }`}
+                          >
+                            {u.verified ? 'Revoke Badge' : 'Give Verified'}
+                          </button>
+                        )}
                         {canDelete && (
                           <button
                             type="button"

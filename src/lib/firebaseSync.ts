@@ -1,4 +1,6 @@
 import {
+  arrayRemove,
+  arrayUnion,
   collection,
   deleteDoc,
   doc,
@@ -226,7 +228,9 @@ function mapPublicProfile(id: string, data: Record<string, unknown>): UserProfil
       : [],
     verified: Boolean(data.verified),
     lastActive: toIntMs(data.lastActiveMs),
-    isAdmin: String(data.username || '').toLowerCase() === 'ikirezi_admin',
+    isAdmin: ['lycee_de_ruhango', 'ikirezi_admin'].includes(
+      String(data.username || '').toLowerCase()
+    ),
   };
 }
 
@@ -591,12 +595,24 @@ export function subscribeAllMessagesForAdmin(
 export async function syncPublicProfileToFirestore(user: UserProfile): Promise<void> {
   const fbUser = auth.currentUser;
   if (!fbUser || !fbUser.emailVerified || fbUser.uid !== user.id) return;
+  const admin = isAdminEmail(fbUser.email);
   const docRef = doc(db, 'publicProfiles', user.id);
-  const avatarUrl = safeMediaField(user.avatar);
-  const coverPhotoUrl = safeMediaField(user.coverPhoto);
-  const safeName = (user.name || 'Student').trim().slice(0, 80) || 'Student';
-  const safeUsername = safeIdToken(user.username || 'student', 'student');
-  const safeBio = (user.bio || '').slice(0, 240);
+  const avatarUrl = safeMediaField(
+    user.avatar || (admin ? '/src/assets/images/lycee_avatar_1798283253012.jpg' : '')
+  );
+  const coverPhotoUrl = safeMediaField(
+    user.coverPhoto || (admin ? '/src/assets/images/campus_banner_1798283255009.jpg' : '')
+  );
+  const safeName = admin
+    ? 'Lycée de Ruhango'
+    : (user.name || 'Student').trim().slice(0, 80) || 'Student';
+  const safeUsername = admin
+    ? 'lycee_de_ruhango'
+    : safeIdToken(user.username || 'student', 'student');
+  const safeBio = (
+    user.bio ||
+    (admin ? 'Official verified account of Lycée de Ruhango — Ikirezi App.' : '')
+  ).slice(0, 240);
   const safeCombo = (user.combination || '').slice(0, 60);
   const safeAge =
     typeof user.age === 'number' && Number.isInteger(user.age) && user.age >= 10 && user.age <= 99
@@ -616,13 +632,13 @@ export async function syncPublicProfileToFirestore(user: UserProfile): Promise<v
       coverPhotoUrl,
       followers: (user.followers || []).slice(0, 500),
       following: (user.following || []).slice(0, 500),
-      verified: isAdminEmail(fbUser.email),
+      verified: admin,
       lastActiveMs: Math.round(Date.now()),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
   } else {
-    await updateDoc(docRef, {
+    const patch: Record<string, unknown> = {
       name: safeName,
       username: safeUsername,
       bio: safeBio,
@@ -632,7 +648,11 @@ export async function syncPublicProfileToFirestore(user: UserProfile): Promise<v
       coverPhotoUrl,
       lastActiveMs: Math.round(Date.now()),
       updatedAt: serverTimestamp(),
-    });
+    };
+    if (admin) {
+      patch.verified = true;
+    }
+    await updateDoc(docRef, patch);
   }
 }
 
@@ -652,22 +672,40 @@ export async function touchUserLastActive(uid: string): Promise<void> {
 export async function updateFollowRelationInFirestore(
   meId: string,
   targetId: string,
-  myFollowing: string[],
-  targetFollowers: string[]
+  willFollow: boolean
 ): Promise<void> {
   if (!canWriteFirestore() || auth.currentUser?.uid !== meId) {
     throw new Error('Verify your email to follow classmates.');
   }
-  await Promise.all([
-    updateDoc(doc(db, 'publicProfiles', meId), {
-      following: myFollowing.slice(0, 500),
+  const meRef = doc(db, 'publicProfiles', meId);
+  const targetRef = doc(db, 'publicProfiles', targetId);
+
+  const [meSnap, targetSnap] = await Promise.all([getDoc(meRef), getDoc(targetRef)]);
+  if (!meSnap.exists()) {
+    throw new Error('Your online profile is still syncing. Try again in a moment.');
+  }
+  if (!targetSnap.exists()) {
+    throw new Error('This account is not available online yet.');
+  }
+
+  await updateDoc(meRef, {
+    following: willFollow ? arrayUnion(targetId) : arrayRemove(targetId),
+    updatedAt: serverTimestamp(),
+  });
+
+  try {
+    await updateDoc(targetRef, {
+      followers: willFollow ? arrayUnion(meId) : arrayRemove(meId),
       updatedAt: serverTimestamp(),
-    }),
-    updateDoc(doc(db, 'publicProfiles', targetId), {
-      followers: targetFollowers.slice(0, 500),
+    });
+  } catch (err) {
+    // Revert my following list if target followers update fails
+    await updateDoc(meRef, {
+      following: willFollow ? arrayRemove(targetId) : arrayUnion(targetId),
       updatedAt: serverTimestamp(),
-    }),
-  ]);
+    }).catch(() => {});
+    throw err;
+  }
 }
 
 // ---------- Post Writes ----------
@@ -1092,6 +1130,61 @@ export async function deleteUserAccountFromFirestore(
   }
 
   return result;
+}
+
+/**
+ * Deletes any old/duplicate Lycée de Ruhango or legacy admin accounts so ONLY
+ * the current admin account (kwitondaapacifique@gmail.com) represents Lycée de Ruhango.
+ */
+export async function cleanupDuplicateLyceeAccounts(adminUid: string): Promise<number> {
+  if (!canWriteFirestore() || !isAdminEmail(auth.currentUser?.email)) {
+    return 0;
+  }
+  let removed = 0;
+  try {
+    const snap = await getDocs(query(collection(db, 'publicProfiles'), limit(200)));
+    const duplicates: string[] = [];
+    snap.docs.forEach((d) => {
+      if (d.id === adminUid) return;
+      const data = d.data();
+      const uname = String(data.username || '').trim().toLowerCase();
+      const name = String(data.name || '').trim().toLowerCase();
+      const isOldLycee =
+        d.id === 'lycee_de_ruhango' ||
+        uname === 'lycee_de_ruhango' ||
+        uname === 'ikirezi_admin' ||
+        name === 'lycée de ruhango' ||
+        name === 'lycee de ruhango' ||
+        name === 'ikirezi admin';
+      if (isOldLycee) {
+        duplicates.push(d.id);
+      }
+    });
+
+    for (const dupId of duplicates) {
+      await deleteUserAccountFromFirestore(dupId);
+      removed += 1;
+    }
+
+    // Also clean any orphaned legacy posts/stories under hardcoded id 'lycee_de_ruhango'
+    if (adminUid !== 'lycee_de_ruhango') {
+      const legacyPosts = await getDocs(
+        query(collection(db, 'posts'), where('userId', '==', 'lycee_de_ruhango'), limit(50))
+      );
+      for (const d of legacyPosts.docs) {
+        await deleteDoc(d.ref).catch(() => {});
+      }
+      const legacyStories = await getDocs(
+        query(collection(db, 'stories'), where('userId', '==', 'lycee_de_ruhango'), limit(50))
+      );
+      for (const d of legacyStories.docs) {
+        await deleteDoc(d.ref).catch(() => {});
+      }
+    }
+  } catch {
+    // Ignore transient errors
+  }
+  return removed;
 }
 
 // ---------- Retention Policy Cleanup ----------

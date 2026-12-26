@@ -48,79 +48,12 @@ export function sanitizeUsername(raw: string, fallback = 'student'): string {
 }
 
 export function createDefaultStore(): LocalStoreData {
-  const now = Date.now();
   return {
-    users: {
-      lycee_de_ruhango: {
-        id: 'lycee_de_ruhango',
-        name: 'Lycée de Ruhango',
-        username: 'lycee_de_ruhango',
-        verified: true,
-        avatar: '/src/assets/images/lycee_avatar_1798283253012.jpg',
-        coverPhoto: '/src/assets/images/campus_banner_1798283255009.jpg',
-        bio: 'Official verified account of Lycée de Ruhango — Ikirezi App. Excellence, Discipline & Innovation.',
-        age: null,
-        combination: '',
-        followers: [],
-        following: [],
-        lastActive: now,
-        provider: 'password',
-        isAdmin: true,
-      },
-    },
-    stories: [
-      {
-        id: 's_welcome_lycee',
-        userId: 'lycee_de_ruhango',
-        mediaType: 'image',
-        src: '/src/assets/images/campus_banner_1798283255009.jpg',
-        caption: 'Welcome to Ikirezi App — real-time messaging for our campus community.',
-        createdAt: now,
-        seenBy: [],
-        likedBy: [],
-      },
-    ],
-    posts: [
-      {
-        id: 'p_welcome_lycee',
-        userId: 'lycee_de_ruhango',
-        location: 'Ruhango, Rwanda',
-        media: [
-          {
-            type: 'image',
-            src: '/src/assets/images/campus_banner_1798283255009.jpg',
-          },
-        ],
-        audio: null,
-        poll: {
-          question: 'Which Ikirezi App feature are you trying first?',
-          options: [
-            { text: 'Real-Time Chat', votes: 0 },
-            { text: 'Audio Posts & Stories', votes: 0 },
-          ],
-          votedBy: {},
-        },
-        reactions: {},
-        reposts: 0,
-        repostedFrom: null,
-        pinned: true,
-        caption:
-          'Welcome to Ikirezi App! Message classmates, share 24-hour stories, post photos with 20-second audio clips, and stay connected with @lycee_de_ruhango. #Ruhango #IkireziApp #Ikirezi',
-        likedBy: [],
-        bookmarkedBy: [],
-        createdAt: now,
-        comments: [],
-      },
-    ],
-    notes: {
-      lycee_de_ruhango: 'Welcome to Ikirezi App!',
-    },
-    mailboxes: {
-      lycee_de_ruhango: {
-        chats: {},
-        notifications: [],
-      },
-    },
+    users: {},
+    stories: [],
+    posts: [],
+    notes: {},
+    mailboxes: {},
     announcements: [],
     verificationRequests: [],
     onlineUserIds: [],
@@ -268,14 +201,12 @@ export function buildUserProfileFromFirebase(
   const isGoogle = fbUser.providerData.some((p) => p.providerId === 'google.com');
   const admin = isAdminEmail(fbUser.email);
   const emailPrefix = fbUser.email ? fbUser.email.split('@')[0] : 'student';
-  const fallbackName =
-    extras?.name?.trim() ||
-    existing?.name ||
-    (admin ? 'Lycée de Ruhango' : fbUser.displayName || emailPrefix);
-  const fallbackUsername = sanitizeUsername(
-    extras?.username || existing?.username || (admin ? 'ikirezi_admin' : emailPrefix),
-    'student'
-  );
+  const fallbackName = admin
+    ? 'Lycée de Ruhango'
+    : extras?.name?.trim() || existing?.name || fbUser.displayName || emailPrefix;
+  const fallbackUsername = admin
+    ? 'lycee_de_ruhango'
+    : sanitizeUsername(extras?.username || existing?.username || emailPrefix, 'student');
 
   return {
     id: fbUser.uid,

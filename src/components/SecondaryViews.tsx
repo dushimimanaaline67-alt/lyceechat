@@ -303,6 +303,7 @@ export function ExploreView({
 
 export function ProfileView({
   profileId,
+  officialProfileId,
   currentUserId,
   users,
   posts,
@@ -321,6 +322,7 @@ export function ProfileView({
   onRequestVerification,
 }: {
   profileId: string;
+  officialProfileId?: string | null;
   currentUserId: string;
   users: Record<string, UserProfile>;
   posts: PostItem[];
@@ -342,7 +344,10 @@ export function ProfileView({
   const [verifyReason, setVerifyReason] = useState('');
   const [verifyBusy, setVerifyBusy] = useState(false);
 
-  const user = users[profileId] || users.lycee_de_ruhango || users[currentUserId];
+  const user =
+    users[profileId] ||
+    (officialProfileId ? users[officialProfileId] : null) ||
+    users[currentUserId];
   if (!user) return null;
 
   const isMe = user.id === currentUserId;
@@ -377,28 +382,31 @@ export function ProfileView({
   return (
     <div className="max-w-3xl mx-auto px-3 sm:px-6 py-4 sm:py-6 space-y-5">
       <div className="flex gap-1.5 bg-slate-200/70 dark:bg-slate-900 p-1 rounded-xl w-fit">
-        <button
-          type="button"
-          onClick={() => onSelectProfile('lycee_de_ruhango')}
-          className={`px-4 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap tap-bounce ${
-            user.id === 'lycee_de_ruhango'
-              ? 'bg-white dark:bg-[#111622] text-slate-900 dark:text-white shadow-sm'
-              : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-          }`}
-        >
-          <span>Lycée de Ruhango</span>
-          <VerifiedBadge className="w-3.5 h-3.5" />
-        </button>
+        {officialProfileId && users[officialProfileId] && officialProfileId !== currentUserId && (
+          <button
+            type="button"
+            onClick={() => onSelectProfile(officialProfileId)}
+            className={`px-4 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap tap-bounce ${
+              user.id === officialProfileId
+                ? 'bg-white dark:bg-[#111622] text-slate-900 dark:text-white shadow-sm'
+                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            <span>Lycée de Ruhango</span>
+            <VerifiedBadge className="w-3.5 h-3.5" />
+          </button>
+        )}
         <button
           type="button"
           onClick={() => onSelectProfile(currentUserId)}
-          className={`px-4 py-1.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap tap-bounce ${
+          className={`px-4 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap tap-bounce ${
             user.id === currentUserId
               ? 'bg-white dark:bg-[#111622] text-slate-900 dark:text-white shadow-sm'
               : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
           }`}
         >
-          My Profile
+          <span>{officialProfileId === currentUserId ? 'Lycée de Ruhango' : 'My Profile'}</span>
+          {officialProfileId === currentUserId && <VerifiedBadge className="w-3.5 h-3.5" />}
         </button>
       </div>
 

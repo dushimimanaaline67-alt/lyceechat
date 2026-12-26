@@ -241,11 +241,13 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           (isOwner(userId)
+            && (incoming().verified == existing().verified || isAdmin())
+            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'username', 'bio', 'age', 'combination', 'avatarUrl', 'coverPhotoUrl', 'following', 'lastActiveMs', 'verified', 'updatedAt']))
+          || (isVerified()
             && incoming().verified == existing().verified
-            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'username', 'bio', 'age', 'combination', 'avatarUrl', 'coverPhotoUrl', 'following', 'lastActiveMs', 'updatedAt']))
-          || (isSignedIn()
-            && incoming().verified == existing().verified
-            && incoming().diff(existing()).affectedKeys().hasOnly(['followers', 'updatedAt']))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['followers', 'updatedAt'])
+            && incoming().followers.toSet().difference(existing().get('followers', []).toSet()).hasOnly([request.auth.uid])
+            && existing().get('followers', []).toSet().difference(incoming().followers.toSet()).hasOnly([request.auth.uid]))
           || (isAdmin()
             && incoming().diff(existing()).affectedKeys().hasOnly(['verified', 'updatedAt']))
         );

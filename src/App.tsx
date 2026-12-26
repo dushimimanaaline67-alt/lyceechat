@@ -45,6 +45,7 @@ import {
   syncUserMetaToFirestore,
 } from './lib/firebase';
 import {
+  cleanupDuplicateLyceeAccounts,
   createAnnouncementInFirestore,
   decideVerificationInFirestore,
   deleteAnnouncementInFirestore,
@@ -80,7 +81,6 @@ import {
 } from './lib/firebaseSync';
 import {
   buildUserProfileFromFirebase,
-  createDefaultStore,
   sanitizeAge,
   sanitizeCombination,
   sanitizeUsername,
@@ -111,7 +111,6 @@ const THEME_KEY = 'lruh_chat_theme';
 const DISMISSED_ANN_KEY = 'ikirezi_dismissed_announcements';
 const READ_NOTIFS_KEY = 'ikirezi_read_notifications';
 const ONLINE_WINDOW_MS = 5 * 60 * 1000;
-const OFFICIAL_FALLBACK = createDefaultStore().users.lycee_de_ruhango;
 
 function makeId(prefix: string): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -166,7 +165,7 @@ export default function App() {
   const [typingUserIds] = useState<string[]>([]);
   const [activeTab, setActiveTab] = useState<AppTab>('feed');
   const [activePeerId, setActivePeerId] = useState<string | null>(null);
-  const [profileId, setProfileId] = useState<string>('lycee_de_ruhango');
+  const [profileId, setProfileId] = useState<string>('');
   const [exploreSearch, setExploreSearch] = useState('');
 
   const [storyViewerIdx, setStoryViewerIdx] = useState<number>(-1);
@@ -182,6 +181,7 @@ export default function App() {
   const activePeerRef = useRef<string | null>(null);
   const lastErrorShownRef = useRef<Record<string, number>>({});
   const currentUserRef = useRef<UserProfile | null>(null);
+  const cleanedDupLyceeRef = useRef<boolean>(false);
 
   useEffect(() => {
     activePeerRef.current = activePeerId;
@@ -245,12 +245,22 @@ export default function App() {
       );
       setCurrentUser(profile);
       setEmailVerified(fbUser.emailVerified);
-      setProfileId((prev) => (prev === 'lycee_de_ruhango' ? profile.id : prev));
+      setProfileId((prev) => prev || profile.id);
       setBooting(false);
 
       if (fbUser.emailVerified) {
         syncPublicProfileToFirestore(profile).catch(() => {});
         syncUserMetaToFirestore(fbUser, profile.combination || '').catch(() => {});
+        if (profile.isAdmin && !cleanedDupLyceeRef.current) {
+          cleanedDupLyceeRef.current = true;
+          cleanupDuplicateLyceeAccounts(profile.id)
+            .then((count) => {
+              if (count > 0) {
+                showToast(`Cleaned ${count} old Lycée account(s). Yours is now the sole official Lycée de Ruhango account.`);
+              }
+            })
+            .catch(() => {});
+        }
       }
     });
     return unsub;
@@ -332,23 +342,34 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [authUid, emailVerified]);
 
-  // Combined user directory (real online Firestore profiles + official campus fallback)
+  // Combined user directory (strictly real online Firestore profiles — no fake fallback accounts)
   const users = useMemo<Record<string, UserProfile>>(() => {
-    const map: Record<string, UserProfile> = {
-      lycee_de_ruhango: OFFICIAL_FALLBACK,
-      ...cloudUsers,
-    };
+    const map: Record<string, UserProfile> = { ...cloudUsers };
     if (currentUser && !map[currentUser.id]) {
       map[currentUser.id] = currentUser;
     } else if (currentUser && map[currentUser.id]) {
+      const adminFlag = Boolean(currentUser.isAdmin || isAdminEmail(currentUser.email));
       map[currentUser.id] = {
         ...map[currentUser.id],
         email: currentUser.email,
-        isAdmin: currentUser.isAdmin || map[currentUser.id].isAdmin,
+        isAdmin: adminFlag,
+        verified: adminFlag ? true : map[currentUser.id].verified,
       };
     }
     return map;
   }, [cloudUsers, currentUser]);
+
+  // Single official Lycée de Ruhango account (Kwitonda's admin account)
+  const officialProfileId = useMemo<string | null>(() => {
+    if (currentUser && (currentUser.isAdmin || isAdminEmail(currentUser.email))) {
+      return currentUser.id;
+    }
+    const found = Object.values(users).find((u) => {
+      const uname = (u.username || '').toLowerCase();
+      return u.isAdmin || uname === 'lycee_de_ruhango' || uname === 'ikirezi_admin';
+    });
+    return found?.id || null;
+  }, [users, currentUser]);
 
   const onlineUserIds = useMemo(() => {
     const ids = new Set<string>();
@@ -405,7 +426,7 @@ export default function App() {
       notifications.push({
         id: nid,
         type: 'announcement',
-        actorId: a.authorId || 'lycee_de_ruhango',
+        actorId: a.authorId || officialProfileId || currentUser.id,
         text: `Announcement: ${a.title}`,
         refId: a.id,
         createdAt: a.createdAt,
@@ -420,7 +441,7 @@ export default function App() {
       notifications.push({
         id: nid,
         type: 'verification',
-        actorId: 'lycee_de_ruhango',
+        actorId: officialProfileId || currentUser.id,
         text:
           myReq.status === 'approved'
             ? 'Your Ikirezi verified badge was approved!'
@@ -433,7 +454,7 @@ export default function App() {
 
     notifications.sort((a, b) => b.createdAt - a.createdAt);
     return { chats, notifications: notifications.slice(0, 50) };
-  }, [currentUser, userMessages, announcements, verificationRequests, activePeerId, readNotifIds]);
+  }, [currentUser, userMessages, announcements, verificationRequests, activePeerId, readNotifIds, officialProfileId]);
 
   // Build mailboxes map for Admin Dashboard from real-time adminAllMessages
   const adminMailboxes = useMemo<Record<string, Mailbox>>(() => {
@@ -641,7 +662,7 @@ export default function App() {
   }
 
   async function handleToggleFollow(targetId: string) {
-    if (!currentUser || targetId === currentUser.id || targetId === 'lycee_de_ruhango') return;
+    if (!currentUser || targetId === currentUser.id) return;
     if (!auth.currentUser?.emailVerified) {
       showToast('Please verify your email to follow classmates.');
       return;
@@ -650,12 +671,16 @@ export default function App() {
     const target = users[targetId];
     if (!me || !target) return;
     const isFollowing = target.followers.includes(currentUser.id);
-    const myFollowing = isFollowing
-      ? me.following.filter((id) => id !== targetId)
-      : [...new Set([...me.following, targetId])];
-    const targetFollowers = isFollowing
-      ? target.followers.filter((id) => id !== currentUser.id)
-      : [...new Set([...target.followers, currentUser.id])];
+    const willFollow = !isFollowing;
+    const prevMeFollowing = me.following;
+    const prevTargetFollowers = target.followers;
+
+    const myFollowing = willFollow
+      ? [...new Set([...me.following, targetId])]
+      : me.following.filter((id) => id !== targetId);
+    const targetFollowers = willFollow
+      ? [...new Set([...target.followers, currentUser.id])]
+      : target.followers.filter((id) => id !== currentUser.id);
 
     setCloudUsers((prev) => ({
       ...prev,
@@ -663,8 +688,15 @@ export default function App() {
       [targetId]: { ...target, followers: targetFollowers },
     }));
     try {
-      await updateFollowRelationInFirestore(currentUser.id, targetId, myFollowing, targetFollowers);
+      await updateFollowRelationInFirestore(currentUser.id, targetId, willFollow);
+      showToast(willFollow ? `Following ${target.name}.` : `Unfollowed ${target.name}.`);
     } catch (err) {
+      // Roll back optimistic state on error
+      setCloudUsers((prev) => ({
+        ...prev,
+        [currentUser.id]: { ...me, following: prevMeFollowing },
+        [targetId]: { ...target, followers: prevTargetFollowers },
+      }));
       showToast(formatFirestoreWriteError(err));
     }
   }
@@ -1409,7 +1441,7 @@ export default function App() {
       id: 'profile',
       label: 'Lycée de Ruhango',
       icon: CircleUser,
-      onClick: () => handleOpenProfile('lycee_de_ruhango'),
+      onClick: () => handleOpenProfile(officialProfileId || currentUser.id),
     },
     ...(currentUser.isAdmin
       ? [
@@ -1446,7 +1478,7 @@ export default function App() {
               const Icon = item.icon;
               const active =
                 activeTab === item.id &&
-                (item.id !== 'profile' || profileId === 'lycee_de_ruhango');
+                (item.id !== 'profile' || profileId === (officialProfileId || currentUser.id));
               return (
                 <button
                   key={item.id}
@@ -1719,7 +1751,8 @@ export default function App() {
 
         {activeTab === 'profile' && (
           <ProfileView
-            profileId={profileId}
+            profileId={profileId || officialProfileId || currentUser.id}
+            officialProfileId={officialProfileId}
             currentUserId={currentUser.id}
             users={users}
             posts={posts}
