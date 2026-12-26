@@ -30,25 +30,143 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == userId;
     }
 
+    function isAdmin() {
+      return isVerified()
+        && request.auth.token.email == 'lyceederuhango@gmail.com';
+    }
+
+    function isValidStringList(arr, maxLen) {
+      return arr is list && arr.size() <= maxLen && (arr.size() == 0 || arr[0] is string);
+    }
+
     function isValidUserMeta(data, userId) {
       return data.uid is string
         && data.uid == userId
-        && data.uid == request.auth.uid
         && data.displayName is string
         && data.displayName.size() >= 1
         && data.displayName.size() <= 80
         && data.email is string
         && data.email.size() >= 3
         && data.email.size() <= 160
-        && data.email == request.auth.token.email
         && (!('combination' in data) || (data.combination is string && data.combination.size() <= 60))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
+    function isValidPublicProfile(data, userId) {
+      return data.uid is string
+        && data.uid == userId
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 80
+        && data.username is string
+        && data.username.size() >= 1
+        && data.username.size() <= 40
+        && data.username.matches('^[a-zA-Z0-9._\\-]+$')
+        && (!('bio' in data) || (data.bio is string && data.bio.size() <= 240))
+        && (!('age' in data) || data.age == null || (data.age is int && data.age >= 10 && data.age <= 99))
+        && (!('combination' in data) || (data.combination is string && data.combination.size() <= 60))
+        && (!('avatarUrl' in data) || (data.avatarUrl is string && data.avatarUrl.size() <= 1200))
+        && (!('coverPhotoUrl' in data) || (data.coverPhotoUrl is string && data.coverPhotoUrl.size() <= 1200))
+        && data.verified is bool
+        && (!('lastActiveMs' in data) || data.lastActiveMs is int)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPost(data, postId) {
+      return data.id is string
+        && data.id == postId
+        && data.userId is string
+        && isValidId(data.userId)
+        && (!('location' in data) || (data.location is string && data.location.size() <= 80))
+        && data.caption is string
+        && data.caption.size() <= 1200
+        && (!('mediaUrls' in data) || isValidStringList(data.mediaUrls, 6))
+        && (!('storagePaths' in data) || isValidStringList(data.storagePaths, 6))
+        && data.mediaType in ['image', 'video', 'mixed', 'none']
+        && data.pinned is bool
+        && data.expiresAtMs is int
+        && data.createdAtMs is int
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStory(data, storyId) {
+      return data.id is string
+        && data.id == storyId
+        && data.userId is string
+        && isValidId(data.userId)
+        && data.mediaType in ['image', 'video']
+        && (!('mediaUrl' in data) || (data.mediaUrl is string && data.mediaUrl.size() <= 1200))
+        && (!('storagePath' in data) || (data.storagePath is string && data.storagePath.size() <= 400))
+        && data.caption is string
+        && data.caption.size() <= 240
+        && data.expiresAtMs is int
+        && data.createdAtMs is int
+        && data.createdAt is timestamp;
+    }
+
+    function isValidMessage(data, messageId) {
+      return data.id is string
+        && data.id == messageId
+        && data.senderId is string
+        && isValidId(data.senderId)
+        && data.receiverId is string
+        && isValidId(data.receiverId)
+        && data.text is string
+        && data.text.size() <= 1500
+        && (!('mediaUrl' in data) || (data.mediaUrl is string && data.mediaUrl.size() <= 1200))
+        && (!('storagePath' in data) || (data.storagePath is string && data.storagePath.size() <= 400))
+        && (!('sticker' in data) || (data.sticker is string && data.sticker.size() <= 40))
+        && data.createdAtMs is int
+        && (!('mediaExpiresAtMs' in data) || data.mediaExpiresAtMs is int)
+        && data.expiresAtMs is int
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAnnouncement(data, announcementId) {
+      return data.id is string
+        && data.id == announcementId
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 120
+        && data.body is string
+        && data.body.size() >= 1
+        && data.body.size() <= 1500
+        && data.priority in ['info', 'urgent']
+        && data.authorId is string
+        && isValidId(data.authorId)
+        && data.authorName is string
+        && data.authorName.size() >= 1
+        && data.authorName.size() <= 80
+        && data.createdAtMs is int
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVerificationRequest(data, userId) {
+      return data.userId is string
+        && data.userId == userId
+        && data.userName is string
+        && data.userName.size() >= 1
+        && data.userName.size() <= 80
+        && data.username is string
+        && data.username.size() >= 1
+        && data.username.size() <= 40
+        && (!('combination' in data) || (data.combination is string && data.combination.size() <= 60))
+        && data.reason is string
+        && data.reason.size() <= 400
+        && data.status in ['pending', 'approved', 'rejected']
+        && data.createdAtMs is int
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // 1. Private user metadata (PII isolated: owner or admin only)
     match /users/{userId} {
-      allow get: if isSignedIn() && isValidId(userId) && isOwner(userId);
-      allow list: if isSignedIn() && resource.data.uid == request.auth.uid;
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
 
       allow create: if isVerified()
         && isValidId(userId)
@@ -56,6 +174,7 @@ service cloud.firestore {
         && incoming().keys().hasAll(['uid', 'displayName', 'email', 'createdAt', 'updatedAt'])
         && incoming().keys().hasOnly(['uid', 'displayName', 'email', 'combination', 'createdAt', 'updatedAt'])
         && isValidUserMeta(incoming(), userId)
+        && incoming().email == request.auth.token.email
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
@@ -69,7 +188,188 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'combination', 'updatedAt']);
 
-      allow delete: if isVerified() && isValidId(userId) && isOwner(userId);
+      allow delete: if isVerified() && isValidId(userId) && (isOwner(userId) || isAdmin());
+    }
+
+    // 2. Permanent public profiles (NO email PII; verified badge controlled by admin only)
+    match /publicProfiles/{userId} {
+      allow get: if isSignedIn() && isValidId(userId);
+      allow list: if isSignedIn() && resource.data.uid is string;
+
+      allow create: if isVerified()
+        && isValidId(userId)
+        && isOwner(userId)
+        && incoming().keys().hasAll(['uid', 'name', 'username', 'verified', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['uid', 'name', 'username', 'bio', 'age', 'combination', 'avatarUrl', 'coverPhotoUrl', 'verified', 'lastActiveMs', 'createdAt', 'updatedAt'])
+        && isValidPublicProfile(incoming(), userId)
+        && (incoming().verified == false || isAdmin())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(userId)
+        && isValidPublicProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isOwner(userId)
+            && incoming().verified == existing().verified
+            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'username', 'bio', 'age', 'combination', 'avatarUrl', 'coverPhotoUrl', 'lastActiveMs', 'updatedAt']))
+          || (isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['verified', 'updatedAt']))
+        );
+
+      allow delete: if isVerified() && isValidId(userId) && isAdmin();
+    }
+
+    // 3. Posts (10-day retention; owner edits own, owner or admin deletes)
+    match /posts/{postId} {
+      allow get: if isSignedIn() && isValidId(postId);
+      allow list: if isSignedIn() && resource.data.userId is string;
+
+      allow create: if isVerified()
+        && isValidId(postId)
+        && incoming().keys().hasAll(['id', 'userId', 'caption', 'mediaType', 'pinned', 'expiresAtMs', 'createdAtMs', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['id', 'userId', 'location', 'caption', 'mediaUrls', 'storagePaths', 'mediaType', 'pinned', 'expiresAtMs', 'createdAtMs', 'createdAt', 'updatedAt'])
+        && isValidPost(incoming(), postId)
+        && incoming().userId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(postId)
+        && isValidPost(incoming(), postId)
+        && incoming().id == existing().id
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().createdAtMs == existing().createdAtMs
+        && incoming().updatedAt == request.time
+        && (isOwner(existing().userId) || isAdmin())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['caption', 'location', 'pinned', 'mediaUrls', 'storagePaths', 'updatedAt']);
+
+      allow delete: if isVerified()
+        && isValidId(postId)
+        && (isOwner(existing().userId) || isAdmin());
+    }
+
+    // 4. Stories (24-hour retention; owner or admin deletes)
+    match /stories/{storyId} {
+      allow get: if isSignedIn() && isValidId(storyId);
+      allow list: if isSignedIn() && resource.data.userId is string;
+
+      allow create: if isVerified()
+        && isValidId(storyId)
+        && incoming().keys().hasAll(['id', 'userId', 'mediaType', 'caption', 'expiresAtMs', 'createdAtMs', 'createdAt'])
+        && incoming().keys().hasOnly(['id', 'userId', 'mediaType', 'mediaUrl', 'storagePath', 'caption', 'expiresAtMs', 'createdAtMs', 'createdAt'])
+        && isValidStory(incoming(), storyId)
+        && incoming().userId == request.auth.uid
+        && incoming().createdAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(storyId)
+        && isValidStory(incoming(), storyId)
+        && incoming().id == existing().id
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && (isOwner(existing().userId) || isAdmin())
+        && incoming().diff(existing()).affectedKeys().hasOnly(['caption']);
+
+      allow delete: if isVerified()
+        && isValidId(storyId)
+        && (isOwner(existing().userId) || isAdmin());
+    }
+
+    // 5. Chat messages (20-day text retention, 10-day media retention; sender, receiver, or admin only)
+    match /messages/{messageId} {
+      allow get: if isSignedIn()
+        && isValidId(messageId)
+        && (isOwner(existing().senderId) || isOwner(existing().receiverId) || isAdmin());
+      allow list: if isSignedIn()
+        && (resource.data.senderId == request.auth.uid
+            || resource.data.receiverId == request.auth.uid
+            || isAdmin());
+
+      allow create: if isVerified()
+        && isValidId(messageId)
+        && incoming().keys().hasAll(['id', 'senderId', 'receiverId', 'text', 'createdAtMs', 'expiresAtMs', 'createdAt'])
+        && incoming().keys().hasOnly(['id', 'senderId', 'receiverId', 'text', 'mediaUrl', 'storagePath', 'sticker', 'createdAtMs', 'mediaExpiresAtMs', 'expiresAtMs', 'createdAt'])
+        && isValidMessage(incoming(), messageId)
+        && incoming().senderId == request.auth.uid
+        && incoming().createdAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(messageId)
+        && isValidMessage(incoming(), messageId)
+        && incoming().id == existing().id
+        && incoming().senderId == existing().senderId
+        && incoming().receiverId == existing().receiverId
+        && incoming().createdAt == existing().createdAt
+        && isAdmin()
+        && incoming().diff(existing()).affectedKeys().hasOnly(['mediaUrl', 'storagePath']);
+
+      allow delete: if isVerified()
+        && isValidId(messageId)
+        && (isOwner(existing().senderId) || isOwner(existing().receiverId) || isAdmin());
+    }
+
+    // 6. Broadcast announcements (all signed-in read; admin only writes)
+    match /announcements/{announcementId} {
+      allow get: if isSignedIn() && isValidId(announcementId);
+      allow list: if isSignedIn() && resource.data.priority in ['info', 'urgent'];
+
+      allow create: if isAdmin()
+        && isValidId(announcementId)
+        && incoming().keys().hasAll(['id', 'title', 'body', 'priority', 'authorId', 'authorName', 'createdAtMs', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['id', 'title', 'body', 'priority', 'authorId', 'authorName', 'createdAtMs', 'createdAt', 'updatedAt'])
+        && isValidAnnouncement(incoming(), announcementId)
+        && incoming().authorId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isAdmin()
+        && isValidId(announcementId)
+        && isValidAnnouncement(incoming(), announcementId)
+        && incoming().id == existing().id
+        && incoming().authorId == existing().authorId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'body', 'priority', 'updatedAt']);
+
+      allow delete: if isAdmin() && isValidId(announcementId);
+    }
+
+    // 7. Verification badge requests (owner creates/reads own; admin lists & approves/rejects)
+    match /verificationRequests/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+
+      allow create: if isVerified()
+        && isValidId(userId)
+        && isOwner(userId)
+        && incoming().keys().hasAll(['userId', 'userName', 'username', 'reason', 'status', 'createdAtMs', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['userId', 'userName', 'username', 'combination', 'reason', 'status', 'createdAtMs', 'createdAt', 'updatedAt'])
+        && isValidVerificationRequest(incoming(), userId)
+        && incoming().status == 'pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(userId)
+        && isValidVerificationRequest(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (isOwner(userId)
+            && incoming().status == 'pending'
+            && existing().status != 'approved'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['userName', 'username', 'combination', 'reason', 'status', 'updatedAt']))
+          || (isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+        );
+
+      allow delete: if isVerified() && isValidId(userId) && (isOwner(userId) || isAdmin());
     }
   }
 }

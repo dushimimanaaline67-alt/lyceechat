@@ -1,0 +1,936 @@
+import { FormEvent, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  BarChart3,
+  CheckCircle2,
+  Clock,
+  Image as ImageIcon,
+  Megaphone,
+  MessageSquareText,
+  RefreshCw,
+  Search,
+  Send,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+  Users,
+  XCircle,
+} from 'lucide-react';
+import { UserAvatar, VerifiedBadge } from './BrandMark';
+import { timeAgo } from '../utils/media';
+import {
+  CHAT_TEXT_TTL_MS,
+  MEDIA_POST_TTL_MS,
+  STORY_TTL_MS,
+} from '../utils/localState';
+import {
+  LYCEE_COMBINATIONS,
+  type AnnouncementItem,
+  type ChatMessage,
+  type Mailbox,
+  type PostItem,
+  type StoryItem,
+  type UserProfile,
+  type VerificationRequestItem,
+} from '../types';
+
+type AdminSection = 'overview' | 'users' | 'content' | 'chats' | 'announcements';
+
+export function AdminDashboard({
+  currentUser,
+  emailVerified,
+  users,
+  posts,
+  stories,
+  mailboxes,
+  onlineUserIds,
+  announcements,
+  verificationRequests,
+  onResendVerification,
+  onRefreshVerification,
+  onToggleUserVerified,
+  onDecideVerification,
+  onDeletePost,
+  onDeleteStory,
+  onDeleteChatMessage,
+  onPublishAnnouncement,
+  onDeleteAnnouncement,
+  onRunCleanup,
+}: {
+  currentUser: UserProfile;
+  emailVerified: boolean;
+  users: Record<string, UserProfile>;
+  posts: PostItem[];
+  stories: StoryItem[];
+  mailboxes: Record<string, Mailbox>;
+  onlineUserIds: string[];
+  announcements: AnnouncementItem[];
+  verificationRequests: VerificationRequestItem[];
+  onResendVerification: () => Promise<void>;
+  onRefreshVerification: () => Promise<void>;
+  onToggleUserVerified: (userId: string) => void;
+  onDecideVerification: (userId: string, status: 'approved' | 'rejected') => void;
+  onDeletePost: (postId: string) => void;
+  onDeleteStory: (storyId: string) => void;
+  onDeleteChatMessage: (ownerId: string, peerId: string, messageId: string) => void;
+  onPublishAnnouncement: (payload: {
+    title: string;
+    body: string;
+    priority: 'info' | 'urgent';
+  }) => Promise<void>;
+  onDeleteAnnouncement: (id: string) => void;
+  onRunCleanup: () => Promise<{
+    removedPosts: number;
+    removedStories: number;
+    removedMessages: number;
+    expiredChatImages: number;
+  }>;
+}) {
+  const [section, setSection] = useState<AdminSection>('overview');
+  const [userSearch, setUserSearch] = useState('');
+  const [cleanupBusy, setCleanupBusy] = useState(false);
+  const [annTitle, setAnnTitle] = useState('');
+  const [annBody, setAnnBody] = useState('');
+  const [annPriority, setAnnPriority] = useState<'info' | 'urgent'>('info');
+  const [annBusy, setAnnBusy] = useState(false);
+  const [selectedThreadKey, setSelectedThreadKey] = useState<string | null>(null);
+  const [contentFilter, setContentFilter] = useState<'posts' | 'stories' | 'media'>('posts');
+
+  const userList = useMemo(() => Object.values(users), [users]);
+  const pendingRequests = useMemo(
+    () => verificationRequests.filter((r) => r.status === 'pending'),
+    [verificationRequests]
+  );
+
+  // Deduplicate chat conversations across mailboxes so admin sees all messages cleanly
+  const allThreads = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        key: string;
+        ownerId: string;
+        peerId: string;
+        messages: ChatMessage[];
+      }
+    >();
+    Object.entries(mailboxes).forEach(([ownerId, box]) => {
+      Object.entries(box.chats || {}).forEach(([peerId, thread]) => {
+        const sortedKey = [ownerId, peerId].sort().join('__');
+        const existing = map.get(sortedKey);
+        if (!existing || thread.messages.length > existing.messages.length) {
+          map.set(sortedKey, {
+            key: sortedKey,
+            ownerId,
+            peerId,
+            messages: [...thread.messages].sort((a, b) => a.createdAt - b.createdAt),
+          });
+        }
+      });
+    });
+    return Array.from(map.values()).filter((t) => t.messages.length > 0);
+  }, [mailboxes]);
+
+  const totalMessages = useMemo(
+    () => allThreads.reduce((sum, t) => sum + t.messages.length, 0),
+    [allThreads]
+  );
+
+  const allMediaItems = useMemo(() => {
+    const items: {
+      id: string;
+      sourceType: 'post' | 'story';
+      sourceId: string;
+      userId: string;
+      mediaType: 'image' | 'video';
+      src: string;
+      createdAt: number;
+    }[] = [];
+    posts.forEach((p) => {
+      p.media.forEach((m, idx) => {
+        items.push({
+          id: `${p.id}_${idx}`,
+          sourceType: 'post',
+          sourceId: p.id,
+          userId: p.userId,
+          mediaType: m.type,
+          src: m.src,
+          createdAt: p.createdAt,
+        });
+      });
+    });
+    stories.forEach((s) => {
+      items.push({
+        id: s.id,
+        sourceType: 'story',
+        sourceId: s.id,
+        userId: s.userId,
+        mediaType: s.mediaType,
+        src: s.src,
+        createdAt: s.createdAt,
+      });
+    });
+    return items.sort((a, b) => b.createdAt - a.createdAt);
+  }, [posts, stories]);
+
+  const retentionStats = useMemo(() => {
+    const now = Date.now();
+    const expiredPosts = posts.filter(
+      (p) => !p.pinned && p.id !== 'p_welcome_lycee' && now - p.createdAt >= MEDIA_POST_TTL_MS
+    ).length;
+    const expiredStories = stories.filter(
+      (s) => s.id !== 's_welcome_lycee' && now - s.createdAt >= STORY_TTL_MS
+    ).length;
+    let expiredMessages = 0;
+    let expiredImages = 0;
+    allThreads.forEach((t) => {
+      t.messages.forEach((m) => {
+        if (now - m.createdAt >= CHAT_TEXT_TTL_MS) expiredMessages += 1;
+        else if (m.image && now - m.createdAt >= MEDIA_POST_TTL_MS) expiredImages += 1;
+      });
+    });
+    return { expiredPosts, expiredStories, expiredMessages, expiredImages };
+  }, [posts, stories, allThreads]);
+
+  const comboBreakdown = useMemo(() => {
+    const counts: Record<string, number> = {};
+    LYCEE_COMBINATIONS.forEach((c) => {
+      counts[c] = 0;
+    });
+    let unassigned = 0;
+    userList.forEach((u) => {
+      if (u.combination && counts[u.combination] !== undefined) {
+        counts[u.combination] += 1;
+      } else {
+        unassigned += 1;
+      }
+    });
+    const rows: { name: string; count: number }[] = LYCEE_COMBINATIONS.map((name) => ({
+      name,
+      count: counts[name],
+    }));
+    if (unassigned > 0) rows.push({ name: 'Not set', count: unassigned });
+    const max = Math.max(1, ...rows.map((r) => r.count));
+    return { rows, max };
+  }, [userList]);
+
+  const filteredUsers = useMemo(() => {
+    const q = userSearch.trim().toLowerCase();
+    return userList
+      .filter(
+        (u) =>
+          !q ||
+          u.name.toLowerCase().includes(q) ||
+          u.username.toLowerCase().includes(q) ||
+          (u.combination || '').toLowerCase().includes(q) ||
+          (u.email || '').toLowerCase().includes(q)
+      )
+      .sort((a, b) => Number(Boolean(b.verified)) - Number(Boolean(a.verified)) || b.lastActive - a.lastActive);
+  }, [userList, userSearch]);
+
+  const activeThread = allThreads.find((t) => t.key === selectedThreadKey) || allThreads[0] || null;
+
+  async function handleCleanup() {
+    setCleanupBusy(true);
+    try {
+      await onRunCleanup();
+    } finally {
+      setCleanupBusy(false);
+    }
+  }
+
+  async function handleSubmitAnnouncement(e: FormEvent) {
+    e.preventDefault();
+    if (!annTitle.trim() || !annBody.trim()) return;
+    setAnnBusy(true);
+    try {
+      await onPublishAnnouncement({
+        title: annTitle.trim(),
+        body: annBody.trim(),
+        priority: annPriority,
+      });
+      setAnnTitle('');
+      setAnnBody('');
+      setAnnPriority('info');
+    } finally {
+      setAnnBusy(false);
+    }
+  }
+
+  const tabs: { id: AdminSection; label: string; icon: typeof BarChart3; badge?: number }[] = [
+    { id: 'overview', label: 'Analytics', icon: BarChart3 },
+    { id: 'users', label: 'Users & Verify', icon: Users, badge: pendingRequests.length },
+    { id: 'content', label: 'Posts & Media', icon: ImageIcon },
+    { id: 'chats', label: 'Chats', icon: MessageSquareText, badge: totalMessages },
+    { id: 'announcements', label: 'Announcements', icon: Megaphone, badge: announcements.length },
+  ];
+
+  return (
+    <div className="max-w-6xl mx-auto px-3 sm:px-6 py-4 sm:py-6 space-y-5">
+      {/* Header */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="font-display text-2xl font-bold text-slate-900 dark:text-white tracking-tight flex items-center gap-2">
+            <ShieldCheck className="w-6 h-6 text-[#0066FF]" />
+            <span>Ikirezi Admin Console</span>
+          </h1>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+            Signed in as {currentUser.email || currentUser.name} · Full campus moderation & retention controls
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={handleCleanup}
+          disabled={cleanupBusy}
+          className="px-4 py-2 rounded-xl bg-[#0066FF] hover:bg-[#1D4ED8] disabled:opacity-60 text-white text-xs font-semibold flex items-center gap-2 tap-bounce"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${cleanupBusy ? 'animate-spin' : ''}`} />
+          <span>{cleanupBusy ? 'Cleaning...' : 'Clean Expired Data'}</span>
+        </button>
+      </div>
+
+      {/* Verification notice for admin cloud sync */}
+      {!emailVerified && (
+        <div className="rounded-2xl border border-amber-200 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/35 p-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+            <div className="text-xs text-amber-900 dark:text-amber-200">
+              <p className="font-bold">Verify your admin email for full Firebase cloud sync</p>
+              <p className="mt-0.5 opacity-90">
+                Click the verification link sent to <strong>{currentUser.email}</strong> to unlock live Firestore admin rules for deleting content, verifying users, and broadcasting announcements.
+              </p>
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={onResendVerification}
+              className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold tap-bounce"
+            >
+              Resend Email
+            </button>
+            <button
+              type="button"
+              onClick={onRefreshVerification}
+              className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 text-xs font-semibold tap-bounce"
+            >
+              I Verified
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Sub-navigation */}
+      <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+        {tabs.map((t) => {
+          const Icon = t.icon;
+          const active = section === t.id;
+          return (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setSection(t.id)}
+              className={`px-3.5 py-2 rounded-xl text-xs font-semibold whitespace-nowrap flex items-center gap-2 transition-colors tap-bounce ${
+                active
+                  ? 'bg-[#0066FF] text-white shadow-sm'
+                  : 'bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              <Icon className="w-3.5 h-3.5" />
+              <span>{t.label}</span>
+              {t.badge !== undefined && t.badge > 0 && (
+                <span
+                  className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold tabular-nums ${
+                    active ? 'bg-white/20 text-white' : 'bg-blue-50 dark:bg-blue-950/60 text-[#0066FF] dark:text-[#60A5FA]'
+                  }`}
+                >
+                  {t.badge}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* OVERVIEW / ANALYTICS */}
+      {section === 'overview' && (
+        <div className="space-y-5">
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <StatCard label="Total Users" value={userList.length} sub="Profiles kept permanently" />
+            <StatCard label="Online Now" value={onlineUserIds.length} sub="Active sessions" accent="emerald" />
+            <StatCard label="Posts & Stories" value={posts.length + stories.length} sub={`${posts.length} posts · ${stories.length} stories`} />
+            <StatCard label="Chat Messages" value={totalMessages} sub={`${pendingRequests.length} pending verifications`} accent="amber" />
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            {/* Retention Policy card */}
+            <div className="lg:col-span-5 bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4">
+              <div className="flex items-center gap-2">
+                <Clock className="w-4 h-4 text-[#0066FF]" />
+                <h2 className="font-display font-bold text-sm text-slate-900 dark:text-white">
+                  Auto-Retention Policy
+                </h2>
+              </div>
+              <div className="space-y-2.5 text-xs">
+                <PolicyRow
+                  label="User Profile Records"
+                  rule="Permanent"
+                  note="Never deleted"
+                  badgeColor="bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-400"
+                />
+                <PolicyRow
+                  label="Posts, Photos, Videos & Audio"
+                  rule="10 Days"
+                  note={`${retentionStats.expiredPosts} expired`}
+                  badgeColor="bg-blue-50 dark:bg-blue-950/50 text-[#0066FF] dark:text-[#60A5FA]"
+                />
+                <PolicyRow
+                  label="Chat Attached Media"
+                  rule="10 Days"
+                  note={`${retentionStats.expiredImages} expired`}
+                  badgeColor="bg-blue-50 dark:bg-blue-950/50 text-[#0066FF] dark:text-[#60A5FA]"
+                />
+                <PolicyRow
+                  label="Text Chat Messages"
+                  rule="20 Days"
+                  note={`${retentionStats.expiredMessages} expired`}
+                  badgeColor="bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-400"
+                />
+                <PolicyRow
+                  label="Stories"
+                  rule="24 Hours"
+                  note={`${retentionStats.expiredStories} expired`}
+                  badgeColor="bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-400"
+                />
+              </div>
+            </div>
+
+            {/* Combination analytics */}
+            <div className="lg:col-span-7 bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-3">
+              <div className="flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-[#0066FF]" />
+                <h2 className="font-display font-bold text-sm text-slate-900 dark:text-white">
+                  Users by Combination
+                </h2>
+              </div>
+              <div className="space-y-2.5">
+                {comboBreakdown.rows.map((r) => (
+                  <div key={r.name} className="space-y-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-slate-700 dark:text-slate-300 font-medium">{r.name}</span>
+                      <span className="text-slate-500 dark:text-slate-400 tabular-nums font-semibold">
+                        {r.count}
+                      </span>
+                    </div>
+                    <div className="h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                      <div
+                        className="h-full rounded-full bg-[#0066FF] transition-all duration-300"
+                        style={{ width: `${(r.count / comboBreakdown.max) * 100}%` }}
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* USERS & VERIFICATION */}
+      {section === 'users' && (
+        <div className="space-y-5">
+          {/* Pending requests */}
+          <div className="bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-3">
+            <h2 className="font-display font-bold text-sm text-slate-900 dark:text-white flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 text-[#0066FF]" />
+              <span>Verification Requests ({pendingRequests.length} pending)</span>
+            </h2>
+            {pendingRequests.length === 0 ? (
+              <p className="text-xs text-slate-400 py-3">
+                No pending verification requests right now.
+              </p>
+            ) : (
+              <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                {pendingRequests.map((req) => (
+                  <div key={req.userId} className="py-3 flex flex-wrap items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="text-sm font-semibold text-slate-900 dark:text-white">
+                        {req.userName}{' '}
+                        <span className="text-xs font-normal text-slate-500">
+                          @{req.username}
+                          {req.combination ? ` · ${req.combination}` : ''}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
+                        {req.reason || 'Requested official verification badge.'}
+                      </p>
+                      <p className="text-[11px] text-slate-400 mt-0.5">{timeAgo(req.createdAt)}</p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => onDecideVerification(req.userId, 'approved')}
+                        className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold flex items-center gap-1.5 tap-bounce"
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        <span>Verify</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onDecideVerification(req.userId, 'rejected')}
+                        className="px-3.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-red-50 dark:hover:bg-red-950/30 text-slate-700 dark:text-slate-200 hover:text-red-600 text-xs font-semibold flex items-center gap-1.5 tap-bounce"
+                      >
+                        <XCircle className="w-3.5 h-3.5" />
+                        <span>Decline</span>
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* All users list */}
+          <div className="bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden">
+            <div className="p-4 border-b border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+              <h2 className="font-display font-bold text-sm text-slate-900 dark:text-white">
+                All Registered Accounts ({filteredUsers.length})
+              </h2>
+              <div className="relative w-full sm:w-64">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={userSearch}
+                  onChange={(e) => setUserSearch(e.target.value)}
+                  placeholder="Filter users..."
+                  className="w-full pl-8 pr-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#0066FF]"
+                />
+              </div>
+            </div>
+            <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-[460px] overflow-y-auto">
+              {filteredUsers.map((u) => {
+                const online = onlineUserIds.includes(u.id);
+                return (
+                  <div key={u.id} className="px-4 py-3 flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <UserAvatar src={u.avatar} name={u.name} size="sm" online={online} />
+                      <div className="min-w-0">
+                        <div className="text-sm font-semibold text-slate-900 dark:text-white flex items-center gap-1 truncate">
+                          <span className="truncate">{u.name}</span>
+                          {u.verified && <VerifiedBadge className="w-3.5 h-3.5" />}
+                          {u.isAdmin && (
+                            <span className="ml-1 px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/60 text-[#0066FF] dark:text-[#60A5FA] text-[10px] font-bold">
+                              Admin
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                          @{u.username}
+                          {u.combination ? ` · ${u.combination}` : ''}
+                          {u.email ? ` · ${u.email}` : ''}
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onToggleUserVerified(u.id)}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-semibold shrink-0 tap-bounce ${
+                        u.verified
+                          ? 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-red-50 hover:text-red-600'
+                          : 'bg-[#0066FF] hover:bg-[#1D4ED8] text-white'
+                      }`}
+                    >
+                      {u.verified ? 'Revoke Badge' : 'Give Verified'}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* POSTS, STORIES & MEDIA */}
+      {section === 'content' && (
+        <div className="space-y-4">
+          <div className="flex gap-1.5 bg-slate-200/70 dark:bg-slate-900 p-1 rounded-xl w-fit">
+            {(['posts', 'stories', 'media'] as const).map((tab) => (
+              <button
+                key={tab}
+                type="button"
+                onClick={() => setContentFilter(tab)}
+                className={`px-4 py-1.5 rounded-lg text-xs font-semibold capitalize transition-colors tap-bounce ${
+                  contentFilter === tab
+                    ? 'bg-white dark:bg-[#111622] text-slate-900 dark:text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                {tab === 'posts'
+                  ? `Posts (${posts.length})`
+                  : tab === 'stories'
+                    ? `Stories (${stories.length})`
+                    : `All Media (${allMediaItems.length})`}
+              </button>
+            ))}
+          </div>
+
+          {contentFilter === 'posts' && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {posts.map((p) => {
+                const author = users[p.userId];
+                const first = p.media[0];
+                return (
+                  <div
+                    key={p.id}
+                    className="bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 rounded-2xl p-3.5 flex gap-3 items-start"
+                  >
+                    {first && (
+                      <div className="w-20 h-20 rounded-xl overflow-hidden bg-slate-900 shrink-0">
+                        {first.type === 'video' ? (
+                          <video src={first.src} className="w-full h-full object-cover" />
+                        ) : (
+                          <img src={first.src} alt="" className="w-full h-full object-cover" />
+                        )}
+                      </div>
+                    )}
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="text-xs font-semibold text-slate-900 dark:text-white flex items-center gap-1 truncate">
+                        <span>{author?.name || 'Member'}</span>
+                        {author?.verified && <VerifiedBadge className="w-3 h-3" />}
+                        <span className="text-slate-400 font-normal">· {timeAgo(p.createdAt)}</span>
+                      </div>
+                      <p className="text-xs text-slate-600 dark:text-slate-300 line-clamp-2">
+                        {p.caption || 'No caption'}
+                      </p>
+                      <div className="flex items-center justify-between pt-1">
+                        <span className="text-[11px] text-slate-400 tabular-nums">
+                          {p.likedBy.length} likes · {p.comments.length} comments
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => onDeletePost(p.id)}
+                          className="px-2.5 py-1 rounded-lg bg-red-50 dark:bg-red-950/40 text-red-600 dark:text-red-400 hover:bg-red-100 text-[11px] font-semibold flex items-center gap-1 tap-bounce"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>Delete</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {contentFilter === 'stories' && (
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3">
+              {stories.map((s) => {
+                const author = users[s.userId];
+                return (
+                  <div
+                    key={s.id}
+                    className="relative rounded-2xl overflow-hidden bg-slate-900 border border-slate-200 dark:border-slate-800 aspect-[3/4]"
+                  >
+                    {s.mediaType === 'video' ? (
+                      <video src={s.src} className="w-full h-full object-cover" />
+                    ) : (
+                      <img src={s.src} alt="" className="w-full h-full object-cover" />
+                    )}
+                    <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-black/30 p-3 flex flex-col justify-between">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-semibold text-white truncate">
+                          {author?.name || 'Member'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => onDeleteStory(s.id)}
+                          className="w-7 h-7 rounded-full bg-red-600 hover:bg-red-700 text-white flex items-center justify-center tap-bounce"
+                          aria-label="Delete story"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                      <p className="text-[11px] text-white/90 line-clamp-2">{s.caption || timeAgo(s.createdAt)}</p>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {contentFilter === 'media' && (
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5">
+              {allMediaItems.map((m) => (
+                <div
+                  key={m.id}
+                  className="relative aspect-square rounded-2xl overflow-hidden bg-slate-900 border border-slate-200 dark:border-slate-800"
+                >
+                  {m.mediaType === 'video' ? (
+                    <video src={m.src} className="w-full h-full object-cover" />
+                  ) : (
+                    <img src={m.src} alt="" className="w-full h-full object-cover" />
+                  )}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      m.sourceType === 'post'
+                        ? onDeletePost(m.sourceId)
+                        : onDeleteStory(m.sourceId)
+                    }
+                    className="absolute top-2 right-2 w-7 h-7 rounded-full bg-red-600/90 hover:bg-red-700 text-white flex items-center justify-center tap-bounce"
+                    aria-label="Delete media"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                  <span className="absolute bottom-2 left-2 px-2 py-0.5 rounded bg-black/65 text-white text-[10px] font-semibold capitalize">
+                    {m.sourceType} · {timeAgo(m.createdAt)}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* CHATS MONITOR */}
+      {section === 'chats' && (
+        <div className="bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden grid grid-cols-1 md:grid-cols-12 min-h-[420px]">
+          <div className="md:col-span-4 border-b md:border-b-0 md:border-r border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800 max-h-[460px] overflow-y-auto">
+            {allThreads.length === 0 ? (
+              <p className="p-6 text-xs text-slate-400 text-center">No chats recorded yet.</p>
+            ) : (
+              allThreads.map((t) => {
+                const u1 = users[t.ownerId];
+                const u2 = users[t.peerId];
+                const active = activeThread?.key === t.key;
+                const last = t.messages[t.messages.length - 1];
+                return (
+                  <button
+                    key={t.key}
+                    type="button"
+                    onClick={() => setSelectedThreadKey(t.key)}
+                    className={`w-full p-3.5 text-left transition-colors ${
+                      active ? 'bg-blue-50 dark:bg-blue-950/40' : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                    }`}
+                  >
+                    <div className="text-xs font-semibold text-slate-900 dark:text-white truncate">
+                      {u1?.name || 'User'} ↔ {u2?.name || 'User'}
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                      {last?.text || (last?.image ? '[Photo]' : '[Sticker]')} · {t.messages.length} msgs
+                    </div>
+                  </button>
+                );
+              })
+            )}
+          </div>
+          <div className="md:col-span-8 p-4 space-y-2.5 max-h-[460px] overflow-y-auto">
+            {!activeThread ? (
+              <p className="text-xs text-slate-400 text-center py-12">Select a conversation to inspect.</p>
+            ) : (
+              activeThread.messages.map((m) => {
+                const sender = users[m.sender];
+                return (
+                  <div
+                    key={m.id}
+                    className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-100 dark:border-slate-800 flex items-start justify-between gap-3"
+                  >
+                    <div className="min-w-0 space-y-1">
+                      <div className="text-[11px] font-semibold text-slate-900 dark:text-white">
+                        {sender?.name || 'User'}{' '}
+                        <span className="text-slate-400 font-normal">· {timeAgo(m.createdAt)}</span>
+                      </div>
+                      {m.image && (
+                        <img
+                          src={m.image}
+                          alt="Chat media"
+                          className="max-w-[180px] max-h-[140px] rounded-lg object-cover mt-1"
+                        />
+                      )}
+                      {m.imageExpired && (
+                        <p className="text-[11px] italic text-slate-400">[Media removed after 10 days]</p>
+                      )}
+                      {m.text && <p className="text-xs text-slate-700 dark:text-slate-300">{m.text}</p>}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onDeleteChatMessage(activeThread.ownerId, activeThread.peerId, m.id)}
+                      className="w-7 h-7 rounded-lg hover:bg-red-50 dark:hover:bg-red-950/40 text-red-500 flex items-center justify-center shrink-0"
+                      aria-label="Delete message"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ANNOUNCEMENTS */}
+      {section === 'announcements' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+          <form
+            onSubmit={handleSubmitAnnouncement}
+            className="lg:col-span-5 bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-3 h-fit"
+          >
+            <h2 className="font-display font-bold text-sm text-slate-900 dark:text-white flex items-center gap-2">
+              <Megaphone className="w-4 h-4 text-[#0066FF]" />
+              <span>Broadcast Announcement</span>
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Every student and member on Ikirezi App will see this notice immediately on HOME and in Notifications.
+            </p>
+            <input
+              type="text"
+              value={annTitle}
+              onChange={(e) => setAnnTitle(e.target.value)}
+              maxLength={120}
+              placeholder="Announcement title..."
+              className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#0066FF]"
+              required
+            />
+            <textarea
+              rows={4}
+              value={annBody}
+              onChange={(e) => setAnnBody(e.target.value)}
+              maxLength={1500}
+              placeholder="Write the message for all users..."
+              className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#0066FF]"
+              required
+            />
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setAnnPriority('info')}
+                className={`py-2 rounded-xl text-xs font-semibold border transition-colors ${
+                  annPriority === 'info'
+                    ? 'bg-blue-50 dark:bg-blue-950/50 border-[#0066FF] text-[#0066FF]'
+                    : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                Normal Notice
+              </button>
+              <button
+                type="button"
+                onClick={() => setAnnPriority('urgent')}
+                className={`py-2 rounded-xl text-xs font-semibold border transition-colors ${
+                  annPriority === 'urgent'
+                    ? 'bg-amber-50 dark:bg-amber-950/50 border-amber-500 text-amber-700 dark:text-amber-400'
+                    : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400'
+                }`}
+              >
+                Urgent Notice
+              </button>
+            </div>
+            <button
+              type="submit"
+              disabled={annBusy}
+              className="w-full py-2.5 rounded-xl bg-[#0066FF] hover:bg-[#1D4ED8] disabled:opacity-60 text-white text-sm font-semibold flex items-center justify-center gap-2 tap-bounce"
+            >
+              <Send className="w-4 h-4" />
+              <span>{annBusy ? 'Publishing...' : 'Send to All Users'}</span>
+            </button>
+          </form>
+
+          <div className="lg:col-span-7 bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-3">
+            <h2 className="font-display font-bold text-sm text-slate-900 dark:text-white">
+              Active Announcements ({announcements.length})
+            </h2>
+            {announcements.length === 0 ? (
+              <p className="text-xs text-slate-400 py-8 text-center">No announcements published yet.</p>
+            ) : (
+              <div className="space-y-3">
+                {announcements.map((a) => (
+                  <div
+                    key={a.id}
+                    className={`rounded-xl border p-4 flex items-start justify-between gap-3 ${
+                      a.priority === 'urgent'
+                        ? 'bg-amber-50/70 dark:bg-amber-950/25 border-amber-200 dark:border-amber-800/60'
+                        : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-800'
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="text-[10px] font-bold uppercase tracking-wide text-[#0066FF] dark:text-[#60A5FA]">
+                          {a.priority}
+                        </span>
+                        <span className="text-[11px] text-slate-400">{timeAgo(a.createdAt)}</span>
+                      </div>
+                      <h3 className="font-semibold text-sm text-slate-900 dark:text-white mt-0.5">
+                        {a.title}
+                      </h3>
+                      <p className="text-xs text-slate-600 dark:text-slate-300 mt-1 whitespace-pre-wrap">
+                        {a.body}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => onDeleteAnnouncement(a.id)}
+                      className="w-8 h-8 rounded-lg hover:bg-red-50 dark:hover:bg-red-950/40 text-red-500 flex items-center justify-center shrink-0"
+                      aria-label="Delete announcement"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function StatCard({
+  label,
+  value,
+  sub,
+  accent = 'blue',
+}: {
+  label: string;
+  value: number;
+  sub: string;
+  accent?: 'blue' | 'emerald' | 'amber';
+}) {
+  const color =
+    accent === 'emerald'
+      ? 'text-emerald-600 dark:text-emerald-400'
+      : accent === 'amber'
+        ? 'text-amber-600 dark:text-amber-400'
+        : 'text-[#0066FF] dark:text-[#60A5FA]';
+  return (
+    <div className="bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 rounded-2xl p-4">
+      <div className="text-xs font-medium text-slate-500 dark:text-slate-400">{label}</div>
+      <div className={`font-display text-2xl sm:text-3xl font-bold mt-1 tabular-nums ${color}`}>
+        {value}
+      </div>
+      <div className="text-[11px] text-slate-400 mt-1">{sub}</div>
+    </div>
+  );
+}
+
+function PolicyRow({
+  label,
+  rule,
+  note,
+  badgeColor,
+}: {
+  label: string;
+  rule: string;
+  note: string;
+  badgeColor: string;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-2 py-1.5 border-b border-slate-100 dark:border-slate-800/70 last:border-0">
+      <div className="min-w-0">
+        <div className="font-medium text-slate-800 dark:text-slate-200 truncate">{label}</div>
+        <div className="text-[11px] text-slate-400">{note}</div>
+      </div>
+      <span className={`px-2.5 py-1 rounded-lg text-[11px] font-bold shrink-0 ${badgeColor}`}>
+        {rule}
+      </span>
+    </div>
+  );
+}

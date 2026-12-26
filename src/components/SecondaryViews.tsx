@@ -1,8 +1,10 @@
-import { ChangeEvent } from 'react';
+import { ChangeEvent, FormEvent, useState } from 'react';
 import {
+  BadgeCheck,
   Bookmark,
   Camera,
   Heart,
+  Megaphone,
   MessageCircle,
   MessageSquareText,
   Music,
@@ -19,6 +21,7 @@ import type {
   AppNotification,
   PostItem,
   UserProfile,
+  VerificationRequestItem,
 } from '../types';
 
 export function NotificationsView({
@@ -45,6 +48,10 @@ export function NotificationsView({
         return <UserPlus className="w-3.5 h-3.5 text-indigo-500" />;
       case 'repost':
         return <Repeat2 className="w-3.5 h-3.5 text-sky-500" />;
+      case 'announcement':
+        return <Megaphone className="w-3.5 h-3.5 text-amber-500" />;
+      case 'verification':
+        return <BadgeCheck className="w-3.5 h-3.5 text-[#0066FF]" />;
     }
   }
 
@@ -310,6 +317,8 @@ export function ProfileView({
   onOpenEditPost,
   onDeletePost,
   onTogglePinPost,
+  verificationRequest,
+  onRequestVerification,
 }: {
   profileId: string;
   currentUserId: string;
@@ -326,13 +335,32 @@ export function ProfileView({
   onOpenEditPost: (postId: string) => void;
   onDeletePost: (postId: string) => void;
   onTogglePinPost: (postId: string) => void;
+  verificationRequest?: VerificationRequestItem | null;
+  onRequestVerification?: (reason: string) => Promise<void>;
 }) {
+  const [verifyFormOpen, setVerifyFormOpen] = useState(false);
+  const [verifyReason, setVerifyReason] = useState('');
+  const [verifyBusy, setVerifyBusy] = useState(false);
+
   const user = users[profileId] || users.lycee_de_ruhango || users[currentUserId];
   if (!user) return null;
 
   const isMe = user.id === currentUserId;
   const isFollowing = user.followers.includes(currentUserId);
   const online = onlineUserIds.includes(user.id);
+
+  async function handleVerifySubmit(e: FormEvent) {
+    e.preventDefault();
+    if (!onRequestVerification) return;
+    setVerifyBusy(true);
+    try {
+      await onRequestVerification(verifyReason.trim());
+      setVerifyFormOpen(false);
+      setVerifyReason('');
+    } finally {
+      setVerifyBusy(false);
+    }
+  }
   const userPosts = posts
     .filter((p) => p.userId === user.id)
     .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.createdAt - a.createdAt);
@@ -419,15 +447,33 @@ export function ProfileView({
             <div className="rounded-full p-1 bg-white dark:bg-[#111622]">
               <UserAvatar src={user.avatar} name={user.name} size="xl" online={online} />
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               {isMe ? (
-                <button
-                  type="button"
-                  onClick={onOpenEditProfile}
-                  className="px-4 py-2 rounded-full text-xs font-semibold bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-900 dark:text-slate-100 tap-bounce"
-                >
-                  Edit Profile & Security
-                </button>
+                <>
+                  {!user.verified && onRequestVerification && (
+                    verificationRequest?.status === 'pending' ? (
+                      <span className="px-3.5 py-2 rounded-full text-xs font-semibold bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-400">
+                        Verification Pending
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setVerifyFormOpen((v) => !v)}
+                        className="px-3.5 py-2 rounded-full text-xs font-semibold bg-blue-50 dark:bg-blue-950/50 text-[#0066FF] dark:text-[#60A5FA] hover:bg-blue-100 flex items-center gap-1.5 tap-bounce"
+                      >
+                        <BadgeCheck className="w-3.5 h-3.5" />
+                        <span>Request Verified</span>
+                      </button>
+                    )
+                  )}
+                  <button
+                    type="button"
+                    onClick={onOpenEditProfile}
+                    className="px-4 py-2 rounded-full text-xs font-semibold bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-900 dark:text-slate-100 tap-bounce"
+                  >
+                    Edit Profile & Security
+                  </button>
+                </>
               ) : (
                 <>
                   <button
@@ -467,6 +513,43 @@ export function ProfileView({
             <p className="text-sm text-slate-700 dark:text-slate-300 mt-3 max-w-xl leading-relaxed">
               {user.bio}
             </p>
+          )}
+
+          {isMe && verifyFormOpen && !user.verified && (
+            <form
+              onSubmit={handleVerifySubmit}
+              className="mt-4 p-4 rounded-2xl bg-blue-50/70 dark:bg-blue-950/25 border border-blue-200 dark:border-blue-800/60 space-y-2.5"
+            >
+              <p className="text-xs font-semibold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                <BadgeCheck className="w-4 h-4 text-[#0066FF]" />
+                <span>Request Official Verified Badge</span>
+              </p>
+              <input
+                type="text"
+                value={verifyReason}
+                onChange={(e) => setVerifyReason(e.target.value)}
+                maxLength={400}
+                placeholder="Tell the admin your role or reason (e.g. Class Prefect, Club Leader)..."
+                className="w-full px-3.5 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#0066FF]"
+                required
+              />
+              <div className="flex items-center gap-2">
+                <button
+                  type="submit"
+                  disabled={verifyBusy}
+                  className="px-4 py-1.5 rounded-xl bg-[#0066FF] hover:bg-[#1D4ED8] text-white text-xs font-semibold tap-bounce"
+                >
+                  {verifyBusy ? 'Sending...' : 'Submit Request'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setVerifyFormOpen(false)}
+                  className="px-3 py-1.5 rounded-xl text-xs text-slate-500 hover:text-slate-700"
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
           )}
 
           <div className="flex items-center gap-6 py-4 my-4 border-y border-slate-100 dark:border-slate-800 text-sm tabular-nums">

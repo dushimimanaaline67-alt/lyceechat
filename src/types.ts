@@ -26,6 +26,8 @@ export interface UserProfile {
   following: string[];
   lastActive: number;
   provider?: 'password' | 'google' | 'google_local';
+  isAdmin?: boolean;
+  email?: string;
 }
 
 export interface ChatMessage {
@@ -34,6 +36,8 @@ export interface ChatMessage {
   receiver: string;
   text: string;
   image?: string | null;
+  imageExpired?: boolean;
+  storagePath?: string | null;
   sticker?: string | null;
   replyTo?: string | null;
   time: string;
@@ -52,7 +56,9 @@ export type NotificationType =
   | 'like'
   | 'comment'
   | 'follow'
-  | 'repost';
+  | 'repost'
+  | 'announcement'
+  | 'verification';
 
 export interface AppNotification {
   id: string;
@@ -74,6 +80,7 @@ export interface StoryItem {
   userId: string;
   mediaType: 'image' | 'video';
   src: string;
+  storagePath?: string | null;
   caption: string;
   createdAt: number;
   seenBy: string[];
@@ -83,6 +90,7 @@ export interface StoryItem {
 export interface PostMediaItem {
   type: 'image' | 'video';
   src: string;
+  storagePath?: string | null;
 }
 
 export interface PostAudio {
@@ -90,6 +98,7 @@ export interface PostAudio {
   label: string;
   startSec: number;
   durationSec: number;
+  storagePath?: string | null;
 }
 
 export interface PostPollOption {
@@ -131,6 +140,26 @@ export interface PostItem {
   comments: PostComment[];
 }
 
+export interface AnnouncementItem {
+  id: string;
+  title: string;
+  body: string;
+  priority: 'info' | 'urgent';
+  authorId: string;
+  authorName: string;
+  createdAt: number;
+}
+
+export interface VerificationRequestItem {
+  userId: string;
+  userName: string;
+  username: string;
+  combination?: string;
+  reason: string;
+  status: 'pending' | 'approved' | 'rejected';
+  createdAt: number;
+}
+
 export interface AppStatePayload {
   users: Record<string, UserProfile>;
   stories: StoryItem[];
@@ -138,6 +167,8 @@ export interface AppStatePayload {
   notes: Record<string, string>;
   mailbox: Mailbox;
   onlineUserIds: string[];
+  announcements?: AnnouncementItem[];
+  verificationRequests?: VerificationRequestItem[];
 }
 
-export type AppTab = 'messages' | 'feed' | 'notifications' | 'explore' | 'profile';
+export type AppTab = 'messages' | 'feed' | 'notifications' | 'explore' | 'profile' | 'admin';

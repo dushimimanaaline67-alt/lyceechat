@@ -9,11 +9,13 @@ import {
   Moon,
   ShieldCheck,
   Sun,
+  UserCog,
   X,
 } from 'lucide-react';
 import { BrandEmblem } from './BrandMark';
 import { PWAInstallButton } from './PWAInstallButton';
 import {
+  ADMIN_EMAIL,
   formatFirebaseAuthError,
   registerWithEmail,
   sendPasswordReset,
@@ -79,6 +81,14 @@ export function AuthView({
   const [forgotError, setForgotError] = useState('');
   const [forgotSent, setForgotSent] = useState(false);
 
+  const [adminOpen, setAdminOpen] = useState(false);
+  const [adminEmail, setAdminEmail] = useState(ADMIN_EMAIL);
+  const [adminPassword, setAdminPassword] = useState('');
+  const [adminShowPw, setAdminShowPw] = useState(false);
+  const [adminIsSetup, setAdminIsSetup] = useState(false);
+  const [adminBusy, setAdminBusy] = useState(false);
+  const [adminError, setAdminError] = useState('');
+
   const pwStrength = useMemo(() => getPasswordStrength(password), [password]);
 
   function switchMode(next: 'login' | 'signup') {
@@ -92,6 +102,14 @@ export function AuthView({
     setForgotError('');
     setForgotSent(false);
     setForgotOpen(true);
+  }
+
+  function openAdminModal() {
+    setAdminEmail(ADMIN_EMAIL);
+    setAdminPassword('');
+    setAdminError('');
+    setAdminIsSetup(false);
+    setAdminOpen(true);
   }
 
   function goToStep2(e: FormEvent) {
@@ -140,7 +158,7 @@ export function AuthView({
       }
       saveLocalStore(store);
       syncUserMetaToFirestore(fbUser, profile.combination || '').catch(() => {});
-      onAuthenticated(profile, 'Account created successfully.');
+      onAuthenticated(profile, 'Account created! Check your email to verify.');
     } catch (err) {
       const msg = formatFirebaseAuthError(err);
       if (msg) setError(msg);
@@ -180,6 +198,47 @@ export function AuthView({
       if (msg) setError(msg);
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function handleAdminSubmit(e: FormEvent) {
+    e.preventDefault();
+    setAdminError('');
+    if (!EMAIL_REGEX.test(adminEmail.trim())) {
+      return setAdminError('Please enter a valid admin email address.');
+    }
+    if (adminPassword.length < 6) {
+      return setAdminError('Password must be at least 6 characters.');
+    }
+    setAdminBusy(true);
+    try {
+      const fbUser = adminIsSetup
+        ? await registerWithEmail(adminEmail.trim(), adminPassword, 'Lycée de Ruhango')
+        : await signInWithEmail(adminEmail.trim(), adminPassword);
+      const store = loadLocalStore();
+      const profile = buildUserProfileFromFirebase(
+        fbUser,
+        undefined,
+        store.users[fbUser.uid]
+      );
+      store.users[profile.id] = profile;
+      if (!store.mailboxes[profile.id]) {
+        store.mailboxes[profile.id] = { chats: {}, notifications: [] };
+      }
+      saveLocalStore(store);
+      syncUserMetaToFirestore(fbUser, profile.combination || '').catch(() => {});
+      setAdminOpen(false);
+      onAuthenticated(
+        profile,
+        profile.isAdmin
+          ? 'Welcome to Ikirezi Admin Console.'
+          : `Signed in as ${profile.name}`
+      );
+    } catch (err) {
+      const msg = formatFirebaseAuthError(err);
+      if (msg) setAdminError(msg);
+    } finally {
+      setAdminBusy(false);
     }
   }
 
@@ -232,7 +291,7 @@ export function AuthView({
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-[#070A10] flex items-center justify-center p-4 sm:p-6">
       <div className="w-full max-w-5xl bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 rounded-3xl overflow-hidden shadow-xl grid grid-cols-1 lg:grid-cols-12 items-stretch modal-pop">
-        {/* Left editorial hero — icon emblem only */}
+        {/* Left editorial hero */}
         <div className="hidden lg:block lg:col-span-6 relative min-h-[620px] bg-slate-900">
           <img
             src="/src/assets/images/lruh_auth_hero_1798283253961.jpg"
@@ -241,15 +300,16 @@ export function AuthView({
             className="w-full h-full object-cover"
           />
           <div className="absolute inset-0 bg-gradient-to-t from-slate-950/90 via-slate-950/35 to-slate-950/20 flex flex-col justify-between p-10 text-white">
-            <div className="flex items-center">
+            <div className="flex items-center gap-3">
               <BrandEmblem className="w-12 h-12" />
+              <span className="font-display text-xl font-bold tracking-tight">Ikirezi App</span>
             </div>
             <div className="space-y-3 max-w-md">
               <h1 className="font-display text-4xl font-bold leading-tight text-balance">
                 Connect with your campus, classmates, and stories.
               </h1>
               <p className="text-sm text-slate-200/90 leading-relaxed">
-                Real-time messaging, 24-hour stories, trimmed song posts, and classmate discovery built for Lycée de Ruhango.
+                Ikirezi App brings real-time messaging, 24-hour stories, trimmed song posts, and announcements for Lycée de Ruhango.
               </p>
             </div>
           </div>
@@ -257,27 +317,42 @@ export function AuthView({
 
         {/* Right form panel */}
         <div className="lg:col-span-6 p-6 sm:p-10 flex flex-col justify-center relative">
-          <button
-            type="button"
-            onClick={onToggleTheme}
-            className="absolute top-5 right-5 w-10 h-10 rounded-full border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center tap-bounce"
-            aria-label="Toggle theme"
-          >
-            {theme === 'dark' ? (
-              <Sun className="w-4 h-4 text-amber-400" />
-            ) : (
-              <Moon className="w-4 h-4 text-[#0066FF]" />
-            )}
-          </button>
+          {/* Small Admin person icon + Theme toggle */}
+          <div className="absolute top-5 right-5 flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={openAdminModal}
+              className="w-9 h-9 rounded-full border border-slate-200 dark:border-slate-700 hover:bg-blue-50 dark:hover:bg-blue-950/40 text-slate-500 hover:text-[#0066FF] dark:text-slate-400 dark:hover:text-[#60A5FA] flex items-center justify-center tap-bounce"
+              aria-label="Admin sign in"
+              title="Admin Sign In"
+            >
+              <UserCog className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={onToggleTheme}
+              className="w-9 h-9 rounded-full border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center tap-bounce"
+              aria-label="Toggle theme"
+            >
+              {theme === 'dark' ? (
+                <Sun className="w-4 h-4 text-amber-400" />
+              ) : (
+                <Moon className="w-4 h-4 text-[#0066FF]" />
+              )}
+            </button>
+          </div>
 
-          <div className="flex items-center mb-6 lg:hidden">
-            <BrandEmblem className="w-11 h-11" />
+          <div className="flex items-center gap-2.5 mb-6 lg:hidden">
+            <BrandEmblem className="w-10 h-10" />
+            <span className="font-display text-lg font-bold text-slate-900 dark:text-white tracking-tight">
+              Ikirezi App
+            </span>
           </div>
 
           <div className="mb-5">
             <h2 className="font-display text-2xl font-bold text-slate-900 dark:text-white tracking-tight">
               {mode === 'login'
-                ? 'Welcome back'
+                ? 'Welcome to Ikirezi App'
                 : signupStep === 1
                   ? 'Create your account'
                   : 'Complete your profile'}
@@ -389,7 +464,6 @@ export function AuthView({
             </form>
           ) : signupStep === 1 ? (
             <form onSubmit={goToStep2} className="space-y-3.5">
-              {/* Hidden honeypot for basic bot deterrence */}
               <input
                 type="text"
                 name="website"
@@ -638,6 +712,96 @@ export function AuthView({
         </div>
       </div>
 
+      {/* Admin Login Modal */}
+      {adminOpen && (
+        <div className="fixed inset-0 z-50 bg-black/65 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-sm bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 rounded-2xl p-6 shadow-2xl modal-pop">
+            <div className="flex items-center justify-between mb-3">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-xl bg-blue-50 dark:bg-blue-950/60 text-[#0066FF] flex items-center justify-center">
+                  <UserCog className="w-4 h-4" />
+                </div>
+                <h3 className="font-display font-bold text-base text-slate-900 dark:text-white">
+                  {adminIsSetup ? 'Activate Admin Account' : 'Admin Sign In'}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAdminOpen(false)}
+                className="w-9 h-9 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center text-slate-500"
+                aria-label="Close"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mb-4 leading-relaxed">
+              {adminIsSetup
+                ? 'First-time setup: create the official school admin login on Firebase using your chosen password (min 6 characters).'
+                : 'Sign in with the official Lycée de Ruhango administrator email to manage users, posts, verification, and announcements.'}
+            </p>
+            <form onSubmit={handleAdminSubmit} className="space-y-3">
+              <input
+                type="email"
+                value={adminEmail}
+                onChange={(e) => setAdminEmail(e.target.value)}
+                placeholder={ADMIN_EMAIL}
+                autoComplete="email"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#0066FF]"
+                required
+              />
+              <div className="relative">
+                <input
+                  type={adminShowPw ? 'text' : 'password'}
+                  value={adminPassword}
+                  onChange={(e) => setAdminPassword(e.target.value)}
+                  placeholder="Enter admin password"
+                  autoComplete={adminIsSetup ? 'new-password' : 'current-password'}
+                  className="w-full pl-3.5 pr-10 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#0066FF]"
+                  required
+                />
+                <button
+                  type="button"
+                  onClick={() => setAdminShowPw((v) => !v)}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400"
+                  aria-label="Toggle password visibility"
+                >
+                  {adminShowPw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+              {adminError && (
+                <p className="text-xs text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/40 px-3.5 py-2.5 rounded-xl">
+                  {adminError}
+                </p>
+              )}
+              <button
+                type="submit"
+                disabled={adminBusy}
+                className="w-full py-2.5 rounded-xl bg-[#0066FF] hover:bg-[#1D4ED8] disabled:opacity-60 text-white font-semibold text-sm tap-bounce"
+              >
+                {adminBusy
+                  ? 'Please wait...'
+                  : adminIsSetup
+                    ? 'Create Admin Account'
+                    : 'Sign In as Admin'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAdminIsSetup((v) => !v);
+                  setAdminError('');
+                }}
+                className="w-full text-[11px] font-medium text-[#0066FF] dark:text-[#60A5FA] hover:underline pt-1"
+              >
+                {adminIsSetup
+                  ? 'Already registered? Sign in instead'
+                  : 'First time? Register admin account on Firebase'}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Password Reset Modal */}
       {forgotOpen && (
         <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="w-full max-w-sm bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 rounded-2xl p-6 shadow-2xl modal-pop">

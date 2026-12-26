@@ -15,9 +15,9 @@ export default defineConfig(() => {
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
           id: '/',
-          name: 'Lycée de Ruhango',
-          short_name: 'Ruhango',
-          description: 'Real-time messaging, stories, audio posts, polls, and community social hub for Lycée de Ruhango.',
+          name: 'Ikirezi App',
+          short_name: 'Ikirezi',
+          description: 'Ikirezi App — Real-time messaging, stories, audio posts, polls, and campus community hub for Lycée de Ruhango.',
           theme_color: '#0066FF',
           background_color: '#070A10',
           display: 'standalone',

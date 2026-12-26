@@ -22,21 +22,26 @@ import {
 import { UserAvatar, VerifiedBadge } from './BrandMark';
 import { CaptionText } from './CaptionText';
 import { NotesAndStoriesBar } from './StoriesBar';
+import { AnnouncementBanner } from './AnnouncementBanner';
 import {
   copyToClipboard,
   daysLeftLabel,
   REACTION_EMOJIS,
   timeAgo,
 } from '../utils/media';
-import type { PostItem, StoryItem, UserProfile } from '../types';
+import type { AnnouncementItem, PostItem, StoryItem, UserProfile } from '../types';
 
 export function FeedView({
   currentUserId,
+  isAdmin = false,
   users,
   posts,
   stories,
   notes,
+  announcements = [],
+  dismissedAnnouncementIds = [],
   paused = false,
+  onDismissAnnouncement,
   onSaveNote,
   onOpenCreateStory,
   onOpenCreatePost,
@@ -57,11 +62,15 @@ export function FeedView({
   onToast,
 }: {
   currentUserId: string;
+  isAdmin?: boolean;
   users: Record<string, UserProfile>;
   posts: PostItem[];
   stories: StoryItem[];
   notes: Record<string, string>;
+  announcements?: AnnouncementItem[];
+  dismissedAnnouncementIds?: string[];
   paused?: boolean;
+  onDismissAnnouncement?: (id: string) => void;
   onSaveNote: (text: string) => Promise<void>;
   onOpenCreateStory: () => void;
   onOpenCreatePost: () => void;
@@ -371,6 +380,14 @@ export function FeedView({
 
   return (
     <div className="max-w-2xl mx-auto px-3 sm:px-6 py-4 sm:py-6">
+      {announcements.length > 0 && onDismissAnnouncement && (
+        <AnnouncementBanner
+          announcements={announcements}
+          dismissedIds={dismissedAnnouncementIds}
+          onDismiss={onDismissAnnouncement}
+        />
+      )}
+
       <NotesAndStoriesBar
         currentUserId={currentUserId}
         users={users}
@@ -521,6 +538,22 @@ export function FeedView({
                               <User className="w-4 h-4 text-slate-400" />
                               <span>View Profile</span>
                             </button>
+                            {isAdmin && (
+                              <>
+                                <div className="my-1 h-px bg-slate-100 dark:bg-slate-800" />
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setOpenMenuPostId(null);
+                                    setConfirmDeleteId(post.id);
+                                  }}
+                                  className="w-full px-3.5 py-2.5 text-left text-xs font-semibold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 flex items-center gap-2.5"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                  <span>Admin Delete Post</span>
+                                </button>
+                              </>
+                            )}
                           </>
                         ) : (
                           <>
