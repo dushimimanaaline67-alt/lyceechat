@@ -30,7 +30,7 @@ import firebaseConfig from '../../firebase-applet-config.json';
 
 const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
 
-export const ADMIN_EMAIL = 'lyceederuhango@gmail.com';
+export const ADMIN_EMAIL = 'kwitondaapacifique@gmail.com';
 export function isAdminEmail(email?: string | null): boolean {
   return Boolean(email && email.trim().toLowerCase() === ADMIN_EMAIL);
 }
