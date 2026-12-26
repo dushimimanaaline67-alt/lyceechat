@@ -210,7 +210,7 @@ export function formatFirebaseAuthError(error: unknown): string | null {
     case 'auth/unauthorized-domain':
       return 'This domain is not authorized for Firebase sign-in. Add your Netlify domain in Firebase Console → Authentication → Settings → Authorized domains.';
     case 'auth/operation-not-allowed':
-      return 'This sign-in method is not enabled yet. Enable Email/Password in Firebase Console → Authentication → Sign-in method.';
+      return 'Email/Password sign-in is disabled in Firebase Console → Authentication → Sign-in method. Enable it there, or click Continue with Google below to sign in right away.';
     case 'auth/requires-recent-login':
       return 'For security, please sign out and sign in again before changing your password.';
     case 'auth/user-disabled':
