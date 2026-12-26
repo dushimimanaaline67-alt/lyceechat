@@ -67,6 +67,21 @@ export function MessagesView({
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const typingTimerRef = useRef<number | null>(null);
 
+  // Restore saved draft whenever user switches or reopens a conversation
+  useEffect(() => {
+    if (!activePeerId) {
+      setDraft('');
+      return;
+    }
+    try {
+      const raw = localStorage.getItem('ikirezi_msg_drafts_v1');
+      const map = raw ? (JSON.parse(raw) as Record<string, string>) : {};
+      setDraft(map[`${currentUserId}__${activePeerId}`] || '');
+    } catch {
+      setDraft('');
+    }
+  }, [activePeerId, currentUserId]);
+
   const otherUsers = useMemo(() => {
     const q = search.trim().toLowerCase();
     return Object.values(users)
@@ -114,9 +129,23 @@ export function MessagesView({
     };
   }, []);
 
+  function persistDraft(peerId: string, val: string) {
+    try {
+      const raw = localStorage.getItem('ikirezi_msg_drafts_v1');
+      const map = raw ? (JSON.parse(raw) as Record<string, string>) : {};
+      const key = `${currentUserId}__${peerId}`;
+      if (val) map[key] = val;
+      else delete map[key];
+      localStorage.setItem('ikirezi_msg_drafts_v1', JSON.stringify(map));
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
   function handleDraftChange(val: string) {
     setDraft(val);
     if (!activePeerId) return;
+    persistDraft(activePeerId, val);
     onTyping(activePeerId, Boolean(val.trim()));
     if (typingTimerRef.current) window.clearTimeout(typingTimerRef.current);
     if (val.trim()) {
@@ -152,6 +181,7 @@ export function MessagesView({
           : null,
       });
       setDraft('');
+      persistDraft(activePeerId, '');
       setPhotoPreview(null);
       setReplyTarget(null);
       setTrayMode('none');

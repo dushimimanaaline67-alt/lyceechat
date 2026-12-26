@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { BrandEmblem } from './BrandMark';
 import { PWAInstallButton } from './PWAInstallButton';
+import schoolLogoHq from '../assets/images/ikirezi_school_logo_hq_1798309411157.jpg';
 import {
   ADMIN_EMAIL,
   formatFirebaseAuthError,
@@ -291,27 +292,30 @@ export function AuthView({
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-[#070A10] flex items-center justify-center p-4 sm:p-6">
       <div className="w-full max-w-5xl bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 rounded-3xl overflow-hidden shadow-xl grid grid-cols-1 lg:grid-cols-12 items-stretch modal-pop">
-        {/* Left editorial hero */}
-        <div className="hidden lg:block lg:col-span-6 relative min-h-[620px] bg-slate-900">
-          <img
-            src="/src/assets/images/lruh_auth_hero_1798283253961.jpg"
-            alt="Students on campus at Lycée de Ruhango"
-            referrerPolicy="no-referrer"
-            className="w-full h-full object-cover"
-          />
-          <div className="absolute inset-0 bg-gradient-to-t from-slate-950/90 via-slate-950/35 to-slate-950/20 flex flex-col justify-between p-10 text-white">
-            <div className="flex items-center gap-3">
-              <BrandEmblem className="w-12 h-12" />
-              <span className="font-display text-xl font-bold tracking-tight">Ikirezi App</span>
+        {/* Left school identity panel with HQ logo */}
+        <div className="hidden lg:flex lg:col-span-6 relative min-h-[620px] bg-gradient-to-br from-[#06122B] via-[#0B2252] to-[#0052CC] flex-col justify-between p-10 text-white overflow-hidden">
+          <div className="flex items-center gap-3 relative z-10">
+            <BrandEmblem className="w-11 h-11" />
+            <span className="font-display text-xl font-bold tracking-tight">Ikirezi App</span>
+          </div>
+
+          <div className="relative z-10 flex flex-col items-center justify-center my-6">
+            <div className="w-full max-w-[340px] aspect-square rounded-3xl bg-white p-5 shadow-2xl ring-1 ring-white/20 flex items-center justify-center">
+              <img
+                src={schoolLogoHq}
+                alt="Lycée de Ruhango Ikirezi & Emeru Intwari TVET School official logo"
+                className="w-full h-full object-contain"
+              />
             </div>
-            <div className="space-y-3 max-w-md">
-              <h1 className="font-display text-4xl font-bold leading-tight text-balance">
-                Connect with your campus, classmates, and stories.
-              </h1>
-              <p className="text-sm text-slate-200/90 leading-relaxed">
-                Ikirezi App brings real-time messaging, 24-hour stories, trimmed song posts, and announcements for Lycée de Ruhango.
-              </p>
-            </div>
+          </div>
+
+          <div className="space-y-2.5 max-w-md relative z-10">
+            <h1 className="font-display text-3xl font-bold leading-tight text-balance">
+              Lycée de Ruhango Ikirezi
+            </h1>
+            <p className="text-sm text-blue-100/90 leading-relaxed">
+              Education For Development — connect with classmates, share 24-hour stories, audio posts, and official campus updates.
+            </p>
           </div>
         </div>
 
@@ -342,8 +346,14 @@ export function AuthView({
             </button>
           </div>
 
-          <div className="flex items-center gap-2.5 mb-6 lg:hidden">
-            <BrandEmblem className="w-10 h-10" />
+          <div className="flex flex-col items-center mb-5 lg:hidden">
+            <div className="w-28 h-28 rounded-2xl bg-white p-2 shadow-md ring-1 ring-slate-200 dark:ring-slate-700 flex items-center justify-center mb-3">
+              <img
+                src={schoolLogoHq}
+                alt="Lycée de Ruhango Ikirezi official logo"
+                className="w-full h-full object-contain"
+              />
+            </div>
             <span className="font-display text-lg font-bold text-slate-900 dark:text-white tracking-tight">
               Ikirezi App
             </span>

@@ -235,19 +235,25 @@ service cloud.firestore {
 
       allow update: if isVerified()
         && isValidId(userId)
-        && isValidPublicProfile(incoming(), userId)
         && incoming().uid == existing().uid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
           (isOwner(userId)
+            && isValidPublicProfile(incoming(), userId)
             && (incoming().verified == existing().verified || isAdmin())
             && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'username', 'bio', 'age', 'combination', 'avatarUrl', 'coverPhotoUrl', 'following', 'lastActiveMs', 'verified', 'updatedAt']))
-          || (isVerified()
-            && incoming().verified == existing().verified
+          || (incoming().verified == existing().verified
             && incoming().diff(existing()).affectedKeys().hasOnly(['followers', 'updatedAt'])
-            && incoming().followers.toSet().difference(existing().get('followers', []).toSet()).hasOnly([request.auth.uid])
-            && existing().get('followers', []).toSet().difference(incoming().followers.toSet()).hasOnly([request.auth.uid]))
+            && isValidStringList(incoming().followers, 500)
+            && (
+              !('followers' in existing())
+              || !(existing().followers is list)
+              || (
+                incoming().followers.toSet().difference(existing().followers.toSet()).hasOnly([request.auth.uid])
+                && existing().followers.toSet().difference(incoming().followers.toSet()).hasOnly([request.auth.uid])
+              )
+            ))
           || (isAdmin()
             && incoming().diff(existing()).affectedKeys().hasOnly(['verified', 'updatedAt']))
         );

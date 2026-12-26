@@ -56,6 +56,7 @@ export function AdminDashboard({
   onPublishAnnouncement,
   onDeleteAnnouncement,
   onDeleteUserAccount,
+  onDeleteAllNonAdminAccounts,
   onRunCleanup,
 }: {
   currentUser: UserProfile;
@@ -81,6 +82,7 @@ export function AdminDashboard({
   }) => Promise<void>;
   onDeleteAnnouncement: (id: string) => void;
   onDeleteUserAccount: (userId: string) => Promise<void>;
+  onDeleteAllNonAdminAccounts: () => Promise<void>;
   onRunCleanup: () => Promise<{
     removedPosts: number;
     removedStories: number;
@@ -99,6 +101,8 @@ export function AdminDashboard({
   const [contentFilter, setContentFilter] = useState<'posts' | 'stories' | 'media'>('posts');
   const [confirmDeleteUserId, setConfirmDeleteUserId] = useState<string | null>(null);
   const [deletingUserId, setDeletingUserId] = useState<string | null>(null);
+  const [confirmResetAll, setConfirmResetAll] = useState(false);
+  const [resetAllBusy, setResetAllBusy] = useState(false);
 
   async function handleConfirmDeleteUser(userId: string) {
     setDeletingUserId(userId);
@@ -107,6 +111,16 @@ export function AdminDashboard({
       setConfirmDeleteUserId(null);
     } finally {
       setDeletingUserId(null);
+    }
+  }
+
+  async function handleConfirmResetAll() {
+    setResetAllBusy(true);
+    try {
+      await onDeleteAllNonAdminAccounts();
+      setConfirmResetAll(false);
+    } finally {
+      setResetAllBusy(false);
     }
   }
 
@@ -509,17 +523,60 @@ export function AdminDashboard({
               <h2 className="font-display font-bold text-sm text-slate-900 dark:text-white">
                 All Registered Accounts ({filteredUsers.length})
               </h2>
-              <div className="relative w-full sm:w-64">
-                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={userSearch}
-                  onChange={(e) => setUserSearch(e.target.value)}
-                  placeholder="Filter users..."
-                  className="w-full pl-8 pr-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#0066FF]"
-                />
+              <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+                <div className="relative flex-1 sm:w-56">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={userSearch}
+                    onChange={(e) => setUserSearch(e.target.value)}
+                    placeholder="Filter users..."
+                    className="w-full pl-8 pr-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#0066FF]"
+                  />
+                </div>
+                {userList.some((u) => !u.isAdmin && u.id !== currentUser.id) && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmResetAll((v) => !v)}
+                    className="px-3 py-1.5 rounded-xl bg-red-50 dark:bg-red-950/40 text-red-600 dark:text-red-400 hover:bg-red-100 dark:hover:bg-red-950/70 text-xs font-semibold flex items-center gap-1.5 shrink-0 tap-bounce"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span>Keep Only Admin</span>
+                  </button>
+                )}
               </div>
             </div>
+
+            {confirmResetAll && (
+              <div className="mx-4 mt-3 rounded-xl border border-red-200 dark:border-red-900/70 bg-red-50/80 dark:bg-red-950/35 p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+                <div className="text-red-800 dark:text-red-200 min-w-0">
+                  <p className="font-bold">
+                    Delete all {userList.filter((u) => !u.isAdmin && u.id !== currentUser.id).length} other account(s) from Firebase?
+                  </p>
+                  <p className="opacity-85 mt-0.5">
+                    Removes all non-admin profiles, posts, stories, notes, and messages so everyone starts fresh. Your admin account (Lycée de Ruhango) is kept safe.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setConfirmResetAll(false)}
+                    disabled={resetAllBusy}
+                    className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-semibold"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleConfirmResetAll}
+                    disabled={resetAllBusy}
+                    className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white font-semibold"
+                  >
+                    {resetAllBusy ? 'Deleting...' : 'Delete All Others'}
+                  </button>
+                </div>
+              </div>
+            )}
             <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-[460px] overflow-y-auto">
               {filteredUsers.map((u) => {
                 const online = onlineUserIds.includes(u.id);

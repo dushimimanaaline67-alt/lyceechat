@@ -48,11 +48,13 @@ import {
   cleanupDuplicateLyceeAccounts,
   createAnnouncementInFirestore,
   decideVerificationInFirestore,
+  deleteAllNonAdminAccounts,
   deleteAnnouncementInFirestore,
   deleteMessageFromFirestore,
   deletePostFromFirestore,
   deleteStoryFromFirestore,
   deleteUserAccountFromFirestore,
+  ensurePublicProfileExists,
   formatFirestoreWriteError,
   markMessageSeenInFirestore,
   prepareMediaForCloud,
@@ -110,7 +112,11 @@ interface ToastItem {
 const THEME_KEY = 'lruh_chat_theme';
 const DISMISSED_ANN_KEY = 'ikirezi_dismissed_announcements';
 const READ_NOTIFS_KEY = 'ikirezi_read_notifications';
+const LAST_TAB_KEY = 'ikirezi_last_tab';
+const LAST_PEER_KEY = 'ikirezi_last_peer';
+const PENDING_PROFILE_KEY = 'ikirezi_pending_profile';
 const ONLINE_WINDOW_MS = 5 * 60 * 1000;
+const VALID_TABS: AppTab[] = ['messages', 'feed', 'notifications', 'explore', 'profile', 'admin'];
 
 function makeId(prefix: string): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -163,8 +169,21 @@ export default function App() {
   });
 
   const [typingUserIds] = useState<string[]>([]);
-  const [activeTab, setActiveTab] = useState<AppTab>('feed');
-  const [activePeerId, setActivePeerId] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<AppTab>(() => {
+    try {
+      const saved = localStorage.getItem(LAST_TAB_KEY) as AppTab | null;
+      return saved && VALID_TABS.includes(saved) ? saved : 'feed';
+    } catch {
+      return 'feed';
+    }
+  });
+  const [activePeerId, setActivePeerId] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem(LAST_PEER_KEY) || null;
+    } catch {
+      return null;
+    }
+  });
   const [profileId, setProfileId] = useState<string>('');
   const [exploreSearch, setExploreSearch] = useState('');
 
@@ -185,7 +204,31 @@ export default function App() {
 
   useEffect(() => {
     activePeerRef.current = activePeerId;
+    try {
+      if (activePeerId) localStorage.setItem(LAST_PEER_KEY, activePeerId);
+      else localStorage.removeItem(LAST_PEER_KEY);
+    } catch {
+      // Ignore storage errors
+    }
   }, [activePeerId]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(LAST_TAB_KEY, activeTab);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [activeTab]);
+
+  // Remove old legacy local-only account caches once on startup
+  useEffect(() => {
+    try {
+      localStorage.removeItem('ikirezi_app_state_v1');
+      localStorage.removeItem('lruh_chat_local_state_v1');
+    } catch {
+      // Ignore
+    }
+  }, []);
 
   useEffect(() => {
     currentUserRef.current = currentUser;
@@ -238,18 +281,42 @@ export default function App() {
         return;
       }
 
+      let pendingSaved: UserProfile | undefined;
+      try {
+        const raw = localStorage.getItem(PENDING_PROFILE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw) as UserProfile;
+          if (parsed && parsed.id === fbUser.uid) pendingSaved = parsed;
+        }
+      } catch {
+        // Ignore
+      }
+
       const profile = buildUserProfileFromFirebase(
         fbUser,
         undefined,
-        currentUserRef.current?.id === fbUser.uid ? currentUserRef.current : undefined
+        currentUserRef.current?.id === fbUser.uid ? currentUserRef.current : pendingSaved
       );
       setCurrentUser(profile);
       setEmailVerified(fbUser.emailVerified);
       setProfileId((prev) => prev || profile.id);
+      if (!profile.isAdmin) {
+        setActiveTab((prev) => (prev === 'admin' ? 'feed' : prev));
+      }
       setBooting(false);
 
       if (fbUser.emailVerified) {
-        syncPublicProfileToFirestore(profile).catch(() => {});
+        ensurePublicProfileExists(profile)
+          .then(() => {
+            if (pendingSaved) {
+              try {
+                localStorage.removeItem(PENDING_PROFILE_KEY);
+              } catch {
+                // Ignore
+              }
+            }
+          })
+          .catch(() => {});
         syncUserMetaToFirestore(fbUser, profile.combination || '').catch(() => {});
         if (profile.isAdmin && !cleanedDupLyceeRef.current) {
           cleanedDupLyceeRef.current = true;
@@ -517,8 +584,15 @@ export default function App() {
     setEmailVerified(verified);
     setActiveTab(user.isAdmin || isAdminEmail(user.email) ? 'admin' : 'feed');
     setActivePeerId(null);
-    if (verified && auth.currentUser) {
-      syncPublicProfileToFirestore(user).catch(() => {});
+    if (!verified) {
+      // Save signup details locally so closing the app to verify email preserves everything
+      try {
+        localStorage.setItem(PENDING_PROFILE_KEY, JSON.stringify(user));
+      } catch {
+        // Ignore
+      }
+    } else if (auth.currentUser) {
+      ensurePublicProfileExists(user).catch(() => {});
       syncUserMetaToFirestore(auth.currentUser, user.combination || '').catch(() => {});
     }
     if (message) showToast(message);
@@ -529,6 +603,13 @@ export default function App() {
       await firebaseSignOut();
     } catch {
       // Clear local session state even if offline
+    }
+    try {
+      localStorage.removeItem(LAST_TAB_KEY);
+      localStorage.removeItem(LAST_PEER_KEY);
+      localStorage.removeItem(PENDING_PROFILE_KEY);
+    } catch {
+      // Ignore
     }
     setCurrentUser(null);
     setEmailVerified(false);
@@ -688,7 +769,7 @@ export default function App() {
       [targetId]: { ...target, followers: targetFollowers },
     }));
     try {
-      await updateFollowRelationInFirestore(currentUser.id, targetId, willFollow);
+      await updateFollowRelationInFirestore(currentUser.id, targetId, willFollow, me);
       showToast(willFollow ? `Following ${target.name}.` : `Unfollowed ${target.name}.`);
     } catch (err) {
       // Roll back optimistic state on error
@@ -1295,6 +1376,26 @@ export default function App() {
     }
   }
 
+  async function handleDeleteAllOtherAccounts() {
+    if (!currentUser?.isAdmin) return;
+    try {
+      const res = await deleteAllNonAdminAccounts(currentUser.id);
+      setCloudUsers((prev) => {
+        const me = prev[currentUser.id];
+        return me ? { [currentUser.id]: me } : {};
+      });
+      setPosts((prev) => prev.filter((p) => p.userId === currentUser.id));
+      setStories((prev) => prev.filter((s) => s.userId === currentUser.id));
+      setAdminAllMessages([]);
+      setUserMessages([]);
+      showToast(
+        `Reset complete: removed ${res.deletedAccounts} account(s), ${res.deletedPosts} posts, ${res.deletedStories} stories, ${res.deletedMessages} messages. Only your admin account remains.`
+      );
+    } catch (err) {
+      showToast(formatFirestoreWriteError(err));
+    }
+  }
+
   async function handlePublishAnnouncement(payload: {
     title: string;
     body: string;
@@ -1793,6 +1894,7 @@ export default function App() {
             onPublishAnnouncement={handlePublishAnnouncement}
             onDeleteAnnouncement={handleDeleteAnnouncement}
             onDeleteUserAccount={handleDeleteUserAccount}
+            onDeleteAllNonAdminAccounts={handleDeleteAllOtherAccounts}
             onRunCleanup={handleRunCleanup}
           />
         )}

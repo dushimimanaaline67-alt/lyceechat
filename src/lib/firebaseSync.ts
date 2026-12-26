@@ -592,6 +592,39 @@ export function subscribeAllMessagesForAdmin(
 
 // ---------- Profile & Follow Writes ----------
 
+/**
+ * Safe boot/login sync: creates the user's Firestore profile ONLY if missing.
+ * If the profile already exists, it NEVER overwrites saved name, bio, age,
+ * combination, avatar, or cover photo! It only touches lastActiveMs (and
+ * auto-promotes kwitondaapacifique@gmail.com to verified official Lycée).
+ */
+export async function ensurePublicProfileExists(user: UserProfile): Promise<void> {
+  const fbUser = auth.currentUser;
+  if (!fbUser || !fbUser.emailVerified || fbUser.uid !== user.id) return;
+  const admin = isAdminEmail(fbUser.email);
+  const docRef = doc(db, 'publicProfiles', user.id);
+  const snap = await getDoc(docRef);
+
+  if (!snap.exists()) {
+    await syncPublicProfileToFirestore(user);
+    return;
+  }
+
+  const data = snap.data();
+  const patch: Record<string, unknown> = {
+    lastActiveMs: Math.round(Date.now()),
+    updatedAt: serverTimestamp(),
+  };
+  if (admin) {
+    if (data.verified !== true) patch.verified = true;
+    if (String(data.name || '') !== 'Lycée de Ruhango') patch.name = 'Lycée de Ruhango';
+    if (String(data.username || '').toLowerCase() !== 'lycee_de_ruhango') {
+      patch.username = 'lycee_de_ruhango';
+    }
+  }
+  await updateDoc(docRef, patch).catch(() => {});
+}
+
 export async function syncPublicProfileToFirestore(user: UserProfile): Promise<void> {
   const fbUser = auth.currentUser;
   if (!fbUser || !fbUser.emailVerified || fbUser.uid !== user.id) return;
@@ -672,7 +705,8 @@ export async function touchUserLastActive(uid: string): Promise<void> {
 export async function updateFollowRelationInFirestore(
   meId: string,
   targetId: string,
-  willFollow: boolean
+  willFollow: boolean,
+  meFallback?: UserProfile
 ): Promise<void> {
   if (!canWriteFirestore() || auth.currentUser?.uid !== meId) {
     throw new Error('Verify your email to follow classmates.');
@@ -680,12 +714,18 @@ export async function updateFollowRelationInFirestore(
   const meRef = doc(db, 'publicProfiles', meId);
   const targetRef = doc(db, 'publicProfiles', targetId);
 
-  const [meSnap, targetSnap] = await Promise.all([getDoc(meRef), getDoc(targetRef)]);
-  if (!meSnap.exists()) {
-    throw new Error('Your online profile is still syncing. Try again in a moment.');
+  let meSnap = await getDoc(meRef);
+  if (!meSnap.exists() && meFallback) {
+    await syncPublicProfileToFirestore(meFallback);
+    meSnap = await getDoc(meRef);
   }
+  if (!meSnap.exists()) {
+    throw new Error('Your online profile could not be loaded. Refresh and try again.');
+  }
+
+  const targetSnap = await getDoc(targetRef);
   if (!targetSnap.exists()) {
-    throw new Error('This account is not available online yet.');
+    throw new Error('This account does not exist online yet.');
   }
 
   await updateDoc(meRef, {
@@ -1185,6 +1225,78 @@ export async function cleanupDuplicateLyceeAccounts(adminUid: string): Promise<n
     // Ignore transient errors
   }
   return removed;
+}
+
+export interface ResetAccountsResult {
+  deletedAccounts: number;
+  deletedPosts: number;
+  deletedStories: number;
+  deletedMessages: number;
+}
+
+/**
+ * Admin-only clean reset: deletes every non-admin account profile, post, story,
+ * note, verification request, and message in Firestore, keeping ONLY adminUid
+ * (kwitondaapacifique@gmail.com) so everyone else can create fresh accounts.
+ */
+export async function deleteAllNonAdminAccounts(
+  adminUid: string
+): Promise<ResetAccountsResult> {
+  if (!canWriteFirestore() || !isAdminEmail(auth.currentUser?.email)) {
+    throw new Error('Admin sign-in with verified email is required.');
+  }
+  const res: ResetAccountsResult = {
+    deletedAccounts: 0,
+    deletedPosts: 0,
+    deletedStories: 0,
+    deletedMessages: 0,
+  };
+
+  // 1. Delete all non-admin publicProfiles + private user records
+  const profilesSnap = await getDocs(query(collection(db, 'publicProfiles'), limit(300)));
+  const nonAdminIds = new Set<string>();
+  profilesSnap.docs.forEach((d) => {
+    if (d.id !== adminUid) nonAdminIds.add(d.id);
+  });
+
+  const usersSnap = await getDocs(query(collection(db, 'users'), limit(300)));
+  usersSnap.docs.forEach((d) => {
+    if (d.id !== adminUid) nonAdminIds.add(d.id);
+  });
+
+  for (const uid of nonAdminIds) {
+    const sub = await deleteUserAccountFromFirestore(uid);
+    res.deletedAccounts += 1;
+    res.deletedPosts += sub.deletedPosts;
+    res.deletedStories += sub.deletedStories;
+    res.deletedMessages += sub.deletedMessages;
+  }
+
+  // 2. Delete any orphaned posts/stories/notes/verifications not owned by adminUid
+  const postsSnap = await getDocs(query(collection(db, 'posts'), limit(300)));
+  for (const d of postsSnap.docs) {
+    if (String(d.data().userId || '') !== adminUid) {
+      await deleteDoc(d.ref).catch(() => {});
+      res.deletedPosts += 1;
+    }
+  }
+  const storiesSnap = await getDocs(query(collection(db, 'stories'), limit(300)));
+  for (const d of storiesSnap.docs) {
+    if (String(d.data().userId || '') !== adminUid) {
+      await deleteDoc(d.ref).catch(() => {});
+      res.deletedStories += 1;
+    }
+  }
+  const notesSnap = await getDocs(query(collection(db, 'notes'), limit(300)));
+  for (const d of notesSnap.docs) {
+    if (d.id !== adminUid) await deleteDoc(d.ref).catch(() => {});
+  }
+  const verSnap = await getDocs(query(collection(db, 'verificationRequests'), limit(300)));
+  for (const d of verSnap.docs) {
+    if (d.id !== adminUid) await deleteDoc(d.ref).catch(() => {});
+  }
+
+  return res;
 }
 
 // ---------- Retention Policy Cleanup ----------
