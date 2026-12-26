@@ -1,9 +1,18 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import {
+  createUserWithEmailAndPassword,
+  EmailAuthProvider,
   getAuth,
   GoogleAuthProvider,
+  onAuthStateChanged,
+  reauthenticateWithCredential,
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
   signInWithPopup,
   signOut as firebaseAuthSignOut,
+  updatePassword,
+  updateProfile,
+  type Unsubscribe,
   type User,
 } from 'firebase/auth';
 import {
@@ -90,17 +99,103 @@ if (typeof window !== 'undefined') {
   testConnection();
 }
 
+export async function signInWithEmail(email: string, password: string): Promise<User> {
+  const credential = await signInWithEmailAndPassword(auth, email.trim(), password);
+  return credential.user;
+}
+
+export async function registerWithEmail(
+  email: string,
+  password: string,
+  displayName: string
+): Promise<User> {
+  const credential = await createUserWithEmailAndPassword(auth, email.trim(), password);
+  const safeName = displayName.trim().slice(0, 80);
+  if (safeName) {
+    await updateProfile(credential.user, { displayName: safeName });
+  }
+  return credential.user;
+}
+
 export async function signInWithGooglePopup(): Promise<{ user: User; idToken: string }> {
   const credential = await signInWithPopup(auth, googleProvider);
   const idToken = await credential.user.getIdToken();
   return { user: credential.user, idToken };
 }
 
-export async function firebaseSignOut(): Promise<void> {
+export async function sendPasswordReset(email: string): Promise<void> {
+  await sendPasswordResetEmail(auth, email.trim());
+}
+
+export async function changeUserPassword(
+  currentPassword: string,
+  newPassword: string
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !user.email) {
+    throw new Error('Please sign in again before changing your password.');
+  }
+  if (!currentPassword) {
+    throw new Error('Please enter your current password.');
+  }
+  if (newPassword.length < 6) {
+    throw new Error('New password must be at least 6 characters.');
+  }
   try {
-    await firebaseAuthSignOut(auth);
-  } catch {
-    // Ignore sign-out errors when no Firebase session exists
+    const credential = EmailAuthProvider.credential(user.email, currentPassword);
+    await reauthenticateWithCredential(user, credential);
+    await updatePassword(user, newPassword);
+  } catch (error) {
+    const message = formatFirebaseAuthError(error);
+    throw new Error(message || 'Could not update password.');
+  }
+}
+
+export function subscribeToAuthState(callback: (user: User | null) => void): Unsubscribe {
+  return onAuthStateChanged(auth, callback);
+}
+
+export async function firebaseSignOut(): Promise<void> {
+  await firebaseAuthSignOut(auth);
+}
+
+export function formatFirebaseAuthError(error: unknown): string | null {
+  const code = (error as { code?: string })?.code || '';
+  switch (code) {
+    case 'auth/popup-closed-by-user':
+    case 'auth/cancelled-popup-request':
+      return null;
+    case 'auth/popup-blocked':
+      return 'Pop-up blocked by browser. Please allow pop-ups and try again.';
+    case 'auth/invalid-credential':
+    case 'auth/wrong-password':
+    case 'auth/user-not-found':
+      return 'Incorrect email or password. Please try again.';
+    case 'auth/email-already-in-use':
+      return 'An account with this email already exists. Try signing in instead.';
+    case 'auth/weak-password':
+      return 'Password is too weak. Use at least 6 characters.';
+    case 'auth/invalid-email':
+      return 'Please enter a valid email address.';
+    case 'auth/missing-password':
+      return 'Please enter your password.';
+    case 'auth/too-many-requests':
+      return 'Too many attempts. Please wait a moment and try again.';
+    case 'auth/network-request-failed':
+      return 'Network error. Please check your internet connection and try again.';
+    case 'auth/unauthorized-domain':
+      return 'This domain is not authorized for Firebase sign-in. Add your Netlify domain in Firebase Console → Authentication → Settings → Authorized domains.';
+    case 'auth/operation-not-allowed':
+      return 'This sign-in method is not enabled yet. Enable Email/Password in Firebase Console → Authentication → Sign-in method.';
+    case 'auth/requires-recent-login':
+      return 'For security, please sign out and sign in again before changing your password.';
+    case 'auth/user-disabled':
+      return 'This account has been disabled. Contact your administrator.';
+    default:
+      if (error instanceof Error && error.message) {
+        return error.message.replace(/^Firebase:\s*/i, '');
+      }
+      return 'Authentication failed. Please try again.';
   }
 }
 

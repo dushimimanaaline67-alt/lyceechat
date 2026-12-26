@@ -2,6 +2,7 @@ import { FormEvent, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
+  CheckCircle2,
   Eye,
   EyeOff,
   GraduationCap,
@@ -12,19 +13,25 @@ import {
 } from 'lucide-react';
 import { BrandEmblem } from './BrandMark';
 import { PWAInstallButton } from './PWAInstallButton';
-import { apiRequest } from '../utils/api';
-import { signInWithGooglePopup, syncUserMetaToFirestore } from '../lib/firebase';
+import {
+  formatFirebaseAuthError,
+  registerWithEmail,
+  sendPasswordReset,
+  signInWithEmail,
+  signInWithGooglePopup,
+  syncUserMetaToFirestore,
+} from '../lib/firebase';
+import {
+  buildUserProfileFromFirebase,
+  loadLocalStore,
+  saveLocalStore,
+} from '../utils/localState';
 import {
   LYCEE_COMBINATIONS,
-  type AppStatePayload,
   type UserProfile,
 } from '../types';
 
-interface AuthSuccess {
-  token: string;
-  user: UserProfile;
-  state: AppStatePayload;
-}
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 function getPasswordStrength(pw: string): { score: number; label: string; color: string } {
   if (!pw) return { score: 0, label: '', color: 'bg-slate-200 dark:bg-slate-800' };
@@ -47,7 +54,7 @@ export function AuthView({
 }: {
   theme: 'light' | 'dark';
   onToggleTheme: () => void;
-  onAuthenticated: (payload: AuthSuccess, message?: string) => void;
+  onAuthenticated: (user: UserProfile, message?: string) => void;
   onToast: (msg: string) => void;
 }) {
   const [mode, setMode] = useState<'login' | 'signup'>('login');
@@ -55,7 +62,7 @@ export function AuthView({
 
   const [name, setName] = useState('');
   const [username, setUsername] = useState('');
-  const [identifier, setIdentifier] = useState('');
+  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [age, setAge] = useState('');
@@ -67,10 +74,10 @@ export function AuthView({
   const [busy, setBusy] = useState(false);
 
   const [forgotOpen, setForgotOpen] = useState(false);
-  const [forgotId, setForgotId] = useState('');
-  const [forgotNewPw, setForgotNewPw] = useState('');
-  const [forgotConfirm, setForgotConfirm] = useState('');
+  const [forgotEmail, setForgotEmail] = useState('');
+  const [forgotBusy, setForgotBusy] = useState(false);
   const [forgotError, setForgotError] = useState('');
+  const [forgotSent, setForgotSent] = useState(false);
 
   const pwStrength = useMemo(() => getPasswordStrength(password), [password]);
 
@@ -80,12 +87,21 @@ export function AuthView({
     setError('');
   }
 
+  function openForgotModal() {
+    setForgotEmail(email.trim());
+    setForgotError('');
+    setForgotSent(false);
+    setForgotOpen(true);
+  }
+
   function goToStep2(e: FormEvent) {
     e.preventDefault();
     setError('');
     if (!name.trim()) return setError('Please enter your full name.');
     if (!username.trim()) return setError('Please choose a username.');
-    if (!identifier.trim()) return setError('Please enter your email or phone.');
+    if (!EMAIL_REGEX.test(email.trim())) {
+      return setError('Please enter a valid email address.');
+    }
     if (password.length < 6) {
       return setError('Password must be at least 6 characters.');
     }
@@ -97,28 +113,37 @@ export function AuthView({
 
   async function finalizeSignup(skipExtras = false) {
     setError('');
+    if (honeypot.trim()) return;
+    if (!EMAIL_REGEX.test(email.trim())) {
+      setError('Please enter a valid email address.');
+      setSignupStep(1);
+      return;
+    }
     setBusy(true);
     try {
-      const res = await apiRequest<AuthSuccess>(
-        '/api/auth/signup',
+      const fbUser = await registerWithEmail(email.trim(), password, name.trim());
+      const store = loadLocalStore();
+      const profile = buildUserProfileFromFirebase(
+        fbUser,
         {
-          method: 'POST',
-          body: JSON.stringify({
-            name: name.trim(),
-            username: username.trim(),
-            email: identifier.trim(),
-            password,
-            website: honeypot,
-            age: skipExtras || !age.trim() ? null : Number(age),
-            combination: skipExtras ? '' : combination,
-            bio: skipExtras ? '' : bio.trim(),
-          }),
+          name: name.trim(),
+          username: username.trim(),
+          age: skipExtras || !age.trim() ? null : Number(age),
+          combination: skipExtras ? '' : combination,
+          bio: skipExtras ? '' : bio.trim(),
         },
-        null
+        store.users[fbUser.uid]
       );
-      onAuthenticated(res, 'Account created successfully.');
+      store.users[profile.id] = profile;
+      if (!store.mailboxes[profile.id]) {
+        store.mailboxes[profile.id] = { chats: {}, notifications: [] };
+      }
+      saveLocalStore(store);
+      syncUserMetaToFirestore(fbUser, profile.combination || '').catch(() => {});
+      onAuthenticated(profile, 'Account created successfully.');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Sign-up failed.');
+      const msg = formatFirebaseAuthError(err);
+      if (msg) setError(msg);
       setSignupStep(1);
     } finally {
       setBusy(false);
@@ -128,19 +153,31 @@ export function AuthView({
   async function handleLogin(e: FormEvent) {
     e.preventDefault();
     setError('');
+    if (!EMAIL_REGEX.test(email.trim())) {
+      return setError('Please enter a valid email address.');
+    }
+    if (!password) {
+      return setError('Please enter your password.');
+    }
     setBusy(true);
     try {
-      const res = await apiRequest<AuthSuccess>(
-        '/api/auth/login',
-        {
-          method: 'POST',
-          body: JSON.stringify({ identifier, password }),
-        },
-        null
+      const fbUser = await signInWithEmail(email.trim(), password);
+      const store = loadLocalStore();
+      const profile = buildUserProfileFromFirebase(
+        fbUser,
+        undefined,
+        store.users[fbUser.uid]
       );
-      onAuthenticated(res, `Welcome back, ${res.user.name}`);
+      store.users[profile.id] = profile;
+      if (!store.mailboxes[profile.id]) {
+        store.mailboxes[profile.id] = { chats: {}, notifications: [] };
+      }
+      saveLocalStore(store);
+      syncUserMetaToFirestore(fbUser, profile.combination || '').catch(() => {});
+      onAuthenticated(profile, `Welcome back, ${profile.name}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Authentication failed.');
+      const msg = formatFirebaseAuthError(err);
+      if (msg) setError(msg);
     } finally {
       setBusy(false);
     }
@@ -150,26 +187,23 @@ export function AuthView({
     setError('');
     setBusy(true);
     try {
-      const { user: fbUser, idToken } = await signInWithGooglePopup();
-      const res = await apiRequest<AuthSuccess>(
-        '/api/auth/google',
-        {
-          method: 'POST',
-          body: JSON.stringify({ idToken }),
-        },
-        null
+      const { user: fbUser } = await signInWithGooglePopup();
+      const store = loadLocalStore();
+      const profile = buildUserProfileFromFirebase(
+        fbUser,
+        undefined,
+        store.users[fbUser.uid]
       );
-      syncUserMetaToFirestore(fbUser, res.user.combination || '').catch(() => {});
-      onAuthenticated(res, `Welcome, ${res.user.name}`);
-    } catch (err) {
-      const code = (err as { code?: string })?.code;
-      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-        setError('');
-      } else if (code === 'auth/popup-blocked') {
-        setError('Pop-up blocked by browser. Please allow pop-ups and try again.');
-      } else {
-        setError(err instanceof Error ? err.message : 'Google sign-in failed.');
+      store.users[profile.id] = profile;
+      if (!store.mailboxes[profile.id]) {
+        store.mailboxes[profile.id] = { chats: {}, notifications: [] };
       }
+      saveLocalStore(store);
+      syncUserMetaToFirestore(fbUser, profile.combination || '').catch(() => {});
+      onAuthenticated(profile, `Welcome, ${profile.name}`);
+    } catch (err) {
+      const msg = formatFirebaseAuthError(err);
+      setError(msg || '');
     } finally {
       setBusy(false);
     }
@@ -178,28 +212,20 @@ export function AuthView({
   async function handleResetPassword(e: FormEvent) {
     e.preventDefault();
     setForgotError('');
-    if (forgotNewPw.length < 6) {
-      return setForgotError('New password must be at least 6 characters.');
+    setForgotSent(false);
+    if (!EMAIL_REGEX.test(forgotEmail.trim())) {
+      return setForgotError('Please enter a valid email address.');
     }
-    if (forgotNewPw !== forgotConfirm) {
-      return setForgotError('Passwords do not match.');
-    }
+    setForgotBusy(true);
     try {
-      await apiRequest(
-        '/api/auth/reset-password',
-        {
-          method: 'POST',
-          body: JSON.stringify({ identifier: forgotId, newPassword: forgotNewPw }),
-        },
-        null
-      );
-      setForgotOpen(false);
-      setForgotId('');
-      setForgotNewPw('');
-      setForgotConfirm('');
-      onToast('Password updated. You can sign in now.');
+      await sendPasswordReset(forgotEmail.trim());
+      setForgotSent(true);
+      onToast('Password reset email sent. Check your inbox.');
     } catch (err) {
-      setForgotError(err instanceof Error ? err.message : 'Could not reset password.');
+      const msg = formatFirebaseAuthError(err);
+      setForgotError(msg || 'Could not send reset email.');
+    } finally {
+      setForgotBusy(false);
     }
   }
 
@@ -300,14 +326,14 @@ export function AuthView({
             <form onSubmit={handleLogin} className="space-y-4">
               <div>
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-                  Email or Username
+                  Email
                 </label>
                 <input
-                  type="text"
-                  value={identifier}
-                  onChange={(e) => setIdentifier(e.target.value)}
-                  placeholder="name@example.com or username"
-                  autoComplete="username"
+                  type="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="name@example.com"
+                  autoComplete="email"
                   className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-transparent focus:border-[#0066FF] text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none transition-colors"
                   required
                 />
@@ -320,7 +346,7 @@ export function AuthView({
                   </label>
                   <button
                     type="button"
-                    onClick={() => setForgotOpen(true)}
+                    onClick={openForgotModal}
                     className="text-xs font-medium text-[#0066FF] dark:text-[#60A5FA] hover:underline"
                   >
                     Forgot password?
@@ -404,13 +430,13 @@ export function AuthView({
 
               <div>
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  Email or Phone Number
+                  Email Address
                 </label>
                 <input
-                  type="text"
-                  value={identifier}
-                  onChange={(e) => setIdentifier(e.target.value)}
-                  placeholder="name@example.com or +250..."
+                  type="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="name@example.com"
                   autoComplete="email"
                   className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-transparent focus:border-[#0066FF] text-sm text-slate-900 dark:text-slate-100 focus:outline-none"
                   required
@@ -615,7 +641,7 @@ export function AuthView({
       {forgotOpen && (
         <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="w-full max-w-sm bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 rounded-2xl p-6 shadow-2xl modal-pop">
-            <div className="flex items-center justify-between mb-4">
+            <div className="flex items-center justify-between mb-3">
               <h3 className="font-display font-bold text-base text-slate-900 dark:text-white">
                 Reset Password
               </h3>
@@ -628,39 +654,36 @@ export function AuthView({
                 <X className="w-4 h-4" />
               </button>
             </div>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mb-4 leading-relaxed">
+              Enter your account email and we will send you a password reset link.
+            </p>
             <form onSubmit={handleResetPassword} className="space-y-3">
               <input
-                type="text"
-                value={forgotId}
-                onChange={(e) => setForgotId(e.target.value)}
-                placeholder="Email or username"
+                type="email"
+                value={forgotEmail}
+                onChange={(e) => setForgotEmail(e.target.value)}
+                placeholder="name@example.com"
+                autoComplete="email"
                 className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#0066FF]"
                 required
               />
-              <input
-                type="password"
-                value={forgotNewPw}
-                onChange={(e) => setForgotNewPw(e.target.value)}
-                placeholder="New password (min 6 characters)"
-                className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#0066FF]"
-                required
-              />
-              <input
-                type="password"
-                value={forgotConfirm}
-                onChange={(e) => setForgotConfirm(e.target.value)}
-                placeholder="Confirm new password"
-                className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#0066FF]"
-                required
-              />
+              {forgotSent && (
+                <div className="flex items-start gap-2 text-xs font-medium text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/40 px-3.5 py-2.5 rounded-xl">
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>Password reset email sent. Check your inbox (and spam folder).</span>
+                </div>
+              )}
               {forgotError && (
-                <p className="text-xs text-red-600 dark:text-red-400">{forgotError}</p>
+                <p className="text-xs text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/40 px-3.5 py-2.5 rounded-xl">
+                  {forgotError}
+                </p>
               )}
               <button
                 type="submit"
-                className="w-full py-2.5 rounded-xl bg-[#0066FF] hover:bg-[#1D4ED8] text-white font-semibold text-sm tap-bounce"
+                disabled={forgotBusy}
+                className="w-full py-2.5 rounded-xl bg-[#0066FF] hover:bg-[#1D4ED8] disabled:opacity-60 text-white font-semibold text-sm tap-bounce"
               >
-                Update Password
+                {forgotBusy ? 'Sending...' : 'Send Reset Link'}
               </button>
             </form>
           </div>

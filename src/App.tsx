@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { io, Socket } from 'socket.io-client';
 import {
   Bell,
   CircleUser,
@@ -31,18 +30,32 @@ import {
   LightboxModal,
   PostViewerModal,
 } from './components/Modals';
-import { apiRequest, getStoredToken, setStoredToken } from './utils/api';
 import { compressImage } from './utils/media';
-import { firebaseSignOut } from './lib/firebase';
+import {
+  auth,
+  changeUserPassword,
+  firebaseSignOut,
+  subscribeToAuthState,
+  syncUserMetaToFirestore,
+} from './lib/firebase';
+import {
+  buildUserProfileFromFirebase,
+  EMPTY_MAILBOX,
+  loadLocalStore,
+  sanitizeAge,
+  sanitizeCombination,
+  sanitizeUsername,
+  saveLocalStore,
+} from './utils/localState';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import type {
   AppNotification,
-  AppStatePayload,
   AppTab,
   ChatMessage,
   Mailbox,
   PostAudio,
+  PostComment,
   PostItem,
   PostMediaItem,
   StoryItem,
@@ -55,7 +68,14 @@ interface ToastItem {
 }
 
 const THEME_KEY = 'lruh_chat_theme';
-const EMPTY_MAILBOX: Mailbox = { chats: {}, notifications: [] };
+
+function makeId(prefix: string): string {
+  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function formatClock(ts: number): string {
+  return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
 
 export default function App() {
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
@@ -66,9 +86,8 @@ export default function App() {
     }
   });
 
-  const [token, setToken] = useState<string | null>(() => getStoredToken());
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
-  const [booting, setBooting] = useState<boolean>(() => Boolean(getStoredToken()));
+  const [booting, setBooting] = useState<boolean>(true);
 
   const [users, setUsers] = useState<Record<string, UserProfile>>({});
   const [stories, setStories] = useState<StoryItem[]>([]);
@@ -76,7 +95,7 @@ export default function App() {
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [mailbox, setMailbox] = useState<Mailbox>(EMPTY_MAILBOX);
   const [onlineUserIds, setOnlineUserIds] = useState<string[]>([]);
-  const [typingUserIds, setTypingUserIds] = useState<string[]>([]);
+  const [typingUserIds] = useState<string[]>([]);
 
   const [activeTab, setActiveTab] = useState<AppTab>('feed');
   const [activePeerId, setActivePeerId] = useState<string | null>(null);
@@ -93,18 +112,8 @@ export default function App() {
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
-  const socketRef = useRef<Socket | null>(null);
-  const activePeerRef = useRef<string | null>(null);
-  const activeTabRef = useRef<AppTab>('feed');
-  const hasConnectedOnceRef = useRef(false);
-
-  useEffect(() => {
-    activePeerRef.current = activePeerId;
-  }, [activePeerId]);
-
-  useEffect(() => {
-    activeTabRef.current = activeTab;
-  }, [activeTab]);
+  const allMailboxesRef = useRef<Record<string, Mailbox>>({});
+  const hydratingRef = useRef<boolean>(false);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
@@ -123,213 +132,71 @@ export default function App() {
     }, 3000);
   }, []);
 
-  const applyServerState = useCallback((user: UserProfile, state: AppStatePayload) => {
-    setCurrentUser(user);
-    setUsers(state.users || {});
-    setStories(state.stories || []);
-    setPosts(state.posts || []);
-    setNotes(state.notes || {});
-    setMailbox(state.mailbox || EMPTY_MAILBOX);
-    setOnlineUserIds(state.onlineUserIds || []);
-    setProfileId((prev) => (state.users?.[prev] ? prev : user.id));
+  const hydrateUserSession = useCallback((user: UserProfile) => {
+    hydratingRef.current = true;
+    const store = loadLocalStore();
+    const mergedUser: UserProfile = {
+      ...user,
+      ...(store.users[user.id] || {}),
+      id: user.id,
+      provider: user.provider || store.users[user.id]?.provider || 'password',
+      lastActive: Date.now(),
+    };
+    store.users[mergedUser.id] = mergedUser;
+    if (!store.mailboxes[mergedUser.id]) {
+      store.mailboxes[mergedUser.id] = { chats: {}, notifications: [] };
+    }
+    allMailboxesRef.current = store.mailboxes;
+    saveLocalStore(store);
+
+    setCurrentUser(mergedUser);
+    setUsers(store.users);
+    setStories(store.stories);
+    setPosts(store.posts);
+    setNotes(store.notes);
+    setMailbox(store.mailboxes[mergedUser.id] || EMPTY_MAILBOX);
+    setOnlineUserIds([mergedUser.id]);
+    setProfileId((prev) => (store.users[prev] ? prev : mergedUser.id));
+
+    window.setTimeout(() => {
+      hydratingRef.current = false;
+    }, 0);
   }, []);
 
   useEffect(() => {
-    const existing = getStoredToken();
-    if (!existing) {
-      setBooting(false);
-      return;
-    }
-    apiRequest<{ user: UserProfile; state: AppStatePayload }>('/api/state', {}, existing)
-      .then((res) => {
-        applyServerState(res.user, res.state);
-      })
-      .catch(() => {
-        setStoredToken(null);
-        setToken(null);
+    const unsub = subscribeToAuthState((fbUser) => {
+      if (!fbUser) {
         setCurrentUser(null);
-      })
-      .finally(() => setBooting(false));
-  }, [applyServerState]);
-
-  useEffect(() => {
-    if (!token || !currentUser) return;
-    const socket = io({
-      auth: { token },
-      reconnection: true,
-      reconnectionAttempts: Infinity,
-      reconnectionDelay: 1000,
-    });
-    socketRef.current = socket;
-
-    hasConnectedOnceRef.current = false;
-    socket.on('connect', () => {
-      if (!hasConnectedOnceRef.current) {
-        hasConnectedOnceRef.current = true;
+        setActivePeerId(null);
+        setMailbox(EMPTY_MAILBOX);
+        setOnlineUserIds([]);
+        setBooting(false);
         return;
       }
-      apiRequest<{ user: UserProfile; state: AppStatePayload }>('/api/state', {}, token)
-        .then((res) => applyServerState(res.user, res.state))
-        .catch(() => {});
-    });
-
-    socket.on(
-      'presence:update',
-      (payload: { onlineUserIds: string[]; userId: string; lastActive: number }) => {
-        setOnlineUserIds(payload.onlineUserIds || []);
-        setUsers((prev) => {
-          const target = prev[payload.userId];
-          if (!target) return prev;
-          return {
-            ...prev,
-            [payload.userId]: { ...target, lastActive: payload.lastActive },
-          };
-        });
-      }
-    );
-
-    socket.on('user:upsert', (user: UserProfile) => {
-      setUsers((prev) => ({ ...prev, [user.id]: user }));
-      setCurrentUser((prev) => (prev?.id === user.id ? user : prev));
-    });
-
-    socket.on(
-      'typing:update',
-      (payload: { fromUserId: string; isTyping: boolean }) => {
-        setTypingUserIds((prev) => {
-          if (payload.isTyping) {
-            return prev.includes(payload.fromUserId)
-              ? prev
-              : [...prev, payload.fromUserId];
-          }
-          return prev.filter((id) => id !== payload.fromUserId);
-        });
-      }
-    );
-
-    socket.on(
-      'message:new',
-      (payload: { peerId: string; message: ChatMessage; unread: number }) => {
-        setMailbox((prev) => {
-          const thread = prev.chats[payload.peerId] || { unread: 0, messages: [] };
-          if (thread.messages.some((m) => m.id === payload.message.id)) {
-            return prev;
-          }
-          const viewingThread =
-            activeTabRef.current === 'messages' &&
-            activePeerRef.current === payload.peerId &&
-            payload.message.sender === payload.peerId;
-
-          if (viewingThread) {
-            apiRequest(`/api/messages/${payload.peerId}/read`, { method: 'POST' }, token).catch(
-              () => {}
-            );
-          }
-
-          return {
-            ...prev,
-            chats: {
-              ...prev.chats,
-              [payload.peerId]: {
-                unread: viewingThread ? 0 : payload.unread,
-                messages: [
-                  ...thread.messages,
-                  viewingThread ? { ...payload.message, seen: true } : payload.message,
-                ],
-              },
-            },
-          };
-        });
-      }
-    );
-
-    socket.on('message:read', (payload: { byUserId: string }) => {
-      setMailbox((prev) => {
-        const thread = prev.chats[payload.byUserId];
-        if (!thread) return prev;
-        return {
-          ...prev,
-          chats: {
-            ...prev.chats,
-            [payload.byUserId]: {
-              ...thread,
-              messages: thread.messages.map((m) => ({ ...m, seen: true })),
-            },
-          },
-        };
-      });
-    });
-
-    socket.on(
-      'message:deleted',
-      (payload: { peerId: string; messageId: string }) => {
-        setMailbox((prev) => {
-          const thread = prev.chats[payload.peerId];
-          if (!thread) return prev;
-          return {
-            ...prev,
-            chats: {
-              ...prev.chats,
-              [payload.peerId]: {
-                ...thread,
-                messages: thread.messages.filter((m) => m.id !== payload.messageId),
-              },
-            },
-          };
-        });
-      }
-    );
-
-    socket.on('notification:new', (notif: AppNotification) => {
-      setMailbox((prev) => {
-        if (prev.notifications.some((n) => n.id === notif.id)) return prev;
-        return {
-          ...prev,
-          notifications: [notif, ...prev.notifications],
-        };
-      });
-    });
-
-    socket.on('note:update', (payload: { userId: string; text: string }) => {
-      setNotes((prev) => {
-        const next = { ...prev };
-        if (payload.text) next[payload.userId] = payload.text;
-        else delete next[payload.userId];
-        return next;
-      });
-    });
-
-    socket.on('story:new', (story: StoryItem) => {
-      setStories((prev) =>
-        prev.some((s) => s.id === story.id) ? prev : [story, ...prev]
+      const store = loadLocalStore();
+      const profile = buildUserProfileFromFirebase(
+        fbUser,
+        undefined,
+        store.users[fbUser.uid]
       );
+      hydrateUserSession(profile);
+      setBooting(false);
     });
+    return unsub;
+  }, [hydrateUserSession]);
 
-    socket.on('story:update', (story: StoryItem) => {
-      setStories((prev) => prev.map((s) => (s.id === story.id ? story : s)));
+  useEffect(() => {
+    if (!currentUser || hydratingRef.current) return;
+    allMailboxesRef.current[currentUser.id] = mailbox;
+    saveLocalStore({
+      users,
+      stories,
+      posts,
+      notes,
+      mailboxes: allMailboxesRef.current,
+      onlineUserIds: [],
     });
-
-    socket.on('story:deleted', (payload: { storyId: string }) => {
-      setStories((prev) => prev.filter((s) => s.id !== payload.storyId));
-    });
-
-    socket.on('post:new', (post: PostItem) => {
-      setPosts((prev) => (prev.some((p) => p.id === post.id) ? prev : [post, ...prev]));
-    });
-
-    socket.on('post:update', (post: PostItem) => {
-      setPosts((prev) => prev.map((p) => (p.id === post.id ? post : p)));
-    });
-
-    socket.on('post:deleted', (payload: { postId: string }) => {
-      setPosts((prev) => prev.filter((p) => p.id !== payload.postId));
-    });
-
-    return () => {
-      socket.disconnect();
-      socketRef.current = null;
-    };
-  }, [token, currentUser?.id, applyServerState]);
+  }, [currentUser, users, stories, posts, notes, mailbox]);
 
   const unreadMsgCount = useMemo(
     () =>
@@ -347,13 +214,8 @@ export default function App() {
     document.title = total > 0 ? `(${total}) Lycée de Ruhango` : 'Lycée de Ruhango';
   }, [unreadMsgCount, unreadNotifCount]);
 
-  function handleAuthenticated(
-    res: { token: string; user: UserProfile; state: AppStatePayload },
-    message?: string
-  ) {
-    setStoredToken(res.token);
-    setToken(res.token);
-    applyServerState(res.user, res.state);
+  function handleAuthenticated(user: UserProfile, message?: string) {
+    hydrateUserSession(user);
     setActiveTab('feed');
     setActivePeerId(null);
     if (message) showToast(message);
@@ -361,21 +223,18 @@ export default function App() {
 
   async function handleLogout() {
     try {
-      await apiRequest('/api/auth/logout', { method: 'POST' }, token);
+      await firebaseSignOut();
     } catch {
-      // Proceed with local sign-out
+      // Clear local session state even if network is offline
     }
-    await firebaseSignOut();
-    socketRef.current?.disconnect();
-    setStoredToken(null);
-    setToken(null);
     setCurrentUser(null);
     setActivePeerId(null);
     setMailbox(EMPTY_MAILBOX);
+    setOnlineUserIds([]);
     document.title = 'Lycée de Ruhango';
   }
 
-  async function handleSelectPeer(peerId: string | null) {
+  function handleSelectPeer(peerId: string | null) {
     setActivePeerId(peerId);
     if (!peerId) return;
     setMailbox((prev) => {
@@ -385,13 +244,14 @@ export default function App() {
         ...prev,
         chats: {
           ...prev.chats,
-          [peerId]: { ...existing, unread: 0 },
+          [peerId]: {
+            ...existing,
+            unread: 0,
+            messages: existing.messages.map((m) => ({ ...m, seen: true })),
+          },
         },
       };
     });
-    await apiRequest(`/api/messages/${peerId}/read`, { method: 'POST' }, token).catch(
-      () => {}
-    );
   }
 
   function handleOpenChat(peerId: string) {
@@ -413,14 +273,65 @@ export default function App() {
     replyTo?: string | null;
     isStoryReply?: boolean;
   }) {
-    await apiRequest('/api/messages', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }, token);
+    if (!currentUser) return;
+    const now = Date.now();
+    const msg: ChatMessage = {
+      id: makeId('m'),
+      sender: currentUser.id,
+      receiver: payload.receiverId,
+      text: (payload.text || '').trim().slice(0, 1500),
+      image: payload.image || null,
+      sticker: payload.sticker || null,
+      replyTo: payload.replyTo || null,
+      time: formatClock(now),
+      createdAt: now,
+      seen: false,
+    };
+
+    const receiverBox = allMailboxesRef.current[payload.receiverId] || {
+      chats: {},
+      notifications: [],
+    };
+    const receiverThread = receiverBox.chats[currentUser.id] || { unread: 0, messages: [] };
+    allMailboxesRef.current[payload.receiverId] = {
+      chats: {
+        ...receiverBox.chats,
+        [currentUser.id]: {
+          unread: (receiverThread.unread || 0) + 1,
+          messages: [...receiverThread.messages, msg],
+        },
+      },
+      notifications: [
+        {
+          id: makeId('n'),
+          type: (payload.isStoryReply ? 'story_reply' : 'message') as AppNotification['type'],
+          actorId: currentUser.id,
+          text: payload.isStoryReply ? 'replied to your story.' : 'sent you a message.',
+          refId: msg.id,
+          createdAt: now,
+          read: false,
+        },
+        ...receiverBox.notifications,
+      ].slice(0, 60),
+    };
+
+    setMailbox((prev) => {
+      const thread = prev.chats[payload.receiverId] || { unread: 0, messages: [] };
+      return {
+        ...prev,
+        chats: {
+          ...prev.chats,
+          [payload.receiverId]: {
+            unread: 0,
+            messages: [...thread.messages, msg],
+          },
+        },
+      };
+    });
   }
 
   async function handleDeleteMessage(peerId: string, messageId: string) {
-    const prevMailbox = mailbox;
+    if (!currentUser) return;
     setMailbox((prev) => {
       const thread = prev.chats[peerId];
       if (!thread) return prev;
@@ -435,52 +346,57 @@ export default function App() {
         },
       };
     });
-    try {
-      await apiRequest(`/api/messages/${peerId}/${messageId}`, { method: 'DELETE' }, token);
-    } catch (err) {
-      setMailbox(prevMailbox);
-      showToast(err instanceof Error ? err.message : 'Could not delete message.');
+    const receiverBox = allMailboxesRef.current[peerId];
+    if (receiverBox?.chats[currentUser.id]) {
+      allMailboxesRef.current[peerId] = {
+        ...receiverBox,
+        chats: {
+          ...receiverBox.chats,
+          [currentUser.id]: {
+            ...receiverBox.chats[currentUser.id],
+            messages: receiverBox.chats[currentUser.id].messages.filter(
+              (m) => m.id !== messageId
+            ),
+          },
+        },
+      };
     }
   }
 
-  function handleTyping(peerId: string, isTyping: boolean) {
-    socketRef.current?.emit(isTyping ? 'typing:start' : 'typing:stop', { peerId });
+  function handleTyping(_peerId: string, _isTyping: boolean) {
+    // Local-only mode on static hosting
   }
 
   async function handleToggleFollow(targetId: string) {
-    if (!currentUser) return;
-    const prevUsers = users;
-    const me = users[currentUser.id];
-    const target = users[targetId];
-    if (me && target) {
+    if (!currentUser || targetId === currentUser.id) return;
+    setUsers((prev) => {
+      const me = prev[currentUser.id];
+      const target = prev[targetId];
+      if (!me || !target) return prev;
       const isFollowing = target.followers.includes(currentUser.id);
-      setUsers((prev) => ({
+      const nextMe: UserProfile = {
+        ...me,
+        following: isFollowing
+          ? me.following.filter((id) => id !== targetId)
+          : [...me.following, targetId],
+      };
+      const nextTarget: UserProfile = {
+        ...target,
+        followers: isFollowing
+          ? target.followers.filter((id) => id !== currentUser.id)
+          : [...target.followers, currentUser.id],
+      };
+      setCurrentUser(nextMe);
+      return {
         ...prev,
-        [currentUser.id]: {
-          ...me,
-          following: isFollowing
-            ? me.following.filter((id) => id !== targetId)
-            : [...me.following, targetId],
-        },
-        [targetId]: {
-          ...target,
-          followers: isFollowing
-            ? target.followers.filter((id) => id !== currentUser.id)
-            : [...target.followers, currentUser.id],
-        },
-      }));
-    }
-    try {
-      await apiRequest(`/api/users/${targetId}/follow`, { method: 'POST' }, token);
-    } catch (err) {
-      setUsers(prevUsers);
-      showToast(err instanceof Error ? err.message : 'Action failed.');
-    }
+        [currentUser.id]: nextMe,
+        [targetId]: nextTarget,
+      };
+    });
   }
 
   async function handleSaveNote(text: string) {
     if (!currentUser) return;
-    const prevNotes = notes;
     setNotes((prev) => {
       const next = { ...prev };
       if (text) next[currentUser.id] = text;
@@ -488,12 +404,6 @@ export default function App() {
       return next;
     });
     showToast(text ? 'Note updated.' : 'Note cleared.');
-    try {
-      await apiRequest('/api/notes', { method: 'PUT', body: JSON.stringify({ text }) }, token);
-    } catch (err) {
-      setNotes(prevNotes);
-      showToast(err instanceof Error ? err.message : 'Could not save note.');
-    }
   }
 
   async function handlePublishStory(payload: {
@@ -501,10 +411,18 @@ export default function App() {
     src: string;
     caption: string;
   }) {
-    const res = await apiRequest<{ story: StoryItem }>('/api/stories', { method: 'POST', body: JSON.stringify(payload) }, token);
-    if (res?.story) {
-      setStories((prev) => (prev.some((s) => s.id === res.story.id) ? prev : [res.story, ...prev]));
-    }
+    if (!currentUser) return;
+    const story: StoryItem = {
+      id: makeId('s'),
+      userId: currentUser.id,
+      mediaType: payload.mediaType,
+      src: payload.src,
+      caption: (payload.caption || '').trim().slice(0, 240),
+      createdAt: Date.now(),
+      seenBy: [currentUser.id],
+      likedBy: [],
+    };
+    setStories((prev) => [story, ...prev]);
     showToast('Story published! Expires in 24 hours.');
   }
 
@@ -517,12 +435,10 @@ export default function App() {
           : s
       )
     );
-    await apiRequest(`/api/stories/${storyId}/seen`, { method: 'POST' }, token).catch(() => {});
   }
 
   async function handleToggleStoryLike(storyId: string) {
     if (!currentUser) return;
-    const prevStories = stories;
     setStories((prev) =>
       prev.map((s) => {
         if (s.id !== storyId) return s;
@@ -535,36 +451,24 @@ export default function App() {
         };
       })
     );
-    apiRequest(`/api/stories/${storyId}/like`, { method: 'POST' }, token).catch(() => {
-      setStories(prevStories);
-    });
   }
 
   async function handleEditStoryCaption(storyId: string, caption: string) {
-    const prevStories = stories;
-    setStories((prev) => prev.map((s) => (s.id === storyId ? { ...s, caption } : s)));
+    if (!currentUser) return;
+    setStories((prev) =>
+      prev.map((s) =>
+        s.id === storyId && s.userId === currentUser.id ? { ...s, caption } : s
+      )
+    );
     showToast('Story caption updated.');
-    try {
-      await apiRequest(`/api/stories/${storyId}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ caption }),
-      }, token);
-    } catch (err) {
-      setStories(prevStories);
-      showToast(err instanceof Error ? err.message : 'Could not update story.');
-    }
   }
 
   async function handleDeleteStory(storyId: string) {
-    const prevStories = stories;
-    setStories((prev) => prev.filter((s) => s.id !== storyId));
+    if (!currentUser) return;
+    setStories((prev) =>
+      prev.filter((s) => !(s.id === storyId && s.userId === currentUser.id))
+    );
     showToast('Story deleted.');
-    try {
-      await apiRequest(`/api/stories/${storyId}`, { method: 'DELETE' }, token);
-    } catch (err) {
-      setStories(prevStories);
-      showToast(err instanceof Error ? err.message : 'Could not delete story.');
-    }
   }
 
   async function handlePublishPost(payload: {
@@ -574,17 +478,37 @@ export default function App() {
     audio: PostAudio | null;
     poll: { question: string; options: { text: string }[] } | null;
   }) {
-    const res = await apiRequest<{ post: PostItem }>('/api/posts', { method: 'POST', body: JSON.stringify(payload) }, token);
-    if (res?.post) {
-      setPosts((prev) => (prev.some((p) => p.id === res.post.id) ? prev : [res.post, ...prev]));
-    }
+    if (!currentUser) return;
+    const post: PostItem = {
+      id: makeId('p'),
+      userId: currentUser.id,
+      location: (payload.location || 'Ruhango, Rwanda').trim().slice(0, 80),
+      media: payload.media,
+      audio: payload.audio,
+      poll: payload.poll
+        ? {
+            question: payload.poll.question,
+            options: payload.poll.options.map((o) => ({ text: o.text, votes: 0 })),
+            votedBy: {},
+          }
+        : null,
+      reactions: {},
+      reposts: 0,
+      repostedFrom: null,
+      pinned: false,
+      caption: (payload.caption || '').trim().slice(0, 1200),
+      likedBy: [],
+      bookmarkedBy: [],
+      createdAt: Date.now(),
+      comments: [],
+    };
+    setPosts((prev) => [post, ...prev]);
     setActiveTab('feed');
     showToast('Post published! Live for 10 days.');
   }
 
   function handleToggleLike(postId: string) {
     if (!currentUser) return;
-    const prevPosts = posts;
     setPosts((prev) =>
       prev.map((p) => {
         if (p.id !== postId) return p;
@@ -597,14 +521,10 @@ export default function App() {
         };
       })
     );
-    apiRequest(`/api/posts/${postId}/like`, { method: 'POST' }, token).catch(() => {
-      setPosts(prevPosts);
-    });
   }
 
   function handleToggleBookmark(postId: string) {
     if (!currentUser) return;
-    const prevPosts = posts;
     setPosts((prev) =>
       prev.map((p) => {
         if (p.id !== postId) return p;
@@ -617,14 +537,10 @@ export default function App() {
         };
       })
     );
-    apiRequest(`/api/posts/${postId}/bookmark`, { method: 'POST' }, token).catch(() => {
-      setPosts(prevPosts);
-    });
   }
 
   function handleReact(postId: string, emoji: string) {
     if (!currentUser) return;
-    const prevPosts = posts;
     setPosts((prev) =>
       prev.map((p) => {
         if (p.id !== postId) return p;
@@ -641,28 +557,43 @@ export default function App() {
         };
       })
     );
-    apiRequest(`/api/posts/${postId}/react`, {
-      method: 'POST',
-      body: JSON.stringify({ emoji }),
-    }, token).catch(() => {
-      setPosts(prevPosts);
-    });
   }
 
   async function handleRepost(postId: string) {
-    const res = await apiRequest<{ post: PostItem }>(`/api/posts/${postId}/repost`, { method: 'POST' }, token);
-    if (res?.post) {
-      setPosts((prev) => (prev.some((p) => p.id === res.post.id) ? prev : [res.post, ...prev]));
-    }
+    if (!currentUser) return;
+    const target = posts.find((p) => p.id === postId);
+    if (!target) return;
+    const origAuthor = users[target.userId];
+    const clone: PostItem = {
+      ...target,
+      id: makeId('p'),
+      userId: currentUser.id,
+      pinned: false,
+      reposts: 0,
+      repostedFrom: {
+        userId: target.userId,
+        username: origAuthor?.username || 'member',
+      },
+      likedBy: [],
+      bookmarkedBy: [],
+      reactions: {},
+      comments: [],
+      createdAt: Date.now(),
+    };
+    setPosts((prev) => [
+      clone,
+      ...prev.map((p) => (p.id === postId ? { ...p, reposts: p.reposts + 1 } : p)),
+    ]);
     showToast('Reposted to HOME.');
   }
 
   async function handleVotePoll(postId: string, optionIndex: number) {
     if (!currentUser) return;
-    const prevPosts = posts;
     setPosts((prev) =>
       prev.map((p) => {
-        if (p.id !== postId || !p.poll || p.poll.votedBy[currentUser.id] !== undefined) return p;
+        if (p.id !== postId || !p.poll || p.poll.votedBy[currentUser.id] !== undefined) {
+          return p;
+        }
         const options = p.poll.options.map((o, i) =>
           i === optionIndex ? { ...o, votes: o.votes + 1 } : o
         );
@@ -676,36 +607,34 @@ export default function App() {
         };
       })
     );
-    try {
-      await apiRequest(`/api/posts/${postId}/vote`, {
-        method: 'POST',
-        body: JSON.stringify({ optionIndex }),
-      }, token);
-    } catch (err) {
-      setPosts(prevPosts);
-      showToast(err instanceof Error ? err.message : 'Vote failed.');
-    }
   }
 
   async function handleAddComment(postId: string, text: string, sticker?: string | null) {
     if (!currentUser) return;
-    const res = await apiRequest<{ post: PostItem }>(`/api/posts/${postId}/comments`, {
-      method: 'POST',
-      body: JSON.stringify({ text, sticker }),
-    }, token);
-    if (res?.post) {
-      setPosts((prev) => prev.map((p) => (p.id === res.post.id ? res.post : p)));
-    }
+    const comment: PostComment = {
+      id: makeId('c'),
+      userId: currentUser.id,
+      userName: currentUser.name,
+      userAvatar: currentUser.avatar,
+      text: (text || '').trim().slice(0, 500),
+      sticker: sticker || null,
+      createdAt: Date.now(),
+    };
+    setPosts((prev) =>
+      prev.map((p) =>
+        p.id === postId ? { ...p, comments: [...p.comments, comment] } : p
+      )
+    );
   }
 
   async function handleEditPost(
     postId: string,
     payload: { caption: string; location: string; audio?: PostAudio | null }
   ) {
-    const prevPosts = posts;
+    if (!currentUser) return;
     setPosts((prev) =>
       prev.map((p) =>
-        p.id === postId
+        p.id === postId && p.userId === currentUser.id
           ? {
               ...p,
               caption: payload.caption,
@@ -716,47 +645,27 @@ export default function App() {
       )
     );
     showToast('Post updated.');
-    try {
-      await apiRequest(`/api/posts/${postId}`, {
-        method: 'PATCH',
-        body: JSON.stringify(payload),
-      }, token);
-    } catch (err) {
-      setPosts(prevPosts);
-      showToast(err instanceof Error ? err.message : 'Could not update post.');
-    }
   }
 
   async function handleDeletePost(postId: string) {
-    const prevPosts = posts;
-    setPosts((prev) => prev.filter((p) => p.id !== postId));
+    if (!currentUser) return;
+    setPosts((prev) =>
+      prev.filter((p) => !(p.id === postId && p.userId === currentUser.id))
+    );
     showToast('Post deleted.');
-    try {
-      await apiRequest(`/api/posts/${postId}`, { method: 'DELETE' }, token);
-    } catch (err) {
-      setPosts(prevPosts);
-      showToast(err instanceof Error ? err.message : 'Could not delete post.');
-    }
   }
 
   async function handleTogglePinPost(postId: string) {
     if (!currentUser) return;
-    const prevPosts = posts;
-    const target = posts.find((p) => p.id === postId);
-    const nextPin = target ? !target.pinned : true;
+    const target = posts.find((p) => p.id === postId && p.userId === currentUser.id);
+    if (!target) return;
+    const nextPin = !target.pinned;
     setPosts((prev) =>
       prev.map((p) =>
         p.userId === currentUser.id ? { ...p, pinned: p.id === postId ? nextPin : false } : p
       )
     );
     showToast(nextPin ? 'Post pinned.' : 'Post unpinned.');
-    try {
-      await apiRequest<{ post: PostItem }>(`/api/posts/${postId}/pin`, {
-        method: 'POST',
-      }, token);
-    } catch {
-      setPosts(prevPosts);
-    }
   }
 
   async function handleMarkAllRead() {
@@ -764,7 +673,6 @@ export default function App() {
       ...prev,
       notifications: prev.notifications.map((n) => ({ ...n, read: true })),
     }));
-    await apiRequest('/api/notifications/read-all', { method: 'POST' }, token).catch(() => {});
   }
 
   async function handleOpenNotification(notif: AppNotification) {
@@ -774,9 +682,6 @@ export default function App() {
         n.id === notif.id ? { ...n, read: true } : n
       ),
     }));
-    apiRequest(`/api/notifications/${notif.id}/read`, { method: 'POST' }, token).catch(
-      () => {}
-    );
     if (notif.type === 'message' || notif.type === 'story_reply') {
       handleOpenChat(notif.actorId);
     } else if (notif.type === 'follow') {
@@ -796,20 +701,33 @@ export default function App() {
     age: number | null;
     combination: string;
   }) {
-    await apiRequest('/api/profile', {
-      method: 'PATCH',
-      body: JSON.stringify(payload),
-    }, token);
+    if (!currentUser) return;
+    const updated: UserProfile = {
+      ...currentUser,
+      name: payload.name.trim().slice(0, 80) || currentUser.name,
+      username: sanitizeUsername(payload.username, currentUser.username),
+      bio: payload.bio.trim().slice(0, 240),
+      avatar: payload.avatar,
+      coverPhoto: payload.coverPhoto,
+      age: sanitizeAge(payload.age),
+      combination: sanitizeCombination(payload.combination),
+      lastActive: Date.now(),
+    };
+    setCurrentUser(updated);
+    setUsers((prev) => ({ ...prev, [updated.id]: updated }));
+    if (auth.currentUser) {
+      syncUserMetaToFirestore(auth.currentUser, updated.combination || '').catch(() => {});
+    }
     showToast('Profile saved.');
   }
 
   async function handleUploadCoverPhoto(file: File) {
+    if (!currentUser) return;
     try {
       const compressed = await compressImage(file, 1280, 0.78);
-      await apiRequest('/api/profile', {
-        method: 'PATCH',
-        body: JSON.stringify({ coverPhoto: compressed }),
-      }, token);
+      const updated: UserProfile = { ...currentUser, coverPhoto: compressed };
+      setCurrentUser(updated);
+      setUsers((prev) => ({ ...prev, [updated.id]: updated }));
       showToast('Cover photo updated.');
     } catch {
       showToast('Could not update cover photo.');
@@ -817,22 +735,15 @@ export default function App() {
   }
 
   async function handleDeleteCoverPhoto() {
-    try {
-      await apiRequest('/api/profile', {
-        method: 'PATCH',
-        body: JSON.stringify({ coverPhoto: null }),
-      }, token);
-      showToast('Cover photo deleted.');
-    } catch {
-      showToast('Could not delete cover photo.');
-    }
+    if (!currentUser) return;
+    const updated: UserProfile = { ...currentUser, coverPhoto: null };
+    setCurrentUser(updated);
+    setUsers((prev) => ({ ...prev, [updated.id]: updated }));
+    showToast('Cover photo deleted.');
   }
 
   async function handleChangePassword(currentPassword: string, newPassword: string) {
-    await apiRequest('/api/auth/change-password', {
-      method: 'POST',
-      body: JSON.stringify({ currentPassword, newPassword }),
-    }, token);
+    await changeUserPassword(currentPassword, newPassword);
   }
 
   const toggleTheme = () => setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
