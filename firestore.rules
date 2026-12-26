@@ -66,8 +66,10 @@ service cloud.firestore {
         && (!('bio' in data) || (data.bio is string && data.bio.size() <= 240))
         && (!('age' in data) || data.age == null || (data.age is int && data.age >= 10 && data.age <= 99))
         && (!('combination' in data) || (data.combination is string && data.combination.size() <= 60))
-        && (!('avatarUrl' in data) || (data.avatarUrl is string && data.avatarUrl.size() <= 1200))
-        && (!('coverPhotoUrl' in data) || (data.coverPhotoUrl is string && data.coverPhotoUrl.size() <= 1200))
+        && (!('avatarUrl' in data) || (data.avatarUrl is string && data.avatarUrl.size() <= 350000))
+        && (!('coverPhotoUrl' in data) || (data.coverPhotoUrl is string && data.coverPhotoUrl.size() <= 350000))
+        && (!('followers' in data) || isValidStringList(data.followers, 500))
+        && (!('following' in data) || isValidStringList(data.following, 500))
         && data.verified is bool
         && (!('lastActiveMs' in data) || data.lastActiveMs is int)
         && data.createdAt is timestamp
@@ -83,8 +85,20 @@ service cloud.firestore {
         && data.caption is string
         && data.caption.size() <= 1200
         && (!('mediaUrls' in data) || isValidStringList(data.mediaUrls, 6))
+        && (!('mediaTypes' in data) || isValidStringList(data.mediaTypes, 6))
         && (!('storagePaths' in data) || isValidStringList(data.storagePaths, 6))
         && data.mediaType in ['image', 'video', 'mixed', 'none']
+        && (!('audioLabel' in data) || (data.audioLabel is string && data.audioLabel.size() <= 120))
+        && (!('audioUrl' in data) || (data.audioUrl is string && data.audioUrl.size() <= 350000))
+        && (!('audioStartSec' in data) || data.audioStartSec is number)
+        && (!('audioDurationSec' in data) || data.audioDurationSec is number)
+        && (!('poll' in data) || data.poll == null || data.poll is map)
+        && (!('reactions' in data) || data.reactions is map)
+        && (!('reposts' in data) || (data.reposts is int && data.reposts >= 0))
+        && (!('repostedFrom' in data) || data.repostedFrom == null || data.repostedFrom is map)
+        && (!('likedBy' in data) || isValidStringList(data.likedBy, 500))
+        && (!('bookmarkedBy' in data) || isValidStringList(data.bookmarkedBy, 500))
+        && (!('comments' in data) || (data.comments is list && data.comments.size() <= 200))
         && data.pinned is bool
         && data.expiresAtMs is int
         && data.createdAtMs is int
@@ -98,10 +112,12 @@ service cloud.firestore {
         && data.userId is string
         && isValidId(data.userId)
         && data.mediaType in ['image', 'video']
-        && (!('mediaUrl' in data) || (data.mediaUrl is string && data.mediaUrl.size() <= 1200))
+        && (!('mediaUrl' in data) || (data.mediaUrl is string && data.mediaUrl.size() <= 350000))
         && (!('storagePath' in data) || (data.storagePath is string && data.storagePath.size() <= 400))
         && data.caption is string
         && data.caption.size() <= 240
+        && (!('seenBy' in data) || isValidStringList(data.seenBy, 500))
+        && (!('likedBy' in data) || isValidStringList(data.likedBy, 500))
         && data.expiresAtMs is int
         && data.createdAtMs is int
         && data.createdAt is timestamp;
@@ -116,13 +132,24 @@ service cloud.firestore {
         && isValidId(data.receiverId)
         && data.text is string
         && data.text.size() <= 1500
-        && (!('mediaUrl' in data) || (data.mediaUrl is string && data.mediaUrl.size() <= 1200))
+        && (!('mediaUrl' in data) || (data.mediaUrl is string && data.mediaUrl.size() <= 350000))
+        && (!('imageExpired' in data) || data.imageExpired is bool)
         && (!('storagePath' in data) || (data.storagePath is string && data.storagePath.size() <= 400))
         && (!('sticker' in data) || (data.sticker is string && data.sticker.size() <= 40))
+        && (!('replyTo' in data) || (data.replyTo is string && data.replyTo.size() <= 200))
+        && (!('seen' in data) || data.seen is bool)
         && data.createdAtMs is int
         && (!('mediaExpiresAtMs' in data) || data.mediaExpiresAtMs is int)
         && data.expiresAtMs is int
         && data.createdAt is timestamp;
+    }
+
+    function isValidNote(data, userId) {
+      return data.userId is string
+        && data.userId == userId
+        && data.text is string
+        && data.text.size() <= 100
+        && data.updatedAt is timestamp;
     }
 
     function isValidAnnouncement(data, announcementId) {
@@ -191,7 +218,7 @@ service cloud.firestore {
       allow delete: if isVerified() && isValidId(userId) && (isOwner(userId) || isAdmin());
     }
 
-    // 2. Permanent public profiles (NO email PII; verified badge controlled by admin only)
+    // 2. Permanent public profiles (NO email PII; verified badge & delete controlled by admin)
     match /publicProfiles/{userId} {
       allow get: if isSignedIn() && isValidId(userId);
       allow list: if isSignedIn() && resource.data.uid is string;
@@ -200,7 +227,7 @@ service cloud.firestore {
         && isValidId(userId)
         && isOwner(userId)
         && incoming().keys().hasAll(['uid', 'name', 'username', 'verified', 'createdAt', 'updatedAt'])
-        && incoming().keys().hasOnly(['uid', 'name', 'username', 'bio', 'age', 'combination', 'avatarUrl', 'coverPhotoUrl', 'verified', 'lastActiveMs', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['uid', 'name', 'username', 'bio', 'age', 'combination', 'avatarUrl', 'coverPhotoUrl', 'followers', 'following', 'verified', 'lastActiveMs', 'createdAt', 'updatedAt'])
         && isValidPublicProfile(incoming(), userId)
         && (incoming().verified == false || isAdmin())
         && incoming().createdAt == request.time
@@ -215,7 +242,10 @@ service cloud.firestore {
         && (
           (isOwner(userId)
             && incoming().verified == existing().verified
-            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'username', 'bio', 'age', 'combination', 'avatarUrl', 'coverPhotoUrl', 'lastActiveMs', 'updatedAt']))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'username', 'bio', 'age', 'combination', 'avatarUrl', 'coverPhotoUrl', 'following', 'lastActiveMs', 'updatedAt']))
+          || (isSignedIn()
+            && incoming().verified == existing().verified
+            && incoming().diff(existing()).affectedKeys().hasOnly(['followers', 'updatedAt']))
           || (isAdmin()
             && incoming().diff(existing()).affectedKeys().hasOnly(['verified', 'updatedAt']))
         );
@@ -223,7 +253,7 @@ service cloud.firestore {
       allow delete: if isVerified() && isValidId(userId) && isAdmin();
     }
 
-    // 3. Posts (10-day retention; owner edits own, owner or admin deletes)
+    // 3. Real-time posts (10-day retention; owner/admin edit & delete; verified users engage)
     match /posts/{postId} {
       allow get: if isSignedIn() && isValidId(postId);
       allow list: if isSignedIn() && resource.data.userId is string;
@@ -231,7 +261,7 @@ service cloud.firestore {
       allow create: if isVerified()
         && isValidId(postId)
         && incoming().keys().hasAll(['id', 'userId', 'caption', 'mediaType', 'pinned', 'expiresAtMs', 'createdAtMs', 'createdAt', 'updatedAt'])
-        && incoming().keys().hasOnly(['id', 'userId', 'location', 'caption', 'mediaUrls', 'storagePaths', 'mediaType', 'pinned', 'expiresAtMs', 'createdAtMs', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['id', 'userId', 'location', 'caption', 'mediaUrls', 'mediaTypes', 'storagePaths', 'mediaType', 'audioLabel', 'audioUrl', 'audioStartSec', 'audioDurationSec', 'poll', 'reactions', 'reposts', 'repostedFrom', 'likedBy', 'bookmarkedBy', 'comments', 'pinned', 'expiresAtMs', 'createdAtMs', 'createdAt', 'updatedAt'])
         && isValidPost(incoming(), postId)
         && incoming().userId == request.auth.uid
         && incoming().createdAt == request.time
@@ -245,15 +275,18 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().createdAtMs == existing().createdAtMs
         && incoming().updatedAt == request.time
-        && (isOwner(existing().userId) || isAdmin())
-        && incoming().diff(existing()).affectedKeys().hasOnly(['caption', 'location', 'pinned', 'mediaUrls', 'storagePaths', 'updatedAt']);
+        && (
+          ((isOwner(existing().userId) || isAdmin())
+            && incoming().diff(existing()).affectedKeys().hasOnly(['caption', 'location', 'pinned', 'mediaUrls', 'mediaTypes', 'storagePaths', 'audioLabel', 'audioUrl', 'audioStartSec', 'audioDurationSec', 'updatedAt']))
+          || incoming().diff(existing()).affectedKeys().hasOnly(['likedBy', 'bookmarkedBy', 'reactions', 'comments', 'poll', 'reposts', 'updatedAt'])
+        );
 
       allow delete: if isVerified()
         && isValidId(postId)
         && (isOwner(existing().userId) || isAdmin());
     }
 
-    // 4. Stories (24-hour retention; owner or admin deletes)
+    // 4. Real-time stories (24-hour retention)
     match /stories/{storyId} {
       allow get: if isSignedIn() && isValidId(storyId);
       allow list: if isSignedIn() && resource.data.userId is string;
@@ -261,7 +294,7 @@ service cloud.firestore {
       allow create: if isVerified()
         && isValidId(storyId)
         && incoming().keys().hasAll(['id', 'userId', 'mediaType', 'caption', 'expiresAtMs', 'createdAtMs', 'createdAt'])
-        && incoming().keys().hasOnly(['id', 'userId', 'mediaType', 'mediaUrl', 'storagePath', 'caption', 'expiresAtMs', 'createdAtMs', 'createdAt'])
+        && incoming().keys().hasOnly(['id', 'userId', 'mediaType', 'mediaUrl', 'storagePath', 'caption', 'seenBy', 'likedBy', 'expiresAtMs', 'createdAtMs', 'createdAt'])
         && isValidStory(incoming(), storyId)
         && incoming().userId == request.auth.uid
         && incoming().createdAt == request.time;
@@ -272,15 +305,18 @@ service cloud.firestore {
         && incoming().id == existing().id
         && incoming().userId == existing().userId
         && incoming().createdAt == existing().createdAt
-        && (isOwner(existing().userId) || isAdmin())
-        && incoming().diff(existing()).affectedKeys().hasOnly(['caption']);
+        && (
+          ((isOwner(existing().userId) || isAdmin())
+            && incoming().diff(existing()).affectedKeys().hasOnly(['caption']))
+          || incoming().diff(existing()).affectedKeys().hasOnly(['seenBy', 'likedBy'])
+        );
 
       allow delete: if isVerified()
         && isValidId(storyId)
         && (isOwner(existing().userId) || isAdmin());
     }
 
-    // 5. Chat messages (20-day text retention, 10-day media retention; sender, receiver, or admin only)
+    // 5. Real-time chat messages (20-day text retention, 10-day media retention)
     match /messages/{messageId} {
       allow get: if isSignedIn()
         && isValidId(messageId)
@@ -293,7 +329,7 @@ service cloud.firestore {
       allow create: if isVerified()
         && isValidId(messageId)
         && incoming().keys().hasAll(['id', 'senderId', 'receiverId', 'text', 'createdAtMs', 'expiresAtMs', 'createdAt'])
-        && incoming().keys().hasOnly(['id', 'senderId', 'receiverId', 'text', 'mediaUrl', 'storagePath', 'sticker', 'createdAtMs', 'mediaExpiresAtMs', 'expiresAtMs', 'createdAt'])
+        && incoming().keys().hasOnly(['id', 'senderId', 'receiverId', 'text', 'mediaUrl', 'imageExpired', 'storagePath', 'sticker', 'replyTo', 'seen', 'createdAtMs', 'mediaExpiresAtMs', 'expiresAtMs', 'createdAt'])
         && isValidMessage(incoming(), messageId)
         && incoming().senderId == request.auth.uid
         && incoming().createdAt == request.time;
@@ -305,15 +341,43 @@ service cloud.firestore {
         && incoming().senderId == existing().senderId
         && incoming().receiverId == existing().receiverId
         && incoming().createdAt == existing().createdAt
-        && isAdmin()
-        && incoming().diff(existing()).affectedKeys().hasOnly(['mediaUrl', 'storagePath']);
+        && (
+          (isOwner(existing().receiverId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['seen']))
+          || (isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['mediaUrl', 'storagePath', 'imageExpired']))
+        );
 
       allow delete: if isVerified()
         && isValidId(messageId)
         && (isOwner(existing().senderId) || isOwner(existing().receiverId) || isAdmin());
     }
 
-    // 6. Broadcast announcements (all signed-in read; admin only writes)
+    // 6. Real-time campus status notes
+    match /notes/{userId} {
+      allow get: if isSignedIn() && isValidId(userId);
+      allow list: if isSignedIn() && resource.data.userId is string;
+
+      allow create: if isVerified()
+        && isValidId(userId)
+        && isOwner(userId)
+        && incoming().keys().hasAll(['userId', 'text', 'updatedAt'])
+        && incoming().keys().hasOnly(['userId', 'text', 'updatedAt'])
+        && isValidNote(incoming(), userId)
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerified()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidNote(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['text', 'updatedAt']);
+
+      allow delete: if isVerified() && isValidId(userId) && (isOwner(userId) || isAdmin());
+    }
+
+    // 7. Real-time broadcast announcements (all signed-in read; admin only writes)
     match /announcements/{announcementId} {
       allow get: if isSignedIn() && isValidId(announcementId);
       allow list: if isSignedIn() && resource.data.priority in ['info', 'urgent'];
@@ -339,7 +403,7 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(announcementId);
     }
 
-    // 7. Verification badge requests (owner creates/reads own; admin lists & approves/rejects)
+    // 8. Real-time verification requests
     match /verificationRequests/{userId} {
       allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
       allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());

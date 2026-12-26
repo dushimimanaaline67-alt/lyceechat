@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Bell,
   CircleUser,
   Compass,
@@ -50,27 +51,39 @@ import {
   deleteMessageFromFirestore,
   deletePostFromFirestore,
   deleteStoryFromFirestore,
-  fetchAnnouncementsFromFirestore,
-  fetchPublicProfilesFromFirestore,
-  fetchVerificationRequestsFromFirestore,
+  deleteUserAccountFromFirestore,
+  formatFirestoreWriteError,
+  markMessageSeenInFirestore,
+  prepareMediaForCloud,
   runFirestoreRetentionCleanup,
+  saveNoteInFirestore,
   setVerifiedInFirestore,
   submitVerificationRequestToFirestore,
+  subscribeAllMessagesForAdmin,
+  subscribeAnnouncements,
+  subscribeNotes,
+  subscribePosts,
+  subscribePublicProfiles,
+  subscribeStories,
+  subscribeUserMessages,
+  subscribeVerificationRequests,
   syncMessageToFirestore,
   syncPostToFirestore,
   syncPublicProfileToFirestore,
   syncStoryToFirestore,
-  uploadDataUrlToStorage,
+  touchUserLastActive,
+  updateFollowRelationInFirestore,
+  updatePostEngagementInFirestore,
+  updatePostOwnerFieldsInFirestore,
+  updateStoryCaptionInFirestore,
+  updateStoryEngagementInFirestore,
 } from './lib/firebaseSync';
 import {
-  applyRetentionPolicy,
   buildUserProfileFromFirebase,
-  EMPTY_MAILBOX,
-  loadLocalStore,
+  createDefaultStore,
   sanitizeAge,
   sanitizeCombination,
   sanitizeUsername,
-  saveLocalStore,
 } from './utils/localState';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
@@ -96,6 +109,9 @@ interface ToastItem {
 
 const THEME_KEY = 'lruh_chat_theme';
 const DISMISSED_ANN_KEY = 'ikirezi_dismissed_announcements';
+const READ_NOTIFS_KEY = 'ikirezi_read_notifications';
+const ONLINE_WINDOW_MS = 5 * 60 * 1000;
+const OFFICIAL_FALLBACK = createDefaultStore().users.lycee_de_ruhango;
 
 function makeId(prefix: string): string {
   return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -117,13 +133,18 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState<UserProfile | null>(null);
   const [emailVerified, setEmailVerified] = useState<boolean>(false);
   const [booting, setBooting] = useState<boolean>(true);
+  const [nowTick, setNowTick] = useState<number>(() => Date.now());
 
-  const [users, setUsers] = useState<Record<string, UserProfile>>({});
+  // Real-time online state synced strictly via Firebase Firestore onSnapshot
+  const [cloudUsers, setCloudUsers] = useState<Record<string, UserProfile>>({});
   const [stories, setStories] = useState<StoryItem[]>([]);
   const [posts, setPosts] = useState<PostItem[]>([]);
   const [notes, setNotes] = useState<Record<string, string>>({});
   const [announcements, setAnnouncements] = useState<AnnouncementItem[]>([]);
   const [verificationRequests, setVerificationRequests] = useState<VerificationRequestItem[]>([]);
+  const [userMessages, setUserMessages] = useState<ChatMessage[]>([]);
+  const [adminAllMessages, setAdminAllMessages] = useState<ChatMessage[]>([]);
+
   const [dismissedAnnIds, setDismissedAnnIds] = useState<string[]>(() => {
     try {
       const raw = localStorage.getItem(DISMISSED_ANN_KEY);
@@ -132,10 +153,17 @@ export default function App() {
       return [];
     }
   });
-  const [mailbox, setMailbox] = useState<Mailbox>(EMPTY_MAILBOX);
-  const [onlineUserIds, setOnlineUserIds] = useState<string[]>([]);
-  const [typingUserIds] = useState<string[]>([]);
 
+  const [readNotifIds, setReadNotifIds] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(READ_NOTIFS_KEY);
+      return raw ? (JSON.parse(raw) as string[]) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  const [typingUserIds] = useState<string[]>([]);
   const [activeTab, setActiveTab] = useState<AppTab>('feed');
   const [activePeerId, setActivePeerId] = useState<string | null>(null);
   const [profileId, setProfileId] = useState<string>('lycee_de_ruhango');
@@ -151,8 +179,17 @@ export default function App() {
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
-  const allMailboxesRef = useRef<Record<string, Mailbox>>({});
-  const hydratingRef = useRef<boolean>(false);
+  const activePeerRef = useRef<string | null>(null);
+  const lastErrorShownRef = useRef<Record<string, number>>({});
+  const currentUserRef = useRef<UserProfile | null>(null);
+
+  useEffect(() => {
+    activePeerRef.current = activePeerId;
+  }, [activePeerId]);
+
+  useEffect(() => {
+    currentUserRef.current = currentUser;
+  }, [currentUser]);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
@@ -168,155 +205,252 @@ export default function App() {
     setToasts((prev) => [...prev, { id, text }]);
     window.setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 3200);
+    }, 3600);
   }, []);
 
-  const refreshCloudData = useCallback(async (user: UserProfile) => {
-    try {
-      const [cloudProfiles, cloudAnnouncements, cloudRequests] = await Promise.all([
-        fetchPublicProfilesFromFirestore(),
-        fetchAnnouncementsFromFirestore(),
-        fetchVerificationRequestsFromFirestore(),
-      ]);
-
-      if (cloudProfiles.length > 0) {
-        setUsers((prev) => {
-          const next = { ...prev };
-          cloudProfiles.forEach((cp) => {
-            if (!cp.id) return;
-            const existing = next[cp.id];
-            next[cp.id] = {
-              id: cp.id,
-              name: cp.name || existing?.name || 'Student',
-              username: cp.username || existing?.username || 'student',
-              verified: Boolean(cp.verified ?? existing?.verified),
-              avatar: cp.avatar || existing?.avatar || '',
-              coverPhoto: cp.coverPhoto ?? existing?.coverPhoto ?? null,
-              bio: cp.bio ?? existing?.bio ?? '',
-              age: cp.age ?? existing?.age ?? null,
-              combination: cp.combination ?? existing?.combination ?? '',
-              followers: existing?.followers || [],
-              following: existing?.following || [],
-              lastActive: cp.lastActive || existing?.lastActive || Date.now(),
-              provider: existing?.provider,
-              isAdmin: existing?.isAdmin || (cp.id === user.id ? user.isAdmin : false),
-              email: existing?.email,
-            };
-          });
-          return next;
-        });
-      }
-
-      if (cloudAnnouncements.length > 0) {
-        setAnnouncements((prev) => {
-          const byId = new Map<string, AnnouncementItem>();
-          prev.forEach((a) => byId.set(a.id, a));
-          cloudAnnouncements.forEach((a) => byId.set(a.id, a));
-          return Array.from(byId.values()).sort((a, b) => b.createdAt - a.createdAt);
-        });
-      }
-
-      if (cloudRequests.length > 0) {
-        setVerificationRequests((prev) => {
-          const byId = new Map<string, VerificationRequestItem>();
-          prev.forEach((r) => byId.set(r.userId, r));
-          cloudRequests.forEach((r) => byId.set(r.userId, r));
-          return Array.from(byId.values()).sort((a, b) => b.createdAt - a.createdAt);
-        });
-      }
-    } catch {
-      // Cloud sync optional when offline
-    }
-  }, []);
-
-  const hydrateUserSession = useCallback(
-    (user: UserProfile, verified: boolean) => {
-      hydratingRef.current = true;
-      const store = loadLocalStore();
-      const adminFlag = Boolean(user.isAdmin || isAdminEmail(user.email));
-      const existing = store.users[user.id];
-      const mergedUser: UserProfile = {
-        ...user,
-        ...(existing || {}),
-        id: user.id,
-        email: user.email || existing?.email || '',
-        isAdmin: adminFlag,
-        verified: adminFlag ? true : existing?.verified ?? user.verified,
-        provider: user.provider || existing?.provider || 'password',
-        lastActive: Date.now(),
-      };
-      store.users[mergedUser.id] = mergedUser;
-      if (!store.mailboxes[mergedUser.id]) {
-        store.mailboxes[mergedUser.id] = { chats: {}, notifications: [] };
-      }
-      allMailboxesRef.current = store.mailboxes;
-      saveLocalStore(store);
-
-      setCurrentUser(mergedUser);
-      setEmailVerified(verified);
-      setUsers(store.users);
-      setStories(store.stories);
-      setPosts(store.posts);
-      setNotes(store.notes);
-      setAnnouncements(store.announcements || []);
-      setVerificationRequests(store.verificationRequests || []);
-      setMailbox(store.mailboxes[mergedUser.id] || EMPTY_MAILBOX);
-      setOnlineUserIds([mergedUser.id]);
-      setProfileId((prev) => (store.users[prev] ? prev : mergedUser.id));
-
-      if (verified) {
-        syncPublicProfileToFirestore(mergedUser).catch(() => {});
-      }
-      refreshCloudData(mergedUser).catch(() => {});
-
-      window.setTimeout(() => {
-        hydratingRef.current = false;
-      }, 0);
+  const showListenerError = useCallback(
+    (msg: string) => {
+      const now = Date.now();
+      const last = lastErrorShownRef.current[msg] || 0;
+      if (now - last < 12_000) return;
+      lastErrorShownRef.current[msg] = now;
+      showToast(msg);
     },
-    [refreshCloudData]
+    [showToast]
   );
 
+  // Firebase Auth listener
   useEffect(() => {
     const unsub = subscribeToAuthState((fbUser) => {
       if (!fbUser) {
         setCurrentUser(null);
         setEmailVerified(false);
+        setCloudUsers({});
+        setStories([]);
+        setPosts([]);
+        setNotes({});
+        setAnnouncements([]);
+        setVerificationRequests([]);
+        setUserMessages([]);
+        setAdminAllMessages([]);
         setActivePeerId(null);
-        setMailbox(EMPTY_MAILBOX);
-        setOnlineUserIds([]);
         setBooting(false);
         return;
       }
-      const store = loadLocalStore();
+
       const profile = buildUserProfileFromFirebase(
         fbUser,
         undefined,
-        store.users[fbUser.uid]
+        currentUserRef.current?.id === fbUser.uid ? currentUserRef.current : undefined
       );
-      hydrateUserSession(profile, fbUser.emailVerified);
+      setCurrentUser(profile);
+      setEmailVerified(fbUser.emailVerified);
+      setProfileId((prev) => (prev === 'lycee_de_ruhango' ? profile.id : prev));
       setBooting(false);
+
+      if (fbUser.emailVerified) {
+        syncPublicProfileToFirestore(profile).catch(() => {});
+        syncUserMetaToFirestore(fbUser, profile.combination || '').catch(() => {});
+      }
     });
     return unsub;
-  }, [hydrateUserSession]);
+  }, []);
+
+  // Primitive deps for live real-time Firestore listeners
+  const authUid = currentUser?.id || '';
+  const authIsAdmin = Boolean(currentUser?.isAdmin);
 
   useEffect(() => {
-    if (!currentUser || hydratingRef.current) return;
-    allMailboxesRef.current[currentUser.id] = mailbox;
-    saveLocalStore({
-      users,
-      stories,
-      posts,
-      notes,
-      mailboxes: allMailboxesRef.current,
-      announcements,
-      verificationRequests,
-      onlineUserIds: [],
+    if (!authUid) return;
+
+    const unsubs: (() => void)[] = [];
+    unsubs.push(
+      subscribePublicProfiles((profiles) => {
+        const next: Record<string, UserProfile> = {};
+        profiles.forEach((p) => {
+          next[p.id] = p;
+        });
+        setCloudUsers(next);
+        const me = next[authUid];
+        if (me) {
+          setCurrentUser((prev) => {
+            if (!prev || prev.id !== authUid) return prev;
+            return {
+              ...prev,
+              ...me,
+              email: prev.email,
+              provider: prev.provider,
+              isAdmin: prev.isAdmin || me.isAdmin,
+              verified: prev.isAdmin ? true : me.verified,
+            };
+          });
+        }
+      }, showListenerError)
+    );
+
+    unsubs.push(subscribePosts(setPosts, showListenerError));
+    unsubs.push(subscribeStories(setStories, showListenerError));
+    unsubs.push(subscribeNotes(setNotes, showListenerError));
+    unsubs.push(subscribeAnnouncements(setAnnouncements, showListenerError));
+    unsubs.push(
+      subscribeVerificationRequests(
+        authIsAdmin && emailVerified,
+        authUid,
+        setVerificationRequests,
+        showListenerError
+      )
+    );
+    unsubs.push(
+      subscribeUserMessages(
+        authUid,
+        (msgs) => {
+          setUserMessages(msgs);
+        },
+        showListenerError
+      )
+    );
+
+    if (authIsAdmin && emailVerified) {
+      unsubs.push(subscribeAllMessagesForAdmin(setAdminAllMessages, showListenerError));
+    } else {
+      setAdminAllMessages([]);
+    }
+
+    return () => {
+      unsubs.forEach((u) => u());
+    };
+  }, [authUid, authIsAdmin, emailVerified, showListenerError]);
+
+  // Keep presence timestamp updated every 2 minutes (quota efficient)
+  useEffect(() => {
+    if (!authUid || !emailVerified) return;
+    touchUserLastActive(authUid).catch(() => {});
+    const timer = window.setInterval(() => {
+      setNowTick(Date.now());
+      touchUserLastActive(authUid).catch(() => {});
+    }, 120_000);
+    return () => window.clearInterval(timer);
+  }, [authUid, emailVerified]);
+
+  // Combined user directory (real online Firestore profiles + official campus fallback)
+  const users = useMemo<Record<string, UserProfile>>(() => {
+    const map: Record<string, UserProfile> = {
+      lycee_de_ruhango: OFFICIAL_FALLBACK,
+      ...cloudUsers,
+    };
+    if (currentUser && !map[currentUser.id]) {
+      map[currentUser.id] = currentUser;
+    } else if (currentUser && map[currentUser.id]) {
+      map[currentUser.id] = {
+        ...map[currentUser.id],
+        email: currentUser.email,
+        isAdmin: currentUser.isAdmin || map[currentUser.id].isAdmin,
+      };
+    }
+    return map;
+  }, [cloudUsers, currentUser]);
+
+  const onlineUserIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (currentUser) ids.add(currentUser.id);
+    Object.values(cloudUsers).forEach((u) => {
+      if (nowTick - (u.lastActive || 0) < ONLINE_WINDOW_MS) {
+        ids.add(u.id);
+      }
     });
-  }, [currentUser, users, stories, posts, notes, mailbox, announcements, verificationRequests]);
+    return Array.from(ids);
+  }, [cloudUsers, currentUser, nowTick]);
+
+  // Build real-time Mailbox for currentUser from Firestore messages + announcements + verification
+  const mailbox = useMemo<Mailbox>(() => {
+    if (!currentUser) return { chats: {}, notifications: [] };
+    const chats: Mailbox['chats'] = {};
+    const readSet = new Set(readNotifIds);
+
+    userMessages.forEach((m) => {
+      const peerId = m.sender === currentUser.id ? m.receiver : m.sender;
+      if (!peerId) return;
+      if (!chats[peerId]) {
+        chats[peerId] = { unread: 0, messages: [] };
+      }
+      chats[peerId].messages.push(m);
+      if (m.receiver === currentUser.id && !m.seen && peerId !== activePeerId) {
+        chats[peerId].unread += 1;
+      }
+    });
+
+    const notifications: AppNotification[] = [];
+
+    // Incoming unread messages as notifications
+    userMessages
+      .filter((m) => m.receiver === currentUser.id && !m.seen)
+      .slice(-20)
+      .reverse()
+      .forEach((m) => {
+        const nid = `msg_${m.id}`;
+        notifications.push({
+          id: nid,
+          type: 'message',
+          actorId: m.sender,
+          text: m.text ? `sent: "${m.text.slice(0, 60)}"` : m.image ? 'sent you a photo.' : 'sent you a sticker.',
+          refId: m.id,
+          createdAt: m.createdAt,
+          read: readSet.has(nid),
+        });
+      });
+
+    // Official announcements
+    announcements.forEach((a) => {
+      const nid = `ann_${a.id}`;
+      notifications.push({
+        id: nid,
+        type: 'announcement',
+        actorId: a.authorId || 'lycee_de_ruhango',
+        text: `Announcement: ${a.title}`,
+        refId: a.id,
+        createdAt: a.createdAt,
+        read: readSet.has(nid),
+      });
+    });
+
+    // My verification status
+    const myReq = verificationRequests.find((r) => r.userId === currentUser.id);
+    if (myReq && myReq.status !== 'pending') {
+      const nid = `ver_${myReq.userId}_${myReq.status}`;
+      notifications.push({
+        id: nid,
+        type: 'verification',
+        actorId: 'lycee_de_ruhango',
+        text:
+          myReq.status === 'approved'
+            ? 'Your Ikirezi verified badge was approved!'
+            : 'Your verification request was declined.',
+        refId: currentUser.id,
+        createdAt: myReq.createdAt,
+        read: readSet.has(nid),
+      });
+    }
+
+    notifications.sort((a, b) => b.createdAt - a.createdAt);
+    return { chats, notifications: notifications.slice(0, 50) };
+  }, [currentUser, userMessages, announcements, verificationRequests, activePeerId, readNotifIds]);
+
+  // Build mailboxes map for Admin Dashboard from real-time adminAllMessages
+  const adminMailboxes = useMemo<Record<string, Mailbox>>(() => {
+    const map: Record<string, Mailbox> = {};
+    adminAllMessages.forEach((m) => {
+      const a = m.sender;
+      const b = m.receiver;
+      if (!a || !b) return;
+      if (!map[a]) map[a] = { chats: {}, notifications: [] };
+      if (!map[a].chats[b]) map[a].chats[b] = { unread: 0, messages: [] };
+      map[a].chats[b].messages.push(m);
+    });
+    return map;
+  }, [adminAllMessages]);
 
   const unreadMsgCount = useMemo(
-    () =>
-      Object.values(mailbox.chats).reduce((sum, ch) => sum + (ch.unread || 0), 0),
+    () => Object.values(mailbox.chats).reduce((sum, ch) => sum + (ch.unread || 0), 0),
     [mailbox.chats]
   );
 
@@ -335,11 +469,37 @@ export default function App() {
     document.title = total > 0 ? `(${total}) Ikirezi App` : 'Ikirezi App';
   }, [unreadMsgCount, unreadNotifCount]);
 
+  // Mark unseen incoming messages as seen when viewing a peer's chat thread
+  useEffect(() => {
+    if (!currentUser || !activePeerId || !emailVerified || activeTab !== 'messages') return;
+    const unseen = userMessages.filter(
+      (m) => m.sender === activePeerId && m.receiver === currentUser.id && !m.seen
+    );
+    unseen.forEach((m) => {
+      markMessageSeenInFirestore(m.id).catch(() => {});
+    });
+  }, [currentUser, activePeerId, activeTab, emailVerified, userMessages]);
+
+  function persistReadNotifs(nextIds: string[]) {
+    const trimmed = nextIds.slice(-150);
+    setReadNotifIds(trimmed);
+    try {
+      localStorage.setItem(READ_NOTIFS_KEY, JSON.stringify(trimmed));
+    } catch {
+      // Ignore
+    }
+  }
+
   function handleAuthenticated(user: UserProfile, message?: string) {
     const verified = Boolean(auth.currentUser?.emailVerified);
-    hydrateUserSession(user, verified);
-    setActiveTab(user.isAdmin ? 'admin' : 'feed');
+    setCurrentUser(user);
+    setEmailVerified(verified);
+    setActiveTab(user.isAdmin || isAdminEmail(user.email) ? 'admin' : 'feed');
     setActivePeerId(null);
+    if (verified && auth.currentUser) {
+      syncPublicProfileToFirestore(user).catch(() => {});
+      syncUserMetaToFirestore(auth.currentUser, user.combination || '').catch(() => {});
+    }
     if (message) showToast(message);
   }
 
@@ -353,8 +513,6 @@ export default function App() {
     setEmailVerified(false);
     setActivePeerId(null);
     setActiveTab('feed');
-    setMailbox(EMPTY_MAILBOX);
-    setOnlineUserIds([]);
     document.title = 'Ikirezi App';
   }
 
@@ -372,22 +530,12 @@ export default function App() {
 
   function handleSelectPeer(peerId: string | null) {
     setActivePeerId(peerId);
-    if (!peerId) return;
-    setMailbox((prev) => {
-      const existing = prev.chats[peerId];
-      if (!existing || existing.unread === 0) return prev;
-      return {
-        ...prev,
-        chats: {
-          ...prev.chats,
-          [peerId]: {
-            ...existing,
-            unread: 0,
-            messages: existing.messages.map((m) => ({ ...m, seen: true })),
-          },
-        },
-      };
-    });
+    if (!peerId || !currentUser || !emailVerified) return;
+    userMessages
+      .filter((m) => m.sender === peerId && m.receiver === currentUser.id && !m.seen)
+      .forEach((m) => {
+        markMessageSeenInFirestore(m.id).catch(() => {});
+      });
   }
 
   function handleOpenChat(peerId: string) {
@@ -410,20 +558,29 @@ export default function App() {
     isStoryReply?: boolean;
   }) {
     if (!currentUser) return;
+    if (!auth.currentUser?.emailVerified) {
+      showToast('Please verify your email first so messages sync online.');
+      return;
+    }
+
     const now = Date.now();
     const msgId = makeId('m');
-    let imageUrl = payload.image || null;
+    let imageUrl: string | null = null;
     let storagePath: string | null = null;
 
-    if (imageUrl && imageUrl.startsWith('data:') && auth.currentUser?.emailVerified) {
-      const uploaded = await uploadDataUrlToStorage(
+    if (payload.image) {
+      const prepared = await prepareMediaForCloud(
         `messages/${currentUser.id}/${msgId}`,
-        imageUrl
+        payload.image,
+        'image',
+        320_000
       );
-      if (uploaded) {
-        imageUrl = uploaded.url;
-        storagePath = uploaded.storagePath;
+      if (!prepared) {
+        showToast('Image is too large to send. Please pick a smaller photo.');
+        return;
       }
+      imageUrl = prepared.url;
+      storagePath = prepared.storagePath || null;
     }
 
     const msg: ChatMessage = {
@@ -440,187 +597,99 @@ export default function App() {
       seen: false,
     };
 
-    const receiverBox = allMailboxesRef.current[payload.receiverId] || {
-      chats: {},
-      notifications: [],
-    };
-    const receiverThread = receiverBox.chats[currentUser.id] || { unread: 0, messages: [] };
-    allMailboxesRef.current[payload.receiverId] = {
-      chats: {
-        ...receiverBox.chats,
-        [currentUser.id]: {
-          unread: (receiverThread.unread || 0) + 1,
-          messages: [...receiverThread.messages, msg],
-        },
-      },
-      notifications: [
-        {
-          id: makeId('n'),
-          type: (payload.isStoryReply ? 'story_reply' : 'message') as AppNotification['type'],
-          actorId: currentUser.id,
-          text: payload.isStoryReply ? 'replied to your story.' : 'sent you a message.',
-          refId: msg.id,
-          createdAt: now,
-          read: false,
-        },
-        ...receiverBox.notifications,
-      ].slice(0, 60),
-    };
-
-    setMailbox((prev) => {
-      const thread = prev.chats[payload.receiverId] || { unread: 0, messages: [] };
-      return {
-        ...prev,
-        chats: {
-          ...prev.chats,
-          [payload.receiverId]: {
-            unread: 0,
-            messages: [...thread.messages, msg],
-          },
-        },
-      };
-    });
-
-    syncMessageToFirestore(msg).catch(() => {});
+    // Optimistic append so sender feels instant feedback
+    setUserMessages((prev) => [...prev, msg]);
+    try {
+      await syncMessageToFirestore(msg);
+    } catch (err) {
+      setUserMessages((prev) => prev.filter((m) => m.id !== msgId));
+      showToast(formatFirestoreWriteError(err));
+    }
   }
 
   async function handleDeleteMessage(peerId: string, messageId: string) {
     if (!currentUser) return;
-    const found = mailbox.chats[peerId]?.messages.find((m) => m.id === messageId);
-    setMailbox((prev) => {
-      const thread = prev.chats[peerId];
-      if (!thread) return prev;
-      return {
-        ...prev,
-        chats: {
-          ...prev.chats,
-          [peerId]: {
-            ...thread,
-            messages: thread.messages.filter((m) => m.id !== messageId),
-          },
-        },
-      };
-    });
-    const receiverBox = allMailboxesRef.current[peerId];
-    if (receiverBox?.chats[currentUser.id]) {
-      allMailboxesRef.current[peerId] = {
-        ...receiverBox,
-        chats: {
-          ...receiverBox.chats,
-          [currentUser.id]: {
-            ...receiverBox.chats[currentUser.id],
-            messages: receiverBox.chats[currentUser.id].messages.filter(
-              (m) => m.id !== messageId
-            ),
-          },
-        },
-      };
+    const found =
+      userMessages.find((m) => m.id === messageId) ||
+      mailbox.chats[peerId]?.messages.find((m) => m.id === messageId);
+    setUserMessages((prev) => prev.filter((m) => m.id !== messageId));
+    try {
+      await deleteMessageFromFirestore(messageId, found?.storagePath);
+      showToast('Message deleted for both users.');
+    } catch (err) {
+      if (found) setUserMessages((prev) => [...prev, found].sort((a, b) => a.createdAt - b.createdAt));
+      showToast(formatFirestoreWriteError(err));
     }
-    deleteMessageFromFirestore(messageId, found?.storagePath).catch(() => {});
   }
 
-  function handleAdminDeleteChatMessage(ownerId: string, peerId: string, messageId: string) {
-    let storagePath: string | null | undefined = null;
-    const boxA = allMailboxesRef.current[ownerId];
-    if (boxA?.chats[peerId]) {
-      storagePath = boxA.chats[peerId].messages.find((m) => m.id === messageId)?.storagePath;
-      allMailboxesRef.current[ownerId] = {
-        ...boxA,
-        chats: {
-          ...boxA.chats,
-          [peerId]: {
-            ...boxA.chats[peerId],
-            messages: boxA.chats[peerId].messages.filter((m) => m.id !== messageId),
-          },
-        },
-      };
+  async function handleAdminDeleteChatMessage(_ownerId: string, _peerId: string, messageId: string) {
+    const found =
+      adminAllMessages.find((m) => m.id === messageId) ||
+      userMessages.find((m) => m.id === messageId);
+    setAdminAllMessages((prev) => prev.filter((m) => m.id !== messageId));
+    setUserMessages((prev) => prev.filter((m) => m.id !== messageId));
+    try {
+      await deleteMessageFromFirestore(messageId, found?.storagePath);
+      showToast('Chat message removed from Firebase.');
+    } catch (err) {
+      showToast(formatFirestoreWriteError(err));
     }
-    const boxB = allMailboxesRef.current[peerId];
-    if (boxB?.chats[ownerId]) {
-      allMailboxesRef.current[peerId] = {
-        ...boxB,
-        chats: {
-          ...boxB.chats,
-          [ownerId]: {
-            ...boxB.chats[ownerId],
-            messages: boxB.chats[ownerId].messages.filter((m) => m.id !== messageId),
-          },
-        },
-      };
-    }
-    if (currentUser && (ownerId === currentUser.id || peerId === currentUser.id)) {
-      const targetPeer = ownerId === currentUser.id ? peerId : ownerId;
-      setMailbox((prev) => {
-        const thread = prev.chats[targetPeer];
-        if (!thread) return prev;
-        return {
-          ...prev,
-          chats: {
-            ...prev.chats,
-            [targetPeer]: {
-              ...thread,
-              messages: thread.messages.filter((m) => m.id !== messageId),
-            },
-          },
-        };
-      });
-    } else {
-      saveLocalStore({
-        users,
-        stories,
-        posts,
-        notes,
-        mailboxes: allMailboxesRef.current,
-        announcements,
-        verificationRequests,
-        onlineUserIds: [],
-      });
-    }
-    deleteMessageFromFirestore(messageId, storagePath).catch(() => {});
-    showToast('Chat message removed.');
   }
 
   function handleTyping(_peerId: string, _isTyping: boolean) {
-    // No socket typing in static hosting mode
+    // Keep typing lightweight in static hosting mode
   }
 
   async function handleToggleFollow(targetId: string) {
-    if (!currentUser || targetId === currentUser.id) return;
-    setUsers((prev) => {
-      const me = prev[currentUser.id];
-      const target = prev[targetId];
-      if (!me || !target) return prev;
-      const isFollowing = target.followers.includes(currentUser.id);
-      const nextMe: UserProfile = {
-        ...me,
-        following: isFollowing
-          ? me.following.filter((id) => id !== targetId)
-          : [...me.following, targetId],
-      };
-      const nextTarget: UserProfile = {
-        ...target,
-        followers: isFollowing
-          ? target.followers.filter((id) => id !== currentUser.id)
-          : [...target.followers, currentUser.id],
-      };
-      setCurrentUser(nextMe);
-      return {
-        ...prev,
-        [currentUser.id]: nextMe,
-        [targetId]: nextTarget,
-      };
-    });
+    if (!currentUser || targetId === currentUser.id || targetId === 'lycee_de_ruhango') return;
+    if (!auth.currentUser?.emailVerified) {
+      showToast('Please verify your email to follow classmates.');
+      return;
+    }
+    const me = users[currentUser.id];
+    const target = users[targetId];
+    if (!me || !target) return;
+    const isFollowing = target.followers.includes(currentUser.id);
+    const myFollowing = isFollowing
+      ? me.following.filter((id) => id !== targetId)
+      : [...new Set([...me.following, targetId])];
+    const targetFollowers = isFollowing
+      ? target.followers.filter((id) => id !== currentUser.id)
+      : [...new Set([...target.followers, currentUser.id])];
+
+    setCloudUsers((prev) => ({
+      ...prev,
+      [currentUser.id]: { ...me, following: myFollowing },
+      [targetId]: { ...target, followers: targetFollowers },
+    }));
+    try {
+      await updateFollowRelationInFirestore(currentUser.id, targetId, myFollowing, targetFollowers);
+    } catch (err) {
+      showToast(formatFirestoreWriteError(err));
+    }
   }
 
   async function handleSaveNote(text: string) {
     if (!currentUser) return;
+    const prevText = notes[currentUser.id] || '';
     setNotes((prev) => {
       const next = { ...prev };
-      if (text) next[currentUser.id] = text;
+      if (text.trim()) next[currentUser.id] = text.trim();
       else delete next[currentUser.id];
       return next;
     });
-    showToast(text ? 'Note updated.' : 'Note cleared.');
+    try {
+      await saveNoteInFirestore(currentUser.id, text);
+      showToast(text.trim() ? 'Note updated online.' : 'Note cleared.');
+    } catch (err) {
+      setNotes((prev) => {
+        const next = { ...prev };
+        if (prevText) next[currentUser.id] = prevText;
+        else delete next[currentUser.id];
+        return next;
+      });
+      showToast(formatFirestoreWriteError(err));
+    }
   }
 
   async function handlePublishStory(payload: {
@@ -629,72 +698,83 @@ export default function App() {
     caption: string;
   }) {
     if (!currentUser) return;
-    const storyId = makeId('s');
-    let src = payload.src;
-    let storagePath: string | null = null;
-    if (src.startsWith('data:') && auth.currentUser?.emailVerified) {
-      const uploaded = await uploadDataUrlToStorage(
-        `stories/${currentUser.id}/${storyId}`,
-        src
-      );
-      if (uploaded) {
-        src = uploaded.url;
-        storagePath = uploaded.storagePath;
-      }
+    if (!auth.currentUser?.emailVerified) {
+      showToast('Please verify your email to share stories online.');
+      return;
     }
+    const storyId = makeId('s');
+    const prepared = await prepareMediaForCloud(
+      `stories/${currentUser.id}/${storyId}`,
+      payload.src,
+      payload.mediaType,
+      320_000
+    );
+    if (!prepared) {
+      showToast(
+        payload.mediaType === 'video'
+          ? 'Video upload needs Firebase Storage enabled. Try a smaller photo.'
+          : 'Image is too large for online sync. Try another photo.'
+      );
+      return;
+    }
+
     const story: StoryItem = {
       id: storyId,
       userId: currentUser.id,
       mediaType: payload.mediaType,
-      src,
-      storagePath,
+      src: prepared.url,
+      storagePath: prepared.storagePath || null,
       caption: (payload.caption || '').trim().slice(0, 240),
       createdAt: Date.now(),
       seenBy: [currentUser.id],
       likedBy: [],
     };
     setStories((prev) => [story, ...prev]);
-    syncStoryToFirestore(story).catch(() => {});
-    showToast('Story published! Expires in 24 hours.');
+    try {
+      await syncStoryToFirestore(story);
+      showToast('Story published online! Expires in 24 hours.');
+    } catch (err) {
+      setStories((prev) => prev.filter((s) => s.id !== storyId));
+      showToast(formatFirestoreWriteError(err));
+    }
   }
 
   async function handleMarkStorySeen(storyId: string) {
-    if (!currentUser) return;
-    setStories((prev) =>
-      prev.map((s) =>
-        s.id === storyId && !s.seenBy.includes(currentUser.id)
-          ? { ...s, seenBy: [...s.seenBy, currentUser.id] }
-          : s
-      )
-    );
+    if (!currentUser || !auth.currentUser?.emailVerified) return;
+    const target = stories.find((s) => s.id === storyId);
+    if (!target || target.seenBy.includes(currentUser.id)) return;
+    const seenBy = [...target.seenBy, currentUser.id];
+    setStories((prev) => prev.map((s) => (s.id === storyId ? { ...s, seenBy } : s)));
+    updateStoryEngagementInFirestore(storyId, { seenBy }).catch(() => {});
   }
 
   async function handleToggleStoryLike(storyId: string) {
     if (!currentUser) return;
-    setStories((prev) =>
-      prev.map((s) => {
-        if (s.id !== storyId) return s;
-        const liked = s.likedBy.includes(currentUser.id);
-        return {
-          ...s,
-          likedBy: liked
-            ? s.likedBy.filter((id) => id !== currentUser.id)
-            : [...s.likedBy, currentUser.id],
-        };
-      })
-    );
+    const target = stories.find((s) => s.id === storyId);
+    if (!target) return;
+    const liked = target.likedBy.includes(currentUser.id);
+    const likedBy = liked
+      ? target.likedBy.filter((id) => id !== currentUser.id)
+      : [...target.likedBy, currentUser.id];
+    setStories((prev) => prev.map((s) => (s.id === storyId ? { ...s, likedBy } : s)));
+    try {
+      await updateStoryEngagementInFirestore(storyId, { likedBy });
+    } catch (err) {
+      showToast(formatFirestoreWriteError(err));
+    }
   }
 
   async function handleEditStoryCaption(storyId: string, caption: string) {
     if (!currentUser) return;
-    setStories((prev) =>
-      prev.map((s) =>
-        s.id === storyId && (s.userId === currentUser.id || currentUser.isAdmin)
-          ? { ...s, caption }
-          : s
-      )
-    );
-    showToast('Story caption updated.');
+    const target = stories.find((s) => s.id === storyId);
+    if (!target || (target.userId !== currentUser.id && !currentUser.isAdmin)) return;
+    setStories((prev) => prev.map((s) => (s.id === storyId ? { ...s, caption } : s)));
+    try {
+      await updateStoryCaptionInFirestore(storyId, caption);
+      showToast('Story caption updated.');
+    } catch (err) {
+      showToast(formatFirestoreWriteError(err));
+    }
   }
 
   async function handleDeleteStory(storyId: string) {
@@ -702,8 +782,13 @@ export default function App() {
     const target = stories.find((s) => s.id === storyId);
     if (!target || (target.userId !== currentUser.id && !currentUser.isAdmin)) return;
     setStories((prev) => prev.filter((s) => s.id !== storyId));
-    deleteStoryFromFirestore(storyId, target.storagePath).catch(() => {});
-    showToast('Story deleted.');
+    try {
+      await deleteStoryFromFirestore(storyId, target.storagePath);
+      showToast('Story deleted online.');
+    } catch (err) {
+      setStories((prev) => [target, ...prev]);
+      showToast(formatFirestoreWriteError(err));
+    }
   }
 
   async function handlePublishPost(payload: {
@@ -714,21 +799,58 @@ export default function App() {
     poll: { question: string; options: { text: string }[] } | null;
   }) {
     if (!currentUser) return;
+    if (!auth.currentUser?.emailVerified) {
+      showToast('Please verify your email to publish posts online.');
+      return;
+    }
+
     const postId = makeId('p');
     const uploadedMedia: PostMediaItem[] = [];
+    const perImageBudget =
+      payload.media.length > 1
+        ? Math.max(100_000, Math.floor(620_000 / payload.media.length))
+        : 320_000;
+
     for (let i = 0; i < payload.media.length; i += 1) {
       const m = payload.media[i];
-      if (m.src.startsWith('data:') && auth.currentUser?.emailVerified) {
-        const up = await uploadDataUrlToStorage(
-          `posts/${currentUser.id}/${postId}_${i}`,
-          m.src
+      const prepared = await prepareMediaForCloud(
+        `posts/${currentUser.id}/${postId}_${i}`,
+        m.src,
+        m.type,
+        perImageBudget
+      );
+      if (!prepared) {
+        showToast(
+          m.type === 'video'
+            ? 'Video upload needs Firebase Storage enabled. Try posting photos or enable Storage in Firebase Console.'
+            : 'One photo is too large for online sync. Try fewer or smaller photos.'
         );
-        if (up) {
-          uploadedMedia.push({ ...m, src: up.url, storagePath: up.storagePath });
-          continue;
-        }
+        return;
       }
-      uploadedMedia.push(m);
+      uploadedMedia.push({
+        type: m.type,
+        src: prepared.url,
+        storagePath: prepared.storagePath || null,
+      });
+    }
+
+    let preparedAudio: PostAudio | null = null;
+    if (payload.audio) {
+      const upAudio = await prepareMediaForCloud(
+        `posts/${currentUser.id}/${postId}_audio`,
+        payload.audio.src,
+        'audio',
+        220_000
+      );
+      if (upAudio) {
+        preparedAudio = {
+          ...payload.audio,
+          src: upAudio.url,
+          storagePath: upAudio.storagePath || null,
+        };
+      } else {
+        showToast('Audio clip is too large without Firebase Storage. Publishing post without audio.');
+      }
     }
 
     const post: PostItem = {
@@ -736,7 +858,7 @@ export default function App() {
       userId: currentUser.id,
       location: (payload.location || 'Ruhango, Rwanda').trim().slice(0, 80),
       media: uploadedMedia,
-      audio: payload.audio,
+      audio: preparedAudio,
       poll: payload.poll
         ? {
             question: payload.poll.question,
@@ -754,62 +876,68 @@ export default function App() {
       createdAt: Date.now(),
       comments: [],
     };
+
     setPosts((prev) => [post, ...prev]);
-    syncPostToFirestore(post).catch(() => {});
-    setActiveTab('feed');
-    showToast('Post published! Media auto-removes after 10 days.');
+    try {
+      await syncPostToFirestore(post);
+      setActiveTab('feed');
+      showToast('Post published online! Media auto-removes after 10 days.');
+    } catch (err) {
+      setPosts((prev) => prev.filter((p) => p.id !== postId));
+      showToast(formatFirestoreWriteError(err));
+    }
   }
 
-  function handleToggleLike(postId: string) {
+  async function handleToggleLike(postId: string) {
     if (!currentUser) return;
-    setPosts((prev) =>
-      prev.map((p) => {
-        if (p.id !== postId) return p;
-        const liked = p.likedBy.includes(currentUser.id);
-        return {
-          ...p,
-          likedBy: liked
-            ? p.likedBy.filter((id) => id !== currentUser.id)
-            : [...p.likedBy, currentUser.id],
-        };
-      })
-    );
+    const target = posts.find((p) => p.id === postId);
+    if (!target) return;
+    const liked = target.likedBy.includes(currentUser.id);
+    const likedBy = liked
+      ? target.likedBy.filter((id) => id !== currentUser.id)
+      : [...target.likedBy, currentUser.id];
+    setPosts((prev) => prev.map((p) => (p.id === postId ? { ...p, likedBy } : p)));
+    try {
+      await updatePostEngagementInFirestore(postId, { likedBy });
+    } catch (err) {
+      showToast(formatFirestoreWriteError(err));
+    }
   }
 
-  function handleToggleBookmark(postId: string) {
+  async function handleToggleBookmark(postId: string) {
     if (!currentUser) return;
-    setPosts((prev) =>
-      prev.map((p) => {
-        if (p.id !== postId) return p;
-        const saved = p.bookmarkedBy.includes(currentUser.id);
-        return {
-          ...p,
-          bookmarkedBy: saved
-            ? p.bookmarkedBy.filter((id) => id !== currentUser.id)
-            : [...p.bookmarkedBy, currentUser.id],
-        };
-      })
-    );
+    const target = posts.find((p) => p.id === postId);
+    if (!target) return;
+    const saved = target.bookmarkedBy.includes(currentUser.id);
+    const bookmarkedBy = saved
+      ? target.bookmarkedBy.filter((id) => id !== currentUser.id)
+      : [...target.bookmarkedBy, currentUser.id];
+    setPosts((prev) => prev.map((p) => (p.id === postId ? { ...p, bookmarkedBy } : p)));
+    try {
+      await updatePostEngagementInFirestore(postId, { bookmarkedBy });
+    } catch (err) {
+      showToast(formatFirestoreWriteError(err));
+    }
   }
 
-  function handleReact(postId: string, emoji: string) {
+  async function handleReact(postId: string, emoji: string) {
     if (!currentUser) return;
-    setPosts((prev) =>
-      prev.map((p) => {
-        if (p.id !== postId) return p;
-        const list = p.reactions[emoji] || [];
-        const has = list.includes(currentUser.id);
-        return {
-          ...p,
-          reactions: {
-            ...p.reactions,
-            [emoji]: has
-              ? list.filter((id) => id !== currentUser.id)
-              : [...list, currentUser.id],
-          },
-        };
-      })
-    );
+    const target = posts.find((p) => p.id === postId);
+    if (!target) return;
+    const list = target.reactions[emoji] || [];
+    const has = list.includes(currentUser.id);
+    const reactions = {
+      ...target.reactions,
+      [emoji]: has
+        ? list.filter((id) => id !== currentUser.id)
+        : [...list, currentUser.id],
+    };
+    setPosts((prev) => prev.map((p) => (p.id === postId ? { ...p, reactions } : p)));
+    try {
+      await updatePostEngagementInFirestore(postId, { reactions });
+    } catch (err) {
+      showToast(formatFirestoreWriteError(err));
+    }
   }
 
   async function handleRepost(postId: string) {
@@ -837,34 +965,41 @@ export default function App() {
       clone,
       ...prev.map((p) => (p.id === postId ? { ...p, reposts: p.reposts + 1 } : p)),
     ]);
-    syncPostToFirestore(clone).catch(() => {});
-    showToast('Reposted to HOME.');
+    try {
+      await Promise.all([
+        syncPostToFirestore(clone),
+        updatePostEngagementInFirestore(postId, { reposts: target.reposts + 1 }),
+      ]);
+      showToast('Reposted to HOME.');
+    } catch (err) {
+      setPosts((prev) => prev.filter((p) => p.id !== clone.id));
+      showToast(formatFirestoreWriteError(err));
+    }
   }
 
   async function handleVotePoll(postId: string, optionIndex: number) {
     if (!currentUser) return;
-    setPosts((prev) =>
-      prev.map((p) => {
-        if (p.id !== postId || !p.poll || p.poll.votedBy[currentUser.id] !== undefined) {
-          return p;
-        }
-        const options = p.poll.options.map((o, i) =>
-          i === optionIndex ? { ...o, votes: o.votes + 1 } : o
-        );
-        return {
-          ...p,
-          poll: {
-            ...p.poll,
-            options,
-            votedBy: { ...p.poll.votedBy, [currentUser.id]: optionIndex },
-          },
-        };
-      })
-    );
+    const target = posts.find((p) => p.id === postId);
+    if (!target || !target.poll || target.poll.votedBy[currentUser.id] !== undefined) return;
+    const poll = {
+      ...target.poll,
+      options: target.poll.options.map((o, i) =>
+        i === optionIndex ? { ...o, votes: o.votes + 1 } : o
+      ),
+      votedBy: { ...target.poll.votedBy, [currentUser.id]: optionIndex },
+    };
+    setPosts((prev) => prev.map((p) => (p.id === postId ? { ...p, poll } : p)));
+    try {
+      await updatePostEngagementInFirestore(postId, { poll });
+    } catch (err) {
+      showToast(formatFirestoreWriteError(err));
+    }
   }
 
   async function handleAddComment(postId: string, text: string, sticker?: string | null) {
     if (!currentUser) return;
+    const target = posts.find((p) => p.id === postId);
+    if (!target) return;
     const comment: PostComment = {
       id: makeId('c'),
       userId: currentUser.id,
@@ -874,11 +1009,13 @@ export default function App() {
       sticker: sticker || null,
       createdAt: Date.now(),
     };
-    setPosts((prev) =>
-      prev.map((p) =>
-        p.id === postId ? { ...p, comments: [...p.comments, comment] } : p
-      )
-    );
+    const comments = [...target.comments, comment].slice(-200);
+    setPosts((prev) => prev.map((p) => (p.id === postId ? { ...p, comments } : p)));
+    try {
+      await updatePostEngagementInFirestore(postId, { comments });
+    } catch (err) {
+      showToast(formatFirestoreWriteError(err));
+    }
   }
 
   async function handleEditPost(
@@ -886,19 +1023,40 @@ export default function App() {
     payload: { caption: string; location: string; audio?: PostAudio | null }
   ) {
     if (!currentUser) return;
+    const target = posts.find((p) => p.id === postId);
+    if (!target || (target.userId !== currentUser.id && !currentUser.isAdmin)) return;
+    let nextAudio = payload.audio;
+    if (nextAudio && nextAudio.src.startsWith('data:')) {
+      const prepared = await prepareMediaForCloud(
+        `posts/${currentUser.id}/${postId}_audio`,
+        nextAudio.src,
+        'audio',
+        220_000
+      );
+      nextAudio = prepared ? { ...nextAudio, src: prepared.url } : null;
+    }
     setPosts((prev) =>
       prev.map((p) =>
-        p.id === postId && (p.userId === currentUser.id || currentUser.isAdmin)
+        p.id === postId
           ? {
               ...p,
               caption: payload.caption,
               location: payload.location,
-              audio: payload.audio !== undefined ? payload.audio : p.audio,
+              audio: nextAudio !== undefined ? nextAudio : p.audio,
             }
           : p
       )
     );
-    showToast('Post updated.');
+    try {
+      await updatePostOwnerFieldsInFirestore(postId, {
+        caption: payload.caption,
+        location: payload.location,
+        audio: nextAudio,
+      });
+      showToast('Post updated online.');
+    } catch (err) {
+      showToast(formatFirestoreWriteError(err));
+    }
   }
 
   async function handleDeletePost(postId: string) {
@@ -906,11 +1064,14 @@ export default function App() {
     const target = posts.find((p) => p.id === postId);
     if (!target || (target.userId !== currentUser.id && !currentUser.isAdmin)) return;
     setPosts((prev) => prev.filter((p) => p.id !== postId));
-    const paths = target.media
-      .map((m) => m.storagePath || '')
-      .filter(Boolean);
-    deletePostFromFirestore(postId, paths).catch(() => {});
-    showToast('Post deleted.');
+    const paths = target.media.map((m) => m.storagePath || '').filter(Boolean);
+    try {
+      await deletePostFromFirestore(postId, paths);
+      showToast('Post deleted online.');
+    } catch (err) {
+      setPosts((prev) => [target, ...prev].sort((a, b) => b.createdAt - a.createdAt));
+      showToast(formatFirestoreWriteError(err));
+    }
   }
 
   async function handleTogglePinPost(postId: string) {
@@ -918,28 +1079,21 @@ export default function App() {
     const target = posts.find((p) => p.id === postId && p.userId === currentUser.id);
     if (!target) return;
     const nextPin = !target.pinned;
-    setPosts((prev) =>
-      prev.map((p) =>
-        p.userId === currentUser.id ? { ...p, pinned: p.id === postId ? nextPin : false } : p
-      )
-    );
-    showToast(nextPin ? 'Post pinned.' : 'Post unpinned.');
+    setPosts((prev) => prev.map((p) => (p.id === postId ? { ...p, pinned: nextPin } : p)));
+    try {
+      await updatePostOwnerFieldsInFirestore(postId, { pinned: nextPin });
+      showToast(nextPin ? 'Post pinned.' : 'Post unpinned.');
+    } catch (err) {
+      showToast(formatFirestoreWriteError(err));
+    }
   }
 
   async function handleMarkAllRead() {
-    setMailbox((prev) => ({
-      ...prev,
-      notifications: prev.notifications.map((n) => ({ ...n, read: true })),
-    }));
+    persistReadNotifs(Array.from(new Set([...readNotifIds, ...mailbox.notifications.map((n) => n.id)])));
   }
 
   async function handleOpenNotification(notif: AppNotification) {
-    setMailbox((prev) => ({
-      ...prev,
-      notifications: prev.notifications.map((n) =>
-        n.id === notif.id ? { ...n, read: true } : n
-      ),
-    }));
+    persistReadNotifs(Array.from(new Set([...readNotifIds, notif.id])));
     if (notif.type === 'message' || notif.type === 'story_reply') {
       handleOpenChat(notif.actorId);
     } else if (notif.type === 'follow' || notif.type === 'verification') {
@@ -962,14 +1116,25 @@ export default function App() {
     if (!currentUser) return;
     let avatar = payload.avatar;
     let coverPhoto = payload.coverPhoto;
-    if (avatar.startsWith('data:') && auth.currentUser?.emailVerified) {
-      const up = await uploadDataUrlToStorage(`users/${currentUser.id}/avatar`, avatar);
-      if (up) avatar = up.url;
+    if (avatar.startsWith('data:')) {
+      const prepared = await prepareMediaForCloud(
+        `users/${currentUser.id}/avatar`,
+        avatar,
+        'image',
+        180_000
+      );
+      if (prepared) avatar = prepared.url;
     }
-    if (coverPhoto && coverPhoto.startsWith('data:') && auth.currentUser?.emailVerified) {
-      const up = await uploadDataUrlToStorage(`users/${currentUser.id}/cover`, coverPhoto);
-      if (up) coverPhoto = up.url;
+    if (coverPhoto && coverPhoto.startsWith('data:')) {
+      const prepared = await prepareMediaForCloud(
+        `users/${currentUser.id}/cover`,
+        coverPhoto,
+        'image',
+        260_000
+      );
+      if (prepared) coverPhoto = prepared.url;
     }
+
     const updated: UserProfile = {
       ...currentUser,
       name: payload.name.trim().slice(0, 80) || currentUser.name,
@@ -982,29 +1147,39 @@ export default function App() {
       lastActive: Date.now(),
     };
     setCurrentUser(updated);
-    setUsers((prev) => ({ ...prev, [updated.id]: updated }));
-    if (auth.currentUser) {
-      syncUserMetaToFirestore(auth.currentUser, updated.combination || '').catch(() => {});
+    setCloudUsers((prev) => ({ ...prev, [updated.id]: updated }));
+    try {
+      if (auth.currentUser) {
+        await syncUserMetaToFirestore(auth.currentUser, updated.combination || '');
+      }
+      await syncPublicProfileToFirestore(updated);
+      showToast('Profile saved online.');
+    } catch (err) {
+      showToast(formatFirestoreWriteError(err));
     }
-    syncPublicProfileToFirestore(updated).catch(() => {});
-    showToast('Profile saved.');
   }
 
   async function handleUploadCoverPhoto(file: File) {
     if (!currentUser) return;
     try {
-      let compressed = await compressImage(file, 1280, 0.78);
-      if (auth.currentUser?.emailVerified) {
-        const up = await uploadDataUrlToStorage(`users/${currentUser.id}/cover`, compressed);
-        if (up) compressed = up.url;
+      const compressed = await compressImage(file, 1000, 0.72);
+      const prepared = await prepareMediaForCloud(
+        `users/${currentUser.id}/cover`,
+        compressed,
+        'image',
+        260_000
+      );
+      if (!prepared) {
+        showToast('Cover photo is too large. Try another image.');
+        return;
       }
-      const updated: UserProfile = { ...currentUser, coverPhoto: compressed };
+      const updated: UserProfile = { ...currentUser, coverPhoto: prepared.url };
       setCurrentUser(updated);
-      setUsers((prev) => ({ ...prev, [updated.id]: updated }));
-      syncPublicProfileToFirestore(updated).catch(() => {});
-      showToast('Cover photo updated.');
-    } catch {
-      showToast('Could not update cover photo.');
+      setCloudUsers((prev) => ({ ...prev, [updated.id]: updated }));
+      await syncPublicProfileToFirestore(updated);
+      showToast('Cover photo updated online.');
+    } catch (err) {
+      showToast(formatFirestoreWriteError(err));
     }
   }
 
@@ -1012,16 +1187,19 @@ export default function App() {
     if (!currentUser) return;
     const updated: UserProfile = { ...currentUser, coverPhoto: null };
     setCurrentUser(updated);
-    setUsers((prev) => ({ ...prev, [updated.id]: updated }));
-    syncPublicProfileToFirestore(updated).catch(() => {});
-    showToast('Cover photo deleted.');
+    setCloudUsers((prev) => ({ ...prev, [updated.id]: updated }));
+    try {
+      await syncPublicProfileToFirestore(updated);
+      showToast('Cover photo deleted.');
+    } catch (err) {
+      showToast(formatFirestoreWriteError(err));
+    }
   }
 
   async function handleChangePassword(currentPassword: string, newPassword: string) {
     await changeUserPassword(currentPassword, newPassword);
   }
 
-  // Verification Requests
   async function handleRequestVerification(reason: string) {
     if (!currentUser) return;
     const req: VerificationRequestItem = {
@@ -1033,66 +1211,58 @@ export default function App() {
       status: 'pending',
       createdAt: Date.now(),
     };
-    setVerificationRequests((prev) => [
-      req,
-      ...prev.filter((r) => r.userId !== currentUser.id),
-    ]);
-    await submitVerificationRequestToFirestore(req);
-    showToast('Verification request sent to admin.');
+    try {
+      await submitVerificationRequestToFirestore(req);
+      showToast('Verification request sent to admin.');
+    } catch (err) {
+      showToast(formatFirestoreWriteError(err));
+    }
   }
 
-  function handleDecideVerification(userId: string, status: 'approved' | 'rejected') {
+  async function handleDecideVerification(userId: string, status: 'approved' | 'rejected') {
     if (!currentUser?.isAdmin) return;
-    setVerificationRequests((prev) =>
-      prev.map((r) => (r.userId === userId ? { ...r, status } : r))
-    );
-    setUsers((prev) => {
-      const target = prev[userId];
-      if (!target) return prev;
-      return { ...prev, [userId]: { ...target, verified: status === 'approved' } };
-    });
-    decideVerificationInFirestore(userId, status).catch(() => {});
-
-    // Notify the user
-    const targetBox = allMailboxesRef.current[userId] || { chats: {}, notifications: [] };
-    allMailboxesRef.current[userId] = {
-      ...targetBox,
-      notifications: [
-        {
-          id: makeId('n'),
-          type: 'verification' as AppNotification['type'],
-          actorId: currentUser.id,
-          text:
-            status === 'approved'
-              ? 'verified your account badge!'
-              : 'declined your verification request.',
-          refId: userId,
-          createdAt: Date.now(),
-          read: false,
-        },
-        ...targetBox.notifications,
-      ].slice(0, 60),
-    };
-    showToast(status === 'approved' ? 'User verified!' : 'Verification request declined.');
+    try {
+      await decideVerificationInFirestore(userId, status);
+      showToast(status === 'approved' ? 'User verified!' : 'Verification request declined.');
+    } catch (err) {
+      showToast(formatFirestoreWriteError(err));
+    }
   }
 
-  function handleToggleUserVerified(userId: string) {
+  async function handleToggleUserVerified(userId: string) {
     if (!currentUser?.isAdmin) return;
     const target = users[userId];
     if (!target) return;
     const nextVerified = !target.verified;
-    setUsers((prev) => ({
-      ...prev,
-      [userId]: { ...prev[userId], verified: nextVerified },
-    }));
-    if (currentUser.id === userId) {
-      setCurrentUser((prev) => (prev ? { ...prev, verified: nextVerified } : prev));
+    try {
+      await setVerifiedInFirestore(userId, nextVerified);
+      showToast(nextVerified ? 'Verified badge granted.' : 'Verified badge removed.');
+    } catch (err) {
+      showToast(formatFirestoreWriteError(err));
     }
-    setVerifiedInFirestore(userId, nextVerified).catch(() => {});
-    showToast(nextVerified ? 'Verified badge granted.' : 'Verified badge removed.');
   }
 
-  // Broadcast Announcements
+  async function handleDeleteUserAccount(userId: string) {
+    if (!currentUser?.isAdmin) return;
+    try {
+      const res = await deleteUserAccountFromFirestore(userId);
+      setCloudUsers((prev) => {
+        const next = { ...prev };
+        delete next[userId];
+        return next;
+      });
+      setPosts((prev) => prev.filter((p) => p.userId !== userId));
+      setStories((prev) => prev.filter((s) => s.userId !== userId));
+      setAdminAllMessages((prev) => prev.filter((m) => m.sender !== userId && m.receiver !== userId));
+      setUserMessages((prev) => prev.filter((m) => m.sender !== userId && m.receiver !== userId));
+      showToast(
+        `Account deleted (${res.deletedPosts} posts, ${res.deletedStories} stories, ${res.deletedMessages} messages removed).`
+      );
+    } catch (err) {
+      showToast(formatFirestoreWriteError(err));
+    }
+  }
+
   async function handlePublishAnnouncement(payload: {
     title: string;
     body: string;
@@ -1108,76 +1278,42 @@ export default function App() {
       authorName: currentUser.name,
       createdAt: Date.now(),
     };
-    setAnnouncements((prev) => [item, ...prev]);
-
-    // Deliver notification to every user on campus
-    const notif: AppNotification = {
-      id: makeId('n'),
-      type: 'announcement',
-      actorId: currentUser.id,
-      text: `posted an announcement: "${item.title}"`,
-      refId: item.id,
-      createdAt: item.createdAt,
-      read: false,
-    };
-    Object.keys(users).forEach((uid) => {
-      const box = allMailboxesRef.current[uid] || { chats: {}, notifications: [] };
-      allMailboxesRef.current[uid] = {
-        ...box,
-        notifications: [notif, ...box.notifications].slice(0, 60),
-      };
-    });
-    setMailbox((prev) => ({
-      ...prev,
-      notifications: [notif, ...prev.notifications].slice(0, 60),
-    }));
-
-    await createAnnouncementInFirestore(item);
-    showToast('Announcement sent to all users.');
+    try {
+      await createAnnouncementInFirestore(item);
+      showToast('Announcement sent to all users online.');
+    } catch (err) {
+      showToast(formatFirestoreWriteError(err));
+    }
   }
 
-  function handleDeleteAnnouncement(id: string) {
+  async function handleDeleteAnnouncement(id: string) {
     if (!currentUser?.isAdmin) return;
-    setAnnouncements((prev) => prev.filter((a) => a.id !== id));
-    deleteAnnouncementInFirestore(id).catch(() => {});
-    showToast('Announcement deleted.');
+    try {
+      await deleteAnnouncementInFirestore(id);
+      showToast('Announcement deleted.');
+    } catch (err) {
+      showToast(formatFirestoreWriteError(err));
+    }
   }
 
   async function handleRunCleanup() {
-    const { store: cleaned, stats } = applyRetentionPolicy({
-      users,
-      stories,
-      posts,
-      notes,
-      mailboxes: allMailboxesRef.current,
-      announcements,
-      verificationRequests,
-      onlineUserIds: [],
-    });
-    allMailboxesRef.current = cleaned.mailboxes;
-    setStories(cleaned.stories);
-    setPosts(cleaned.posts);
-    if (currentUser) {
-      setMailbox(cleaned.mailboxes[currentUser.id] || EMPTY_MAILBOX);
-    }
-    saveLocalStore(cleaned);
-
     const cloudStats = await runFirestoreRetentionCleanup();
     const total =
-      stats.removedPosts +
-      stats.removedStories +
-      stats.removedMessages +
-      stats.expiredChatImages +
       cloudStats.deletedPosts +
       cloudStats.deletedStories +
       cloudStats.deletedMessages +
       cloudStats.strippedMessageMedia;
     showToast(
       total > 0
-        ? `Cleanup done: removed ${total} expired item(s). User profiles kept safe.`
-        : 'All storage is clean. No expired items found.'
+        ? `Cleanup done: removed ${total} expired item(s) from Firebase. User profiles kept safe.`
+        : 'Firebase storage is clean. No expired items found.'
     );
-    return stats;
+    return {
+      removedPosts: cloudStats.deletedPosts,
+      removedStories: cloudStats.deletedStories,
+      removedMessages: cloudStats.deletedMessages,
+      expiredChatImages: cloudStats.strippedMessageMedia,
+    };
   }
 
   async function handleResendVerification() {
@@ -1194,10 +1330,10 @@ export default function App() {
       const updated = await reloadCurrentUser();
       const verified = Boolean(updated?.emailVerified);
       setEmailVerified(verified);
-      if (verified && currentUser) {
-        syncPublicProfileToFirestore(currentUser).catch(() => {});
-        refreshCloudData(currentUser).catch(() => {});
-        showToast('Email verified! Full Firebase admin sync active.');
+      if (verified && currentUser && updated) {
+        await syncUserMetaToFirestore(updated, currentUser.combination || '').catch(() => {});
+        await syncPublicProfileToFirestore(currentUser).catch(() => {});
+        showToast('Email verified! Live Firebase sync active.');
       } else {
         showToast('Not verified yet. Open the link in your email inbox first.');
       }
@@ -1236,7 +1372,6 @@ export default function App() {
   const viewerPost = posts.find((p) => p.id === viewerPostId) || null;
   const myVerifyReq = verificationRequests.find((r) => r.userId === currentUser.id) || null;
 
-  // HOME first, then Messages! Admin item appears only for admin.
   const navItems: {
     id: AppTab;
     label: string;
@@ -1471,6 +1606,33 @@ export default function App() {
           activeTab === 'messages' ? 'pb-16 lg:pb-0' : 'pb-20 lg:pb-8'
         }`}
       >
+        {!emailVerified && activeTab !== 'admin' && (
+          <div className="mx-3 sm:mx-6 mt-3 rounded-2xl border border-amber-200 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/35 p-3.5 flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+              <p className="text-xs text-amber-900 dark:text-amber-200">
+                <strong>Verify your email</strong> ({currentUser.email}) to sync messages, posts, and deletions live across phone and laptop.
+              </p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleResendVerification}
+                className="px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold"
+              >
+                Resend
+              </button>
+              <button
+                type="button"
+                onClick={handleRefreshVerification}
+                className="px-2.5 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700 text-amber-900 dark:text-amber-200 text-[11px] font-semibold"
+              >
+                I Verified
+              </button>
+            </div>
+          </div>
+        )}
+
         {activeTab === 'feed' && (
           <FeedView
             currentUserId={currentUser.id}
@@ -1584,7 +1746,7 @@ export default function App() {
             users={users}
             posts={posts}
             stories={stories}
-            mailboxes={allMailboxesRef.current}
+            mailboxes={adminMailboxes}
             onlineUserIds={onlineUserIds}
             announcements={announcements}
             verificationRequests={verificationRequests}
@@ -1597,6 +1759,7 @@ export default function App() {
             onDeleteChatMessage={handleAdminDeleteChatMessage}
             onPublishAnnouncement={handlePublishAnnouncement}
             onDeleteAnnouncement={handleDeleteAnnouncement}
+            onDeleteUserAccount={handleDeleteUserAccount}
             onRunCleanup={handleRunCleanup}
           />
         )}

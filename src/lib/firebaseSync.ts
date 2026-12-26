@@ -5,12 +5,14 @@ import {
   getDoc,
   getDocs,
   limit,
+  onSnapshot,
   orderBy,
   query,
   serverTimestamp,
   setDoc,
   updateDoc,
   where,
+  type Unsubscribe,
 } from 'firebase/firestore';
 import {
   deleteObject,
@@ -22,7 +24,11 @@ import { auth, db, isAdminEmail, storage } from './firebase';
 import type {
   AnnouncementItem,
   ChatMessage,
+  PostAudio,
+  PostComment,
   PostItem,
+  PostMediaItem,
+  PostPoll,
   StoryItem,
   UserProfile,
   VerificationRequestItem,
@@ -31,15 +37,27 @@ import type {
 export const MEDIA_POST_TTL_MS = 10 * 24 * 60 * 60 * 1000; // 10 days for user media & posts
 export const CHAT_TEXT_TTL_MS = 20 * 24 * 60 * 60 * 1000; // 20 days for text chat messages
 export const STORY_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours for stories
+export const FIRESTORE_MEDIA_CHAR_LIMIT = 330_000; // Safely below 350,000 rule limit
 
 function canWriteFirestore(): boolean {
   return Boolean(auth.currentUser && auth.currentUser.emailVerified);
 }
 
-function safeUrl(val?: string | null): string {
+function safeRemoteOrLocalPath(val?: string | null): string {
   if (!val) return '';
   if (val.startsWith('https://') || val.startsWith('http://') || val.startsWith('/')) {
     return val.slice(0, 1200);
+  }
+  return '';
+}
+
+function safeMediaField(val?: string | null): string {
+  if (!val) return '';
+  if (val.startsWith('https://') || val.startsWith('http://') || val.startsWith('/')) {
+    return val.slice(0, 1200);
+  }
+  if (val.startsWith('data:') && val.length <= 345_000) {
+    return val;
   }
   return '';
 }
@@ -49,6 +67,85 @@ function safeStoragePath(val?: string | null): string {
   return val.slice(0, 400);
 }
 
+function safeIdToken(raw: string, fallback = 'student'): string {
+  const cleaned = raw.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 40);
+  return cleaned || fallback;
+}
+
+function toIntMs(val: unknown): number {
+  const num = Number(val);
+  return Number.isFinite(num) && num > 0 ? Math.round(num) : Date.now();
+}
+
+export function formatFirestoreWriteError(error: unknown): string {
+  const code = (error as { code?: string })?.code || '';
+  const message = error instanceof Error ? error.message : String(error || '');
+  if (code === 'permission-denied' || message.includes('permission-denied')) {
+    if (auth.currentUser && !auth.currentUser.emailVerified) {
+      return 'Please verify your email first to save and sync data online.';
+    }
+    return 'Permission denied by Firebase rules. Please sign in again and retry.';
+  }
+  if (code === 'resource-exhausted' || message.toLowerCase().includes('quota')) {
+    return 'Firebase daily quota reached. Quota resets at midnight Pacific.';
+  }
+  if (code === 'unavailable' || message.toLowerCase().includes('offline')) {
+    return 'No connection to Firebase right now. Check your internet and try again.';
+  }
+  if (code === 'invalid-argument' || message.includes('exceeds the maximum allowed size')) {
+    return 'This photo or post is too large for direct database sync. Try a smaller image.';
+  }
+  return message ? message.slice(0, 140) : 'Could not sync with Firebase.';
+}
+
+async function shrinkImageDataUrl(dataUrl: string, maxChars: number): Promise<string | null> {
+  if (!dataUrl.startsWith('data:image/')) return null;
+  if (dataUrl.length <= maxChars) return dataUrl;
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const steps: [number, number][] = [
+        [720, 0.7],
+        [560, 0.62],
+        [440, 0.55],
+        [340, 0.48],
+        [240, 0.42],
+      ];
+      for (const [maxW, q] of steps) {
+        const canvas = document.createElement('canvas');
+        const scale = Math.min(1, maxW / img.width);
+        canvas.width = Math.max(1, Math.round(img.width * scale));
+        canvas.height = Math.max(1, Math.round(img.height * scale));
+        const ctx = canvas.getContext('2d');
+        if (!ctx) continue;
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        const next = canvas.toDataURL('image/jpeg', q);
+        if (next.length <= maxChars) {
+          resolve(next);
+          return;
+        }
+      }
+      resolve(null);
+    };
+    img.onerror = () => resolve(null);
+    img.src = dataUrl;
+  });
+}
+
+async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: number | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = window.setTimeout(() => reject(new Error('Storage upload timeout')), ms);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) window.clearTimeout(timer);
+  }
+}
+
 export async function uploadDataUrlToStorage(
   path: string,
   dataUrl: string
@@ -56,12 +153,48 @@ export async function uploadDataUrlToStorage(
   if (!canWriteFirestore() || !dataUrl.startsWith('data:')) return null;
   try {
     const fileRef = storageRef(storage, path);
-    await uploadString(fileRef, dataUrl, 'data_url');
-    const url = await getDownloadURL(fileRef);
+    await withTimeout(uploadString(fileRef, dataUrl, 'data_url'), 8000);
+    const url = await withTimeout(getDownloadURL(fileRef), 6000);
     return { url, storagePath: path };
   } catch {
     return null;
   }
+}
+
+/**
+ * Tries Firebase Storage first; if Storage is unavailable or not yet configured,
+ * automatically shrinks images so they sync reliably in real time via Firestore.
+ */
+export async function prepareMediaForCloud(
+  path: string,
+  rawSrc: string,
+  kind: 'image' | 'video' | 'audio',
+  maxInlineChars = FIRESTORE_MEDIA_CHAR_LIMIT
+): Promise<{ url: string; storagePath: string; fallbackInline?: boolean } | null> {
+  if (!rawSrc) return null;
+  if (!rawSrc.startsWith('data:')) {
+    const clean = safeRemoteOrLocalPath(rawSrc);
+    return clean ? { url: clean, storagePath: '' } : null;
+  }
+
+  const uploaded = await uploadDataUrlToStorage(path, rawSrc);
+  if (uploaded) {
+    return { url: uploaded.url, storagePath: uploaded.storagePath };
+  }
+
+  if (kind === 'image') {
+    const shrunk = await shrinkImageDataUrl(rawSrc, Math.min(maxInlineChars, 340_000));
+    if (shrunk) {
+      return { url: shrunk, storagePath: '', fallbackInline: true };
+    }
+    return null;
+  }
+
+  if (kind === 'audio' && rawSrc.length <= Math.min(maxInlineChars, 280_000)) {
+    return { url: rawSrc, storagePath: '', fallbackInline: true };
+  }
+
+  return null;
 }
 
 export async function deleteStoragePath(path?: string | null): Promise<void> {
@@ -73,16 +206,396 @@ export async function deleteStoragePath(path?: string | null): Promise<void> {
   }
 }
 
+// ---------- Mappers ----------
+
+function mapPublicProfile(id: string, data: Record<string, unknown>): UserProfile {
+  return {
+    id: String(data.uid || id),
+    name: String(data.name || 'Student'),
+    username: String(data.username || 'student'),
+    bio: String(data.bio || ''),
+    age: typeof data.age === 'number' ? data.age : null,
+    combination: String(data.combination || ''),
+    avatar: String(data.avatarUrl || ''),
+    coverPhoto: data.coverPhotoUrl ? String(data.coverPhotoUrl) : null,
+    followers: Array.isArray(data.followers)
+      ? (data.followers as unknown[]).map(String).slice(0, 500)
+      : [],
+    following: Array.isArray(data.following)
+      ? (data.following as unknown[]).map(String).slice(0, 500)
+      : [],
+    verified: Boolean(data.verified),
+    lastActive: toIntMs(data.lastActiveMs),
+    isAdmin: String(data.username || '').toLowerCase() === 'ikirezi_admin',
+  };
+}
+
+function mapPostDoc(id: string, data: Record<string, unknown>): PostItem {
+  const mediaUrls = Array.isArray(data.mediaUrls) ? (data.mediaUrls as unknown[]).map(String) : [];
+  const mediaTypes = Array.isArray(data.mediaTypes) ? (data.mediaTypes as unknown[]).map(String) : [];
+  const storagePaths = Array.isArray(data.storagePaths)
+    ? (data.storagePaths as unknown[]).map(String)
+    : [];
+  const fallbackType: 'image' | 'video' = data.mediaType === 'video' ? 'video' : 'image';
+
+  const media: PostMediaItem[] = mediaUrls.map((src, idx) => ({
+    type: mediaTypes[idx] === 'video' ? 'video' : mediaTypes[idx] === 'image' ? 'image' : fallbackType,
+    src,
+    storagePath: storagePaths[idx] || null,
+  }));
+
+  const audioUrl = typeof data.audioUrl === 'string' ? data.audioUrl : '';
+  const audio: PostAudio | null = audioUrl
+    ? {
+        src: audioUrl,
+        label: String(data.audioLabel || 'Audio clip'),
+        startSec: Number(data.audioStartSec || 0),
+        durationSec: Number(data.audioDurationSec || 20),
+      }
+    : null;
+
+  const pollRaw = data.poll as PostPoll | null | undefined;
+  const poll: PostPoll | null =
+    pollRaw && typeof pollRaw === 'object' && Array.isArray(pollRaw.options)
+      ? {
+          question: String(pollRaw.question || ''),
+          options: pollRaw.options.map((o) => ({
+            text: String(o?.text || ''),
+            votes: Number(o?.votes || 0),
+          })),
+          votedBy:
+            pollRaw.votedBy && typeof pollRaw.votedBy === 'object'
+              ? (pollRaw.votedBy as Record<string, number>)
+              : {},
+        }
+      : null;
+
+  const reactionsRaw =
+    data.reactions && typeof data.reactions === 'object'
+      ? (data.reactions as Record<string, unknown>)
+      : {};
+  const reactions: Record<string, string[]> = {};
+  Object.entries(reactionsRaw).forEach(([emoji, list]) => {
+    if (Array.isArray(list)) {
+      reactions[emoji] = list.map(String);
+    }
+  });
+
+  const commentsRaw = Array.isArray(data.comments) ? data.comments : [];
+  const comments: PostComment[] = commentsRaw
+    .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === 'object'))
+    .map((c) => ({
+      id: String(c.id || `c_${Date.now()}`),
+      userId: String(c.userId || ''),
+      userName: String(c.userName || 'Member'),
+      userAvatar: String(c.userAvatar || ''),
+      text: String(c.text || ''),
+      sticker: c.sticker ? String(c.sticker) : null,
+      createdAt: toIntMs(c.createdAt),
+    }));
+
+  const repostedRaw = data.repostedFrom as { userId?: string; username?: string } | null | undefined;
+  const repostedFrom =
+    repostedRaw && repostedRaw.userId
+      ? { userId: String(repostedRaw.userId), username: String(repostedRaw.username || 'member') }
+      : null;
+
+  return {
+    id: String(data.id || id),
+    userId: String(data.userId || ''),
+    location: String(data.location || ''),
+    caption: String(data.caption || ''),
+    media,
+    audio,
+    poll,
+    reactions,
+    reposts: Math.max(0, Math.round(Number(data.reposts || 0))),
+    repostedFrom,
+    pinned: Boolean(data.pinned),
+    likedBy: Array.isArray(data.likedBy) ? (data.likedBy as unknown[]).map(String) : [],
+    bookmarkedBy: Array.isArray(data.bookmarkedBy)
+      ? (data.bookmarkedBy as unknown[]).map(String)
+      : [],
+    createdAt: toIntMs(data.createdAtMs),
+    comments,
+  };
+}
+
+function mapStoryDoc(id: string, data: Record<string, unknown>): StoryItem {
+  return {
+    id: String(data.id || id),
+    userId: String(data.userId || ''),
+    mediaType: data.mediaType === 'video' ? 'video' : 'image',
+    src: String(data.mediaUrl || ''),
+    storagePath: data.storagePath ? String(data.storagePath) : null,
+    caption: String(data.caption || ''),
+    createdAt: toIntMs(data.createdAtMs),
+    seenBy: Array.isArray(data.seenBy) ? (data.seenBy as unknown[]).map(String) : [],
+    likedBy: Array.isArray(data.likedBy) ? (data.likedBy as unknown[]).map(String) : [],
+  };
+}
+
+function formatClock(ts: number): string {
+  return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function mapMessageDoc(id: string, data: Record<string, unknown>): ChatMessage {
+  const createdAt = toIntMs(data.createdAtMs);
+  const rawImg = typeof data.mediaUrl === 'string' && data.mediaUrl ? data.mediaUrl : null;
+  const expiredByAge = Boolean(rawImg && Date.now() - createdAt >= MEDIA_POST_TTL_MS);
+  return {
+    id: String(data.id || id),
+    sender: String(data.senderId || ''),
+    receiver: String(data.receiverId || ''),
+    text: String(data.text || ''),
+    image: expiredByAge ? null : rawImg,
+    imageExpired: Boolean(data.imageExpired || expiredByAge),
+    storagePath: data.storagePath ? String(data.storagePath) : null,
+    sticker: data.sticker ? String(data.sticker) : null,
+    replyTo: data.replyTo ? String(data.replyTo) : null,
+    seen: Boolean(data.seen),
+    time: formatClock(createdAt),
+    createdAt,
+  };
+}
+
+function mapAnnouncementDoc(id: string, data: Record<string, unknown>): AnnouncementItem {
+  return {
+    id: String(data.id || id),
+    title: String(data.title || ''),
+    body: String(data.body || ''),
+    priority: data.priority === 'urgent' ? 'urgent' : 'info',
+    authorId: String(data.authorId || ''),
+    authorName: String(data.authorName || 'Lycée de Ruhango'),
+    createdAt: toIntMs(data.createdAtMs),
+  };
+}
+
+function mapVerificationDoc(id: string, data: Record<string, unknown>): VerificationRequestItem {
+  return {
+    userId: String(data.userId || id),
+    userName: String(data.userName || 'Student'),
+    username: String(data.username || 'student'),
+    combination: String(data.combination || ''),
+    reason: String(data.reason || ''),
+    status:
+      data.status === 'approved'
+        ? 'approved'
+        : data.status === 'rejected'
+          ? 'rejected'
+          : 'pending',
+    createdAt: toIntMs(data.createdAtMs),
+  };
+}
+
+// ---------- Real-time onSnapshot listeners ----------
+
+export function subscribePublicProfiles(
+  onChange: (profiles: UserProfile[]) => void,
+  onError?: (msg: string) => void
+): Unsubscribe {
+  const q = query(collection(db, 'publicProfiles'), limit(200));
+  return onSnapshot(
+    q,
+    (snap) => {
+      onChange(snap.docs.map((d) => mapPublicProfile(d.id, d.data() as Record<string, unknown>)));
+    },
+    (err) => {
+      onError?.(formatFirestoreWriteError(err));
+    }
+  );
+}
+
+export function subscribePosts(
+  onChange: (posts: PostItem[]) => void,
+  onError?: (msg: string) => void
+): Unsubscribe {
+  const q = query(collection(db, 'posts'), orderBy('createdAtMs', 'desc'), limit(100));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const now = Date.now();
+      const items = snap.docs
+        .map((d) => mapPostDoc(d.id, d.data() as Record<string, unknown>))
+        .filter((p) => p.pinned || now - p.createdAt < MEDIA_POST_TTL_MS);
+      onChange(items);
+    },
+    (err) => {
+      onError?.(formatFirestoreWriteError(err));
+    }
+  );
+}
+
+export function subscribeStories(
+  onChange: (stories: StoryItem[]) => void,
+  onError?: (msg: string) => void
+): Unsubscribe {
+  const q = query(collection(db, 'stories'), orderBy('createdAtMs', 'desc'), limit(100));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const now = Date.now();
+      const items = snap.docs
+        .map((d) => mapStoryDoc(d.id, d.data() as Record<string, unknown>))
+        .filter((s) => s.src && now - s.createdAt < STORY_TTL_MS);
+      onChange(items);
+    },
+    (err) => {
+      onError?.(formatFirestoreWriteError(err));
+    }
+  );
+}
+
+export function subscribeNotes(
+  onChange: (notes: Record<string, string>) => void,
+  onError?: (msg: string) => void
+): Unsubscribe {
+  const q = query(collection(db, 'notes'), limit(200));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const next: Record<string, string> = {};
+      snap.docs.forEach((d) => {
+        const text = String(d.data().text || '').trim();
+        if (text) next[d.id] = text;
+      });
+      onChange(next);
+    },
+    (err) => {
+      onError?.(formatFirestoreWriteError(err));
+    }
+  );
+}
+
+export function subscribeAnnouncements(
+  onChange: (items: AnnouncementItem[]) => void,
+  onError?: (msg: string) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'announcements'),
+    where('priority', 'in', ['info', 'urgent']),
+    orderBy('createdAtMs', 'desc'),
+    limit(25)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      onChange(snap.docs.map((d) => mapAnnouncementDoc(d.id, d.data() as Record<string, unknown>)));
+    },
+    (err) => {
+      onError?.(formatFirestoreWriteError(err));
+    }
+  );
+}
+
+export function subscribeVerificationRequests(
+  isAdmin: boolean,
+  uid: string,
+  onChange: (items: VerificationRequestItem[]) => void,
+  onError?: (msg: string) => void
+): Unsubscribe {
+  const q = isAdmin
+    ? query(collection(db, 'verificationRequests'), limit(100))
+    : query(collection(db, 'verificationRequests'), where('userId', '==', uid), limit(5));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items = snap.docs
+        .map((d) => mapVerificationDoc(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => b.createdAt - a.createdAt);
+      onChange(items);
+    },
+    (err) => {
+      onError?.(formatFirestoreWriteError(err));
+    }
+  );
+}
+
+/**
+ * Listens to BOTH messages sent by `uid` and messages received by `uid`
+ * so Firestore list rules are strictly satisfied for non-admin accounts.
+ */
+export function subscribeUserMessages(
+  uid: string,
+  onChange: (messages: ChatMessage[]) => void,
+  onError?: (msg: string) => void
+): Unsubscribe {
+  const sentMap = new Map<string, ChatMessage>();
+  const recvMap = new Map<string, ChatMessage>();
+
+  const emit = () => {
+    const merged = new Map<string, ChatMessage>();
+    sentMap.forEach((m, k) => merged.set(k, m));
+    recvMap.forEach((m, k) => merged.set(k, m));
+    const now = Date.now();
+    const list = Array.from(merged.values())
+      .filter((m) => now - m.createdAt < CHAT_TEXT_TTL_MS)
+      .sort((a, b) => a.createdAt - b.createdAt);
+    onChange(list);
+  };
+
+  const sentQ = query(collection(db, 'messages'), where('senderId', '==', uid), limit(150));
+  const recvQ = query(collection(db, 'messages'), where('receiverId', '==', uid), limit(150));
+
+  const unsubSent = onSnapshot(
+    sentQ,
+    (snap) => {
+      sentMap.clear();
+      snap.docs.forEach((d) => {
+        sentMap.set(d.id, mapMessageDoc(d.id, d.data() as Record<string, unknown>));
+      });
+      emit();
+    },
+    (err) => onError?.(formatFirestoreWriteError(err))
+  );
+
+  const unsubRecv = onSnapshot(
+    recvQ,
+    (snap) => {
+      recvMap.clear();
+      snap.docs.forEach((d) => {
+        recvMap.set(d.id, mapMessageDoc(d.id, d.data() as Record<string, unknown>));
+      });
+      emit();
+    },
+    (err) => onError?.(formatFirestoreWriteError(err))
+  );
+
+  return () => {
+    unsubSent();
+    unsubRecv();
+  };
+}
+
+export function subscribeAllMessagesForAdmin(
+  onChange: (messages: ChatMessage[]) => void,
+  onError?: (msg: string) => void
+): Unsubscribe {
+  const q = query(collection(db, 'messages'), orderBy('createdAtMs', 'desc'), limit(300));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const now = Date.now();
+      const list = snap.docs
+        .map((d) => mapMessageDoc(d.id, d.data() as Record<string, unknown>))
+        .filter((m) => now - m.createdAt < CHAT_TEXT_TTL_MS)
+        .sort((a, b) => a.createdAt - b.createdAt);
+      onChange(list);
+    },
+    (err) => onError?.(formatFirestoreWriteError(err))
+  );
+}
+
+// ---------- Profile & Follow Writes ----------
+
 export async function syncPublicProfileToFirestore(user: UserProfile): Promise<void> {
   const fbUser = auth.currentUser;
   if (!fbUser || !fbUser.emailVerified || fbUser.uid !== user.id) return;
   const docRef = doc(db, 'publicProfiles', user.id);
-  const avatarUrl = safeUrl(user.avatar);
-  const coverPhotoUrl = safeUrl(user.coverPhoto);
-  const safeName = (user.name || 'Student').slice(0, 80);
-  const safeUsername = (user.username || 'student')
-    .replace(/[^a-zA-Z0-9._-]/g, '_')
-    .slice(0, 40);
+  const avatarUrl = safeMediaField(user.avatar);
+  const coverPhotoUrl = safeMediaField(user.coverPhoto);
+  const safeName = (user.name || 'Student').trim().slice(0, 80) || 'Student';
+  const safeUsername = safeIdToken(user.username || 'student', 'student');
   const safeBio = (user.bio || '').slice(0, 240);
   const safeCombo = (user.combination || '').slice(0, 60);
   const safeAge =
@@ -90,143 +603,287 @@ export async function syncPublicProfileToFirestore(user: UserProfile): Promise<v
       ? user.age
       : null;
 
-  try {
-    const snap = await getDoc(docRef);
-    if (!snap.exists()) {
-      await setDoc(docRef, {
-        uid: user.id,
-        name: safeName,
-        username: safeUsername,
-        bio: safeBio,
-        age: safeAge,
-        combination: safeCombo,
-        avatarUrl,
-        coverPhotoUrl,
-        verified: isAdminEmail(fbUser.email),
-        lastActiveMs: Date.now(),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await updateDoc(docRef, {
-        name: safeName,
-        username: safeUsername,
-        bio: safeBio,
-        age: safeAge,
-        combination: safeCombo,
-        avatarUrl,
-        coverPhotoUrl,
-        lastActiveMs: Date.now(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-  } catch {
-    // Best-effort sync; UI continues smoothly from local cache
-  }
-}
-
-export async function syncPostToFirestore(post: PostItem): Promise<void> {
-  if (!canWriteFirestore() || !auth.currentUser || post.userId !== auth.currentUser.uid) return;
-  const mediaUrls = post.media
-    .map((m) => safeUrl(m.src))
-    .filter(Boolean)
-    .slice(0, 6);
-  const storagePaths = post.media
-    .map((m) => safeStoragePath(m.storagePath))
-    .filter(Boolean)
-    .slice(0, 6);
-  const hasImg = post.media.some((m) => m.type === 'image');
-  const hasVid = post.media.some((m) => m.type === 'video');
-  const mediaType: 'image' | 'video' | 'mixed' | 'none' =
-    hasImg && hasVid ? 'mixed' : hasVid ? 'video' : hasImg ? 'image' : 'none';
-
-  try {
-    await setDoc(doc(db, 'posts', post.id), {
-      id: post.id,
-      userId: post.userId,
-      location: (post.location || '').slice(0, 80),
-      caption: (post.caption || '').slice(0, 1200),
-      mediaUrls,
-      storagePaths,
-      mediaType,
-      pinned: Boolean(post.pinned),
-      expiresAtMs: post.createdAt + MEDIA_POST_TTL_MS,
-      createdAtMs: post.createdAt,
+  const snap = await getDoc(docRef);
+  if (!snap.exists()) {
+    await setDoc(docRef, {
+      uid: user.id,
+      name: safeName,
+      username: safeUsername,
+      bio: safeBio,
+      age: safeAge,
+      combination: safeCombo,
+      avatarUrl,
+      coverPhotoUrl,
+      followers: (user.followers || []).slice(0, 500),
+      following: (user.following || []).slice(0, 500),
+      verified: isAdminEmail(fbUser.email),
+      lastActiveMs: Math.round(Date.now()),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
-  } catch {
-    // Best-effort mirror
+  } else {
+    await updateDoc(docRef, {
+      name: safeName,
+      username: safeUsername,
+      bio: safeBio,
+      age: safeAge,
+      combination: safeCombo,
+      avatarUrl,
+      coverPhotoUrl,
+      lastActiveMs: Math.round(Date.now()),
+      updatedAt: serverTimestamp(),
+    });
   }
+}
+
+export async function touchUserLastActive(uid: string): Promise<void> {
+  const fbUser = auth.currentUser;
+  if (!fbUser || !fbUser.emailVerified || fbUser.uid !== uid) return;
+  try {
+    await updateDoc(doc(db, 'publicProfiles', uid), {
+      lastActiveMs: Math.round(Date.now()),
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Profile may not exist yet on first frame
+  }
+}
+
+export async function updateFollowRelationInFirestore(
+  meId: string,
+  targetId: string,
+  myFollowing: string[],
+  targetFollowers: string[]
+): Promise<void> {
+  if (!canWriteFirestore() || auth.currentUser?.uid !== meId) {
+    throw new Error('Verify your email to follow classmates.');
+  }
+  await Promise.all([
+    updateDoc(doc(db, 'publicProfiles', meId), {
+      following: myFollowing.slice(0, 500),
+      updatedAt: serverTimestamp(),
+    }),
+    updateDoc(doc(db, 'publicProfiles', targetId), {
+      followers: targetFollowers.slice(0, 500),
+      updatedAt: serverTimestamp(),
+    }),
+  ]);
+}
+
+// ---------- Post Writes ----------
+
+export async function syncPostToFirestore(post: PostItem): Promise<void> {
+  if (!canWriteFirestore() || !auth.currentUser || post.userId !== auth.currentUser.uid) {
+    throw new Error('Please verify your email to publish posts online.');
+  }
+  const mediaUrls: string[] = [];
+  const mediaTypes: string[] = [];
+  const storagePaths: string[] = [];
+
+  for (const m of post.media.slice(0, 6)) {
+    const clean = safeMediaField(m.src);
+    if (!clean) continue;
+    mediaUrls.push(clean);
+    mediaTypes.push(m.type === 'video' ? 'video' : 'image');
+    storagePaths.push(safeStoragePath(m.storagePath));
+  }
+
+  const hasImg = mediaTypes.includes('image');
+  const hasVid = mediaTypes.includes('video');
+  const mediaType: 'image' | 'video' | 'mixed' | 'none' =
+    hasImg && hasVid ? 'mixed' : hasVid ? 'video' : hasImg ? 'image' : 'none';
+
+  const audioUrl = safeMediaField(post.audio?.src);
+  const createdAtMs = toIntMs(post.createdAt);
+
+  await setDoc(doc(db, 'posts', post.id), {
+    id: post.id,
+    userId: post.userId,
+    location: (post.location || '').slice(0, 80),
+    caption: (post.caption || '').slice(0, 1200),
+    mediaUrls,
+    mediaTypes,
+    storagePaths,
+    mediaType,
+    audioLabel: audioUrl ? (post.audio?.label || 'Audio clip').slice(0, 120) : '',
+    audioUrl,
+    audioStartSec: audioUrl ? Number(post.audio?.startSec || 0) : 0,
+    audioDurationSec: audioUrl ? Number(post.audio?.durationSec || 20) : 0,
+    poll: post.poll || null,
+    reactions: post.reactions || {},
+    reposts: Math.max(0, Math.round(post.reposts || 0)),
+    repostedFrom: post.repostedFrom || null,
+    likedBy: (post.likedBy || []).slice(0, 500),
+    bookmarkedBy: (post.bookmarkedBy || []).slice(0, 500),
+    comments: (post.comments || []).slice(-200),
+    pinned: Boolean(post.pinned),
+    expiresAtMs: Math.round(createdAtMs + MEDIA_POST_TTL_MS),
+    createdAtMs,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export async function updatePostOwnerFieldsInFirestore(
+  postId: string,
+  patch: {
+    caption?: string;
+    location?: string;
+    pinned?: boolean;
+    audio?: PostAudio | null;
+  }
+): Promise<void> {
+  if (!canWriteFirestore()) {
+    throw new Error('Please verify your email to edit posts.');
+  }
+  const data: Record<string, unknown> = {
+    updatedAt: serverTimestamp(),
+  };
+  if (patch.caption !== undefined) data.caption = patch.caption.slice(0, 1200);
+  if (patch.location !== undefined) data.location = patch.location.slice(0, 80);
+  if (patch.pinned !== undefined) data.pinned = Boolean(patch.pinned);
+  if (patch.audio !== undefined) {
+    const audioUrl = safeMediaField(patch.audio?.src);
+    data.audioUrl = audioUrl;
+    data.audioLabel = audioUrl ? (patch.audio?.label || 'Audio clip').slice(0, 120) : '';
+    data.audioStartSec = audioUrl ? Number(patch.audio?.startSec || 0) : 0;
+    data.audioDurationSec = audioUrl ? Number(patch.audio?.durationSec || 20) : 0;
+  }
+  await updateDoc(doc(db, 'posts', postId), data);
+}
+
+export async function updatePostEngagementInFirestore(
+  postId: string,
+  patch: {
+    likedBy?: string[];
+    bookmarkedBy?: string[];
+    reactions?: Record<string, string[]>;
+    comments?: PostComment[];
+    poll?: PostPoll | null;
+    reposts?: number;
+  }
+): Promise<void> {
+  if (!canWriteFirestore()) {
+    throw new Error('Please verify your email to react or comment.');
+  }
+  const data: Record<string, unknown> = {
+    updatedAt: serverTimestamp(),
+  };
+  if (patch.likedBy !== undefined) data.likedBy = patch.likedBy.slice(0, 500);
+  if (patch.bookmarkedBy !== undefined) data.bookmarkedBy = patch.bookmarkedBy.slice(0, 500);
+  if (patch.reactions !== undefined) data.reactions = patch.reactions;
+  if (patch.comments !== undefined) data.comments = patch.comments.slice(-200);
+  if (patch.poll !== undefined) data.poll = patch.poll;
+  if (patch.reposts !== undefined) data.reposts = Math.max(0, Math.round(patch.reposts));
+  await updateDoc(doc(db, 'posts', postId), data);
 }
 
 export async function deletePostFromFirestore(
   postId: string,
   storagePaths?: string[]
 ): Promise<void> {
-  if (!canWriteFirestore()) return;
+  if (!canWriteFirestore()) {
+    throw new Error('Please verify your email to delete posts.');
+  }
   if (storagePaths?.length) {
-    await Promise.all(storagePaths.map((p) => deleteStoragePath(p)));
+    await Promise.all(storagePaths.filter(Boolean).map((p) => deleteStoragePath(p)));
   }
-  try {
-    await deleteDoc(doc(db, 'posts', postId));
-  } catch {
-    // Ignore if post only existed locally
-  }
+  await deleteDoc(doc(db, 'posts', postId));
 }
 
+// ---------- Story Writes ----------
+
 export async function syncStoryToFirestore(story: StoryItem): Promise<void> {
-  if (!canWriteFirestore() || !auth.currentUser || story.userId !== auth.currentUser.uid) return;
-  try {
-    await setDoc(doc(db, 'stories', story.id), {
-      id: story.id,
-      userId: story.userId,
-      mediaType: story.mediaType,
-      mediaUrl: safeUrl(story.src),
-      storagePath: safeStoragePath(story.storagePath),
-      caption: (story.caption || '').slice(0, 240),
-      expiresAtMs: story.createdAt + STORY_TTL_MS,
-      createdAtMs: story.createdAt,
-      createdAt: serverTimestamp(),
-    });
-  } catch {
-    // Best-effort mirror
+  if (!canWriteFirestore() || !auth.currentUser || story.userId !== auth.currentUser.uid) {
+    throw new Error('Please verify your email to publish stories online.');
   }
+  const mediaUrl = safeMediaField(story.src);
+  if (!mediaUrl) {
+    throw new Error('Story media is too large. Enable Firebase Storage or use a smaller photo.');
+  }
+  const createdAtMs = toIntMs(story.createdAt);
+  await setDoc(doc(db, 'stories', story.id), {
+    id: story.id,
+    userId: story.userId,
+    mediaType: story.mediaType,
+    mediaUrl,
+    storagePath: safeStoragePath(story.storagePath),
+    caption: (story.caption || '').slice(0, 240),
+    seenBy: (story.seenBy || []).slice(0, 500),
+    likedBy: (story.likedBy || []).slice(0, 500),
+    expiresAtMs: Math.round(createdAtMs + STORY_TTL_MS),
+    createdAtMs,
+    createdAt: serverTimestamp(),
+  });
+}
+
+export async function updateStoryEngagementInFirestore(
+  storyId: string,
+  patch: { seenBy?: string[]; likedBy?: string[] }
+): Promise<void> {
+  if (!canWriteFirestore()) return;
+  const data: Record<string, unknown> = {};
+  if (patch.seenBy !== undefined) data.seenBy = patch.seenBy.slice(0, 500);
+  if (patch.likedBy !== undefined) data.likedBy = patch.likedBy.slice(0, 500);
+  if (Object.keys(data).length === 0) return;
+  await updateDoc(doc(db, 'stories', storyId), data);
+}
+
+export async function updateStoryCaptionInFirestore(
+  storyId: string,
+  caption: string
+): Promise<void> {
+  if (!canWriteFirestore()) {
+    throw new Error('Please verify your email to edit stories.');
+  }
+  await updateDoc(doc(db, 'stories', storyId), {
+    caption: caption.slice(0, 240),
+  });
 }
 
 export async function deleteStoryFromFirestore(
   storyId: string,
   storagePath?: string | null
 ): Promise<void> {
-  if (!canWriteFirestore()) return;
-  if (storagePath) {
-    await deleteStoragePath(storagePath);
+  if (!canWriteFirestore()) {
+    throw new Error('Please verify your email to delete stories.');
   }
-  try {
-    await deleteDoc(doc(db, 'stories', storyId));
-  } catch {
-    // Ignore if story only existed locally
-  }
+  if (storagePath) await deleteStoragePath(storagePath);
+  await deleteDoc(doc(db, 'stories', storyId));
 }
 
+// ---------- Message Writes ----------
+
 export async function syncMessageToFirestore(msg: ChatMessage): Promise<void> {
-  if (!canWriteFirestore() || !auth.currentUser || msg.sender !== auth.currentUser.uid) return;
+  if (!canWriteFirestore() || !auth.currentUser || msg.sender !== auth.currentUser.uid) {
+    throw new Error('Please verify your email to send messages online.');
+  }
+  const mediaUrl = safeMediaField(msg.image);
+  const createdAtMs = toIntMs(msg.createdAt);
+  await setDoc(doc(db, 'messages', msg.id), {
+    id: msg.id,
+    senderId: msg.sender,
+    receiverId: msg.receiver,
+    text: (msg.text || '').slice(0, 1500),
+    mediaUrl,
+    imageExpired: Boolean(msg.imageExpired),
+    storagePath: safeStoragePath(msg.storagePath),
+    sticker: (msg.sticker || '').slice(0, 40),
+    replyTo: (msg.replyTo || '').slice(0, 200),
+    seen: false,
+    createdAtMs,
+    mediaExpiresAtMs: mediaUrl ? Math.round(createdAtMs + MEDIA_POST_TTL_MS) : 0,
+    expiresAtMs: Math.round(createdAtMs + CHAT_TEXT_TTL_MS),
+    createdAt: serverTimestamp(),
+  });
+}
+
+export async function markMessageSeenInFirestore(messageId: string): Promise<void> {
+  if (!canWriteFirestore()) return;
   try {
-    await setDoc(doc(db, 'messages', msg.id), {
-      id: msg.id,
-      senderId: msg.sender,
-      receiverId: msg.receiver,
-      text: (msg.text || '').slice(0, 1500),
-      mediaUrl: safeUrl(msg.image),
-      storagePath: safeStoragePath(msg.storagePath),
-      sticker: (msg.sticker || '').slice(0, 40),
-      createdAtMs: msg.createdAt,
-      mediaExpiresAtMs: msg.image ? msg.createdAt + MEDIA_POST_TTL_MS : 0,
-      expiresAtMs: msg.createdAt + CHAT_TEXT_TTL_MS,
-      createdAt: serverTimestamp(),
-    });
+    await updateDoc(doc(db, 'messages', messageId), { seen: true });
   } catch {
-    // Best-effort mirror
+    // Ignore transient errors
   }
 }
 
@@ -234,105 +891,91 @@ export async function deleteMessageFromFirestore(
   messageId: string,
   storagePath?: string | null
 ): Promise<void> {
-  if (!canWriteFirestore()) return;
-  if (storagePath) {
-    await deleteStoragePath(storagePath);
+  if (!canWriteFirestore()) {
+    throw new Error('Please verify your email to delete messages.');
   }
-  try {
-    await deleteDoc(doc(db, 'messages', messageId));
-  } catch {
-    // Ignore if local only
-  }
+  if (storagePath) await deleteStoragePath(storagePath);
+  await deleteDoc(doc(db, 'messages', messageId));
 }
 
-export async function fetchAnnouncementsFromFirestore(): Promise<AnnouncementItem[]> {
-  if (!auth.currentUser) return [];
-  try {
-    const q = query(
-      collection(db, 'announcements'),
-      where('priority', 'in', ['info', 'urgent']),
-      orderBy('createdAtMs', 'desc'),
-      limit(20)
-    );
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => {
-      const data = d.data();
-      return {
-        id: String(data.id || d.id),
-        title: String(data.title || ''),
-        body: String(data.body || ''),
-        priority: data.priority === 'urgent' ? 'urgent' : 'info',
-        authorId: String(data.authorId || ''),
-        authorName: String(data.authorName || 'Lycée de Ruhango'),
-        createdAt: Number(data.createdAtMs || Date.now()),
-      };
-    });
-  } catch {
-    return [];
+// ---------- Campus Notes ----------
+
+export async function saveNoteInFirestore(userId: string, text: string): Promise<void> {
+  if (!canWriteFirestore() || auth.currentUser?.uid !== userId) {
+    throw new Error('Please verify your email to update your note.');
   }
+  const trimmed = text.trim().slice(0, 100);
+  const ref = doc(db, 'notes', userId);
+  if (!trimmed) {
+    await deleteDoc(ref).catch(() => {});
+    return;
+  }
+  await setDoc(ref, {
+    userId,
+    text: trimmed,
+    updatedAt: serverTimestamp(),
+  });
 }
+
+// ---------- Announcements ----------
 
 export async function createAnnouncementInFirestore(
   item: AnnouncementItem
 ): Promise<void> {
-  if (!canWriteFirestore() || !isAdminEmail(auth.currentUser?.email)) return;
-  try {
-    await setDoc(doc(db, 'announcements', item.id), {
-      id: item.id,
-      title: item.title.slice(0, 120),
-      body: item.body.slice(0, 1500),
-      priority: item.priority,
-      authorId: item.authorId,
-      authorName: item.authorName.slice(0, 80),
-      createdAtMs: item.createdAt,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-  } catch {
-    // Best-effort sync
+  if (!canWriteFirestore() || !isAdminEmail(auth.currentUser?.email)) {
+    throw new Error('Admin sign-in with verified email is required.');
   }
+  await setDoc(doc(db, 'announcements', item.id), {
+    id: item.id,
+    title: item.title.slice(0, 120),
+    body: item.body.slice(0, 1500),
+    priority: item.priority,
+    authorId: item.authorId,
+    authorName: item.authorName.slice(0, 80),
+    createdAtMs: toIntMs(item.createdAt),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
 }
 
 export async function deleteAnnouncementInFirestore(id: string): Promise<void> {
-  if (!canWriteFirestore() || !isAdminEmail(auth.currentUser?.email)) return;
-  try {
-    await deleteDoc(doc(db, 'announcements', id));
-  } catch {
-    // Best-effort
+  if (!canWriteFirestore() || !isAdminEmail(auth.currentUser?.email)) {
+    throw new Error('Admin sign-in with verified email is required.');
   }
+  await deleteDoc(doc(db, 'announcements', id));
 }
+
+// ---------- Verification Requests ----------
 
 export async function submitVerificationRequestToFirestore(
   req: VerificationRequestItem
 ): Promise<void> {
-  if (!canWriteFirestore() || !auth.currentUser || req.userId !== auth.currentUser.uid) return;
+  if (!canWriteFirestore() || !auth.currentUser || req.userId !== auth.currentUser.uid) {
+    throw new Error('Please verify your email before requesting a badge.');
+  }
   const docRef = doc(db, 'verificationRequests', req.userId);
-  try {
-    const snap = await getDoc(docRef);
-    if (!snap.exists()) {
-      await setDoc(docRef, {
-        userId: req.userId,
-        userName: req.userName.slice(0, 80),
-        username: req.username.slice(0, 40),
-        combination: (req.combination || '').slice(0, 60),
-        reason: req.reason.slice(0, 400),
-        status: 'pending',
-        createdAtMs: req.createdAt,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } else if (snap.data().status !== 'approved') {
-      await updateDoc(docRef, {
-        userName: req.userName.slice(0, 80),
-        username: req.username.slice(0, 40),
-        combination: (req.combination || '').slice(0, 60),
-        reason: req.reason.slice(0, 400),
-        status: 'pending',
-        updatedAt: serverTimestamp(),
-      });
-    }
-  } catch {
-    // Best-effort
+  const snap = await getDoc(docRef);
+  if (!snap.exists()) {
+    await setDoc(docRef, {
+      userId: req.userId,
+      userName: req.userName.slice(0, 80),
+      username: safeIdToken(req.username, 'student'),
+      combination: (req.combination || '').slice(0, 60),
+      reason: req.reason.slice(0, 400),
+      status: 'pending',
+      createdAtMs: toIntMs(req.createdAt),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } else if (snap.data().status !== 'approved') {
+    await updateDoc(docRef, {
+      userName: req.userName.slice(0, 80),
+      username: safeIdToken(req.username, 'student'),
+      combination: (req.combination || '').slice(0, 60),
+      reason: req.reason.slice(0, 400),
+      status: 'pending',
+      updatedAt: serverTimestamp(),
+    });
   }
 }
 
@@ -340,27 +983,21 @@ export async function decideVerificationInFirestore(
   userId: string,
   status: 'approved' | 'rejected'
 ): Promise<void> {
-  if (!canWriteFirestore() || !isAdminEmail(auth.currentUser?.email)) return;
-  try {
-    const reqRef = doc(db, 'verificationRequests', userId);
-    const reqSnap = await getDoc(reqRef);
-    if (reqSnap.exists()) {
-      await updateDoc(reqRef, { status, updatedAt: serverTimestamp() });
-    }
-  } catch {
-    // Ignore if request doc only exists locally
+  if (!canWriteFirestore() || !isAdminEmail(auth.currentUser?.email)) {
+    throw new Error('Admin sign-in with verified email is required.');
   }
-  try {
-    const profRef = doc(db, 'publicProfiles', userId);
-    const profSnap = await getDoc(profRef);
-    if (profSnap.exists()) {
-      await updateDoc(profRef, {
-        verified: status === 'approved',
-        updatedAt: serverTimestamp(),
-      });
-    }
-  } catch {
-    // Ignore if profile doc only exists locally
+  const reqRef = doc(db, 'verificationRequests', userId);
+  const reqSnap = await getDoc(reqRef);
+  if (reqSnap.exists()) {
+    await updateDoc(reqRef, { status, updatedAt: serverTimestamp() });
+  }
+  const profRef = doc(db, 'publicProfiles', userId);
+  const profSnap = await getDoc(profRef);
+  if (profSnap.exists()) {
+    await updateDoc(profRef, {
+      verified: status === 'approved',
+      updatedAt: serverTimestamp(),
+    });
   }
 }
 
@@ -368,79 +1005,96 @@ export async function setVerifiedInFirestore(
   userId: string,
   verified: boolean
 ): Promise<void> {
-  if (!canWriteFirestore() || !isAdminEmail(auth.currentUser?.email)) return;
-  try {
-    const profRef = doc(db, 'publicProfiles', userId);
-    const profSnap = await getDoc(profRef);
-    if (profSnap.exists()) {
-      await updateDoc(profRef, {
-        verified,
-        updatedAt: serverTimestamp(),
-      });
-    }
-  } catch {
-    // Best-effort
+  if (!canWriteFirestore() || !isAdminEmail(auth.currentUser?.email)) {
+    throw new Error('Admin sign-in with verified email is required.');
+  }
+  const profRef = doc(db, 'publicProfiles', userId);
+  const profSnap = await getDoc(profRef);
+  if (profSnap.exists()) {
+    await updateDoc(profRef, {
+      verified,
+      updatedAt: serverTimestamp(),
+    });
   }
 }
 
-export async function fetchVerificationRequestsFromFirestore(): Promise<VerificationRequestItem[]> {
-  if (!auth.currentUser) return [];
-  try {
-    const isAdmin = isAdminEmail(auth.currentUser.email) && auth.currentUser.emailVerified;
-    const q = isAdmin
-      ? query(collection(db, 'verificationRequests'), limit(100))
-      : query(
-          collection(db, 'verificationRequests'),
-          where('userId', '==', auth.currentUser.uid),
-          limit(5)
-        );
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => {
-      const data = d.data();
-      return {
-        userId: String(data.userId || d.id),
-        userName: String(data.userName || 'Student'),
-        username: String(data.username || 'student'),
-        combination: String(data.combination || ''),
-        reason: String(data.reason || ''),
-        status:
-          data.status === 'approved'
-            ? 'approved'
-            : data.status === 'rejected'
-              ? 'rejected'
-              : 'pending',
-        createdAt: Number(data.createdAtMs || Date.now()),
-      };
-    });
-  } catch {
-    return [];
-  }
+// ---------- Admin Cascading Account Deletion ----------
+
+export interface DeleteAccountResult {
+  deletedPosts: number;
+  deletedStories: number;
+  deletedMessages: number;
+  deletedProfile: boolean;
 }
 
-export async function fetchPublicProfilesFromFirestore(): Promise<Partial<UserProfile>[]> {
-  if (!auth.currentUser) return [];
-  try {
-    const q = query(collection(db, 'publicProfiles'), limit(150));
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => {
-      const data = d.data();
-      return {
-        id: String(data.uid || d.id),
-        name: String(data.name || 'Student'),
-        username: String(data.username || 'student'),
-        bio: String(data.bio || ''),
-        age: typeof data.age === 'number' ? data.age : null,
-        combination: String(data.combination || ''),
-        avatar: String(data.avatarUrl || ''),
-        coverPhoto: data.coverPhotoUrl ? String(data.coverPhotoUrl) : null,
-        verified: Boolean(data.verified),
-        lastActive: Number(data.lastActiveMs || Date.now()),
-      };
-    });
-  } catch {
-    return [];
+export async function deleteUserAccountFromFirestore(
+  targetUserId: string
+): Promise<DeleteAccountResult> {
+  if (!canWriteFirestore() || !isAdminEmail(auth.currentUser?.email)) {
+    throw new Error('Admin sign-in with verified email is required to delete accounts.');
   }
+  const result: DeleteAccountResult = {
+    deletedPosts: 0,
+    deletedStories: 0,
+    deletedMessages: 0,
+    deletedProfile: false,
+  };
+
+  // Delete all posts by user
+  const postsSnap = await getDocs(
+    query(collection(db, 'posts'), where('userId', '==', targetUserId), limit(200))
+  );
+  for (const d of postsSnap.docs) {
+    const paths = Array.isArray(d.data().storagePaths) ? (d.data().storagePaths as string[]) : [];
+    await Promise.all(paths.filter(Boolean).map((p) => deleteStoragePath(p)));
+    await deleteDoc(d.ref);
+    result.deletedPosts += 1;
+  }
+
+  // Delete all stories by user
+  const storiesSnap = await getDocs(
+    query(collection(db, 'stories'), where('userId', '==', targetUserId), limit(200))
+  );
+  for (const d of storiesSnap.docs) {
+    const sp = d.data().storagePath ? String(d.data().storagePath) : '';
+    if (sp) await deleteStoragePath(sp);
+    await deleteDoc(d.ref);
+    result.deletedStories += 1;
+  }
+
+  // Delete all messages sent or received by user
+  const [sentSnap, recvSnap] = await Promise.all([
+    getDocs(query(collection(db, 'messages'), where('senderId', '==', targetUserId), limit(300))),
+    getDocs(query(collection(db, 'messages'), where('receiverId', '==', targetUserId), limit(300))),
+  ]);
+  const msgDocs = new Map<string, (typeof sentSnap.docs)[number]>();
+  sentSnap.docs.forEach((d) => msgDocs.set(d.id, d));
+  recvSnap.docs.forEach((d) => msgDocs.set(d.id, d));
+  for (const d of msgDocs.values()) {
+    const sp = d.data().storagePath ? String(d.data().storagePath) : '';
+    if (sp) await deleteStoragePath(sp);
+    await deleteDoc(d.ref);
+    result.deletedMessages += 1;
+  }
+
+  // Delete note, verification request, public profile, and private user metadata
+  await Promise.all([
+    deleteDoc(doc(db, 'notes', targetUserId)).catch(() => {}),
+    deleteDoc(doc(db, 'verificationRequests', targetUserId)).catch(() => {}),
+    deleteDoc(doc(db, 'users', targetUserId)).catch(() => {}),
+  ]);
+
+  try {
+    await deleteDoc(doc(db, 'publicProfiles', targetUserId));
+    result.deletedProfile = true;
+  } catch {
+    // Profile doc may already be absent
+  }
+
+  return result;
 }
+
+// ---------- Retention Policy Cleanup ----------
 
 export interface RetentionCleanupResult {
   deletedPosts: number;
@@ -472,7 +1126,7 @@ export async function runFirestoreRetentionCleanup(): Promise<RetentionCleanupRe
       const data = d.data();
       if (data.pinned) continue;
       const paths = Array.isArray(data.storagePaths) ? (data.storagePaths as string[]) : [];
-      await Promise.all(paths.map((p) => deleteStoragePath(p)));
+      await Promise.all(paths.filter(Boolean).map((p) => deleteStoragePath(p)));
       await deleteDoc(d.ref);
       result.deletedPosts += 1;
     }
@@ -526,7 +1180,7 @@ export async function runFirestoreRetentionCleanup(): Promise<RetentionCleanupRe
       const data = d.data();
       if (data.mediaUrl) {
         if (data.storagePath) await deleteStoragePath(String(data.storagePath));
-        await updateDoc(d.ref, { mediaUrl: '', storagePath: '' });
+        await updateDoc(d.ref, { mediaUrl: '', storagePath: '', imageExpired: true });
         result.strippedMessageMedia += 1;
       }
     }

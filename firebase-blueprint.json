@@ -2,302 +2,138 @@
   "entities": {
     "UserProfileMeta": {
       "title": "UserProfileMeta",
-      "description": "Private account metadata for Firebase Auth users (PII isolated; owner or admin read).",
+      "description": "Private account metadata for Firebase Auth users (PII isolated; owner or admin read/delete).",
       "type": "object",
       "properties": {
-        "uid": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "displayName": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 80
-        },
-        "email": {
-          "type": "string",
-          "format": "email",
-          "minLength": 3,
-          "maxLength": 160
-        },
-        "combination": {
-          "type": "string",
-          "maxLength": 60
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "email": { "type": "string", "format": "email", "minLength": 3, "maxLength": 160 },
+        "combination": { "type": "string", "maxLength": 60 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "displayName", "email", "createdAt", "updatedAt"]
     },
     "PublicProfile": {
       "title": "PublicProfile",
-      "description": "Permanent campus profile visible to signed-in users without exposing email PII.",
+      "description": "Permanent campus profile synced live across devices without exposing email PII.",
       "type": "object",
       "properties": {
-        "uid": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "name": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 80
-        },
-        "username": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 40,
-          "pattern": "^[a-zA-Z0-9._\\-]+$"
-        },
-        "bio": {
-          "type": "string",
-          "maxLength": 240
-        },
-        "age": {
-          "type": "integer"
-        },
-        "combination": {
-          "type": "string",
-          "maxLength": 60
-        },
-        "avatarUrl": {
-          "type": "string",
-          "maxLength": 1200
-        },
-        "coverPhotoUrl": {
-          "type": "string",
-          "maxLength": 1200
-        },
-        "verified": {
-          "type": "boolean"
-        },
-        "lastActiveMs": {
-          "type": "integer"
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "username": { "type": "string", "minLength": 1, "maxLength": 40, "pattern": "^[a-zA-Z0-9._\\-]+$" },
+        "bio": { "type": "string", "maxLength": 240 },
+        "age": { "type": "integer" },
+        "combination": { "type": "string", "maxLength": 60 },
+        "avatarUrl": { "type": "string", "maxLength": 350000 },
+        "coverPhotoUrl": { "type": "string", "maxLength": 350000 },
+        "verified": { "type": "boolean" },
+        "followers": { "type": "array" },
+        "following": { "type": "array" },
+        "lastActiveMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "name", "username", "verified", "createdAt", "updatedAt"]
     },
     "PostDocument": {
       "title": "PostDocument",
-      "description": "User campus post metadata and media URLs; auto-expires after 10 days.",
+      "description": "Real-time campus post synced across devices; auto-expires after 10 days.",
       "type": "object",
       "properties": {
-        "id": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "userId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "location": {
-          "type": "string",
-          "maxLength": 80
-        },
-        "caption": {
-          "type": "string",
-          "maxLength": 1200
-        },
-        "mediaUrls": {
-          "type": "array"
-        },
-        "storagePaths": {
-          "type": "array"
-        },
-        "mediaType": {
-          "type": "string",
-          "enum": ["image", "video", "mixed", "none"]
-        },
-        "pinned": {
-          "type": "boolean"
-        },
-        "expiresAtMs": {
-          "type": "integer"
-        },
-        "createdAtMs": {
-          "type": "integer"
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "location": { "type": "string", "maxLength": 80 },
+        "caption": { "type": "string", "maxLength": 1200 },
+        "mediaUrls": { "type": "array" },
+        "mediaTypes": { "type": "array" },
+        "storagePaths": { "type": "array" },
+        "mediaType": { "type": "string", "enum": ["image", "video", "mixed", "none"] },
+        "audioLabel": { "type": "string", "maxLength": 120 },
+        "audioUrl": { "type": "string", "maxLength": 350000 },
+        "audioStartSec": { "type": "number" },
+        "audioDurationSec": { "type": "number" },
+        "poll": { "type": "object" },
+        "reactions": { "type": "object" },
+        "reposts": { "type": "integer" },
+        "repostedFrom": { "type": "object" },
+        "likedBy": { "type": "array" },
+        "bookmarkedBy": { "type": "array" },
+        "comments": { "type": "array" },
+        "pinned": { "type": "boolean" },
+        "expiresAtMs": { "type": "integer" },
+        "createdAtMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "userId", "caption", "mediaType", "pinned", "expiresAtMs", "createdAtMs", "createdAt", "updatedAt"]
     },
     "StoryDocument": {
       "title": "StoryDocument",
-      "description": "24-hour story metadata; media URLs auto-expire and are cleaned up.",
+      "description": "Real-time 24-hour story synced across devices.",
       "type": "object",
       "properties": {
-        "id": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "userId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "mediaType": {
-          "type": "string",
-          "enum": ["image", "video"]
-        },
-        "mediaUrl": {
-          "type": "string",
-          "maxLength": 1200
-        },
-        "storagePath": {
-          "type": "string",
-          "maxLength": 400
-        },
-        "caption": {
-          "type": "string",
-          "maxLength": 240
-        },
-        "expiresAtMs": {
-          "type": "integer"
-        },
-        "createdAtMs": {
-          "type": "integer"
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "mediaType": { "type": "string", "enum": ["image", "video"] },
+        "mediaUrl": { "type": "string", "maxLength": 350000 },
+        "storagePath": { "type": "string", "maxLength": 400 },
+        "caption": { "type": "string", "maxLength": 240 },
+        "seenBy": { "type": "array" },
+        "likedBy": { "type": "array" },
+        "expiresAtMs": { "type": "integer" },
+        "createdAtMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "userId", "mediaType", "caption", "expiresAtMs", "createdAtMs", "createdAt"]
     },
     "ChatMessageDocument": {
       "title": "ChatMessageDocument",
-      "description": "Direct message between two users; text expires after 20 days and attached media after 10 days.",
+      "description": "Real-time direct message synced across phone & laptop; text expires after 20 days and media after 10 days.",
       "type": "object",
       "properties": {
-        "id": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "senderId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "receiverId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "text": {
-          "type": "string",
-          "maxLength": 1500
-        },
-        "mediaUrl": {
-          "type": "string",
-          "maxLength": 1200
-        },
-        "storagePath": {
-          "type": "string",
-          "maxLength": 400
-        },
-        "sticker": {
-          "type": "string",
-          "maxLength": 40
-        },
-        "createdAtMs": {
-          "type": "integer"
-        },
-        "mediaExpiresAtMs": {
-          "type": "integer"
-        },
-        "expiresAtMs": {
-          "type": "integer"
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "receiverId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "text": { "type": "string", "maxLength": 1500 },
+        "mediaUrl": { "type": "string", "maxLength": 350000 },
+        "imageExpired": { "type": "boolean" },
+        "storagePath": { "type": "string", "maxLength": 400 },
+        "sticker": { "type": "string", "maxLength": 40 },
+        "replyTo": { "type": "string", "maxLength": 200 },
+        "seen": { "type": "boolean" },
+        "createdAtMs": { "type": "integer" },
+        "mediaExpiresAtMs": { "type": "integer" },
+        "expiresAtMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "senderId", "receiverId", "text", "createdAtMs", "expiresAtMs", "createdAt"]
     },
-    "Announcement": {
-      "title": "Announcement",
-      "description": "School-wide broadcast announcement published by the admin and visible to all signed-in users.",
+    "CampusNote": {
+      "title": "CampusNote",
+      "description": "Short real-time status note shown in the top bar.",
       "type": "object",
       "properties": {
-        "id": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "title": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 120
-        },
-        "body": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 1500
-        },
-        "priority": {
-          "type": "string",
-          "enum": ["info", "urgent"]
-        },
-        "authorId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "authorName": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 80
-        },
-        "createdAtMs": {
-          "type": "integer"
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "text": { "type": "string", "maxLength": 100 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "text", "updatedAt"]
+    },
+    "Announcement": {
+      "title": "Announcement",
+      "description": "School-wide broadcast announcement visible to all signed-in users; admin only writes.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "body": { "type": "string", "minLength": 1, "maxLength": 1500 },
+        "priority": { "type": "string", "enum": ["info", "urgent"] },
+        "authorId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "createdAtMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "title", "body", "priority", "authorId", "authorName", "createdAtMs", "createdAt", "updatedAt"]
     },
@@ -306,77 +142,27 @@
       "description": "User request for a verified badge, reviewed and approved/rejected by admin.",
       "type": "object",
       "properties": {
-        "userId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "userName": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 80
-        },
-        "username": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 40
-        },
-        "combination": {
-          "type": "string",
-          "maxLength": 60
-        },
-        "reason": {
-          "type": "string",
-          "maxLength": 400
-        },
-        "status": {
-          "type": "string",
-          "enum": ["pending", "approved", "rejected"]
-        },
-        "createdAtMs": {
-          "type": "integer"
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "username": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "combination": { "type": "string", "maxLength": 60 },
+        "reason": { "type": "string", "maxLength": 400 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "createdAtMs": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["userId", "userName", "username", "reason", "status", "createdAtMs", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
-    "/users/{userId}": {
-      "schema": { "$ref": "#/entities/UserProfileMeta" },
-      "description": "Private user metadata readable only by owner or verified admin."
-    },
-    "/publicProfiles/{userId}": {
-      "schema": { "$ref": "#/entities/PublicProfile" },
-      "description": "Permanent public campus profiles readable by signed-in users; email PII excluded."
-    },
-    "/posts/{postId}": {
-      "schema": { "$ref": "#/entities/PostDocument" },
-      "description": "Campus posts with 10-day retention; owner or admin can delete."
-    },
-    "/stories/{storyId}": {
-      "schema": { "$ref": "#/entities/StoryDocument" },
-      "description": "Campus stories with 24-hour retention; owner or admin can delete."
-    },
-    "/messages/{messageId}": {
-      "schema": { "$ref": "#/entities/ChatMessageDocument" },
-      "description": "Direct messages (20-day text TTL, 10-day media TTL); readable only by sender, receiver, or admin."
-    },
-    "/announcements/{announcementId}": {
-      "schema": { "$ref": "#/entities/Announcement" },
-      "description": "Broadcast announcements visible to all signed-in users; writable only by admin."
-    },
-    "/verificationRequests/{userId}": {
-      "schema": { "$ref": "#/entities/VerificationRequest" },
-      "description": "Verification badge requests; owner creates/reads own, admin lists and decides."
-    }
+    "/users/{userId}": { "schema": { "$ref": "#/entities/UserProfileMeta" }, "description": "Private user metadata readable/deletable by owner or admin." },
+    "/publicProfiles/{userId}": { "schema": { "$ref": "#/entities/PublicProfile" }, "description": "Permanent public profiles synced live; admin can verify or delete accounts." },
+    "/posts/{postId}": { "schema": { "$ref": "#/entities/PostDocument" }, "description": "Real-time campus posts (10-day TTL); owner or admin edits/deletes; verified users engage." },
+    "/stories/{storyId}": { "schema": { "$ref": "#/entities/StoryDocument" }, "description": "Real-time 24h stories; owner or admin edits/deletes; verified users view/like." },
+    "/messages/{messageId}": { "schema": { "$ref": "#/entities/ChatMessageDocument" }, "description": "Real-time direct messages (20d text, 10d media); sender/receiver/admin read & delete." },
+    "/notes/{userId}": { "schema": { "$ref": "#/entities/CampusNote" }, "description": "Real-time campus status notes." },
+    "/announcements/{announcementId}": { "schema": { "$ref": "#/entities/Announcement" }, "description": "Real-time broadcast announcements; admin writes." },
+    "/verificationRequests/{userId}": { "schema": { "$ref": "#/entities/VerificationRequest" }, "description": "Real-time verification requests; owner creates, admin approves/rejects." }
   }
 }

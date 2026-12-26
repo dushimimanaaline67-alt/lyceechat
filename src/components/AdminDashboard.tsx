@@ -55,6 +55,7 @@ export function AdminDashboard({
   onDeleteChatMessage,
   onPublishAnnouncement,
   onDeleteAnnouncement,
+  onDeleteUserAccount,
   onRunCleanup,
 }: {
   currentUser: UserProfile;
@@ -79,6 +80,7 @@ export function AdminDashboard({
     priority: 'info' | 'urgent';
   }) => Promise<void>;
   onDeleteAnnouncement: (id: string) => void;
+  onDeleteUserAccount: (userId: string) => Promise<void>;
   onRunCleanup: () => Promise<{
     removedPosts: number;
     removedStories: number;
@@ -95,6 +97,18 @@ export function AdminDashboard({
   const [annBusy, setAnnBusy] = useState(false);
   const [selectedThreadKey, setSelectedThreadKey] = useState<string | null>(null);
   const [contentFilter, setContentFilter] = useState<'posts' | 'stories' | 'media'>('posts');
+  const [confirmDeleteUserId, setConfirmDeleteUserId] = useState<string | null>(null);
+  const [deletingUserId, setDeletingUserId] = useState<string | null>(null);
+
+  async function handleConfirmDeleteUser(userId: string) {
+    setDeletingUserId(userId);
+    try {
+      await onDeleteUserAccount(userId);
+      setConfirmDeleteUserId(null);
+    } finally {
+      setDeletingUserId(null);
+    }
+  }
 
   const userList = useMemo(() => Object.values(users), [users]);
   const pendingRequests = useMemo(
@@ -509,38 +523,88 @@ export function AdminDashboard({
             <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-[460px] overflow-y-auto">
               {filteredUsers.map((u) => {
                 const online = onlineUserIds.includes(u.id);
+                const canDelete = !u.isAdmin && u.id !== currentUser.id && u.id !== 'lycee_de_ruhango';
+                const confirming = confirmDeleteUserId === u.id;
+                const deleting = deletingUserId === u.id;
                 return (
-                  <div key={u.id} className="px-4 py-3 flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-3 min-w-0">
-                      <UserAvatar src={u.avatar} name={u.name} size="sm" online={online} />
-                      <div className="min-w-0">
-                        <div className="text-sm font-semibold text-slate-900 dark:text-white flex items-center gap-1 truncate">
-                          <span className="truncate">{u.name}</span>
-                          {u.verified && <VerifiedBadge className="w-3.5 h-3.5" />}
-                          {u.isAdmin && (
-                            <span className="ml-1 px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/60 text-[#0066FF] dark:text-[#60A5FA] text-[10px] font-bold">
-                              Admin
-                            </span>
-                          )}
-                        </div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                          @{u.username}
-                          {u.combination ? ` · ${u.combination}` : ''}
-                          {u.email ? ` · ${u.email}` : ''}
+                  <div key={u.id} className="px-4 py-3 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <UserAvatar src={u.avatar} name={u.name} size="sm" online={online} />
+                        <div className="min-w-0">
+                          <div className="text-sm font-semibold text-slate-900 dark:text-white flex items-center gap-1 truncate">
+                            <span className="truncate">{u.name}</span>
+                            {u.verified && <VerifiedBadge className="w-3.5 h-3.5" />}
+                            {u.isAdmin && (
+                              <span className="ml-1 px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/60 text-[#0066FF] dark:text-[#60A5FA] text-[10px] font-bold">
+                                Admin
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                            @{u.username}
+                            {u.combination ? ` · ${u.combination}` : ''}
+                            {u.email ? ` · ${u.email}` : ''}
+                          </div>
                         </div>
                       </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => onToggleUserVerified(u.id)}
+                          className={`px-3 py-1.5 rounded-xl text-xs font-semibold tap-bounce ${
+                            u.verified
+                              ? 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-red-50 hover:text-red-600'
+                              : 'bg-[#0066FF] hover:bg-[#1D4ED8] text-white'
+                          }`}
+                        >
+                          {u.verified ? 'Revoke Badge' : 'Give Verified'}
+                        </button>
+                        {canDelete && (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteUserId(confirming ? null : u.id)}
+                            disabled={deleting}
+                            className="p-2 rounded-xl bg-red-50 dark:bg-red-950/40 text-red-600 dark:text-red-400 hover:bg-red-100 dark:hover:bg-red-950/70 disabled:opacity-60 tap-bounce"
+                            aria-label={`Delete account ${u.name}`}
+                            title="Delete Account"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => onToggleUserVerified(u.id)}
-                      className={`px-3 py-1.5 rounded-xl text-xs font-semibold shrink-0 tap-bounce ${
-                        u.verified
-                          ? 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-red-50 hover:text-red-600'
-                          : 'bg-[#0066FF] hover:bg-[#1D4ED8] text-white'
-                      }`}
-                    >
-                      {u.verified ? 'Revoke Badge' : 'Give Verified'}
-                    </button>
+
+                    {confirming && canDelete && (
+                      <div className="rounded-xl border border-red-200 dark:border-red-900/70 bg-red-50/80 dark:bg-red-950/35 p-3 flex flex-wrap items-center justify-between gap-2.5 text-xs">
+                        <div className="text-red-800 dark:text-red-200 min-w-0">
+                          <p className="font-semibold">
+                            Delete {u.name} (@{u.username}) permanently from Firebase?
+                          </p>
+                          <p className="opacity-85 mt-0.5">
+                            Removes their profile, posts, stories, notes, and messages immediately. Their Auth login can also be removed in Firebase Console → Authentication → Users.
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteUserId(null)}
+                            disabled={deleting}
+                            className="px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 font-semibold"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleConfirmDeleteUser(u.id)}
+                            disabled={deleting}
+                            className="px-3 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white font-semibold"
+                          >
+                            {deleting ? 'Deleting...' : 'Delete Account'}
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 );
               })}
