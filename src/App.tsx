@@ -305,29 +305,27 @@ export default function App() {
       }
       setBooting(false);
 
-      if (fbUser.emailVerified) {
-        ensurePublicProfileExists(profile)
-          .then(() => {
-            if (pendingSaved) {
-              try {
-                localStorage.removeItem(PENDING_PROFILE_KEY);
-              } catch {
-                // Ignore
-              }
+      ensurePublicProfileExists(profile)
+        .then(() => {
+          if (pendingSaved) {
+            try {
+              localStorage.removeItem(PENDING_PROFILE_KEY);
+            } catch {
+              // Ignore
+            }
+          }
+        })
+        .catch(() => {});
+      syncUserMetaToFirestore(fbUser, profile.combination || '').catch(() => {});
+      if (profile.isAdmin && fbUser.emailVerified && !cleanedDupLyceeRef.current) {
+        cleanedDupLyceeRef.current = true;
+        cleanupDuplicateLyceeAccounts(profile.id)
+          .then((count) => {
+            if (count > 0) {
+              showToast(`Cleaned ${count} old Lycée account(s). Yours is now the sole official Lycée de Ruhango account.`);
             }
           })
           .catch(() => {});
-        syncUserMetaToFirestore(fbUser, profile.combination || '').catch(() => {});
-        if (profile.isAdmin && !cleanedDupLyceeRef.current) {
-          cleanedDupLyceeRef.current = true;
-          cleanupDuplicateLyceeAccounts(profile.id)
-            .then((count) => {
-              if (count > 0) {
-                showToast(`Cleaned ${count} old Lycée account(s). Yours is now the sole official Lycée de Ruhango account.`);
-              }
-            })
-            .catch(() => {});
-        }
       }
     });
     return unsub;
@@ -400,14 +398,14 @@ export default function App() {
 
   // Keep presence timestamp updated every 2 minutes (quota efficient)
   useEffect(() => {
-    if (!authUid || !emailVerified) return;
+    if (!authUid) return;
     touchUserLastActive(authUid).catch(() => {});
     const timer = window.setInterval(() => {
       setNowTick(Date.now());
       touchUserLastActive(authUid).catch(() => {});
     }, 120_000);
     return () => window.clearInterval(timer);
-  }, [authUid, emailVerified]);
+  }, [authUid]);
 
   // Combined user directory (strictly real online Firestore profiles — no fake fallback accounts)
   const users = useMemo<Record<string, UserProfile>>(() => {
@@ -559,14 +557,14 @@ export default function App() {
 
   // Mark unseen incoming messages as seen when viewing a peer's chat thread
   useEffect(() => {
-    if (!currentUser || !activePeerId || !emailVerified || activeTab !== 'messages') return;
+    if (!currentUser || !activePeerId || activeTab !== 'messages') return;
     const unseen = userMessages.filter(
       (m) => m.sender === activePeerId && m.receiver === currentUser.id && !m.seen
     );
     unseen.forEach((m) => {
       markMessageSeenInFirestore(m.id).catch(() => {});
     });
-  }, [currentUser, activePeerId, activeTab, emailVerified, userMessages]);
+  }, [currentUser, activePeerId, activeTab, userMessages]);
 
   function persistReadNotifs(nextIds: string[]) {
     const trimmed = nextIds.slice(-150);
@@ -584,15 +582,22 @@ export default function App() {
     setEmailVerified(verified);
     setActiveTab(user.isAdmin || isAdminEmail(user.email) ? 'admin' : 'feed');
     setActivePeerId(null);
-    if (!verified) {
-      // Save signup details locally so closing the app to verify email preserves everything
-      try {
-        localStorage.setItem(PENDING_PROFILE_KEY, JSON.stringify(user));
-      } catch {
-        // Ignore
-      }
-    } else if (auth.currentUser) {
-      ensurePublicProfileExists(user).catch(() => {});
+    // Keep signup profile locally as backup until Firestore confirms write
+    try {
+      localStorage.setItem(PENDING_PROFILE_KEY, JSON.stringify(user));
+    } catch {
+      // Ignore
+    }
+    if (auth.currentUser) {
+      ensurePublicProfileExists(user)
+        .then(() => {
+          try {
+            localStorage.removeItem(PENDING_PROFILE_KEY);
+          } catch {
+            // Ignore
+          }
+        })
+        .catch(() => {});
       syncUserMetaToFirestore(auth.currentUser, user.combination || '').catch(() => {});
     }
     if (message) showToast(message);
@@ -632,7 +637,7 @@ export default function App() {
 
   function handleSelectPeer(peerId: string | null) {
     setActivePeerId(peerId);
-    if (!peerId || !currentUser || !emailVerified) return;
+    if (!peerId || !currentUser) return;
     userMessages
       .filter((m) => m.sender === peerId && m.receiver === currentUser.id && !m.seen)
       .forEach((m) => {
@@ -660,10 +665,6 @@ export default function App() {
     isStoryReply?: boolean;
   }) {
     if (!currentUser) return;
-    if (!auth.currentUser?.emailVerified) {
-      showToast('Please verify your email first so messages sync online.');
-      return;
-    }
 
     const now = Date.now();
     const msgId = makeId('m');
@@ -744,10 +745,6 @@ export default function App() {
 
   async function handleToggleFollow(targetId: string) {
     if (!currentUser || targetId === currentUser.id) return;
-    if (!auth.currentUser?.emailVerified) {
-      showToast('Please verify your email to follow classmates.');
-      return;
-    }
     const me = users[currentUser.id];
     const target = users[targetId];
     if (!me || !target) return;
@@ -811,10 +808,6 @@ export default function App() {
     caption: string;
   }) {
     if (!currentUser) return;
-    if (!auth.currentUser?.emailVerified) {
-      showToast('Please verify your email to share stories online.');
-      return;
-    }
     const storyId = makeId('s');
     const prepared = await prepareMediaForCloud(
       `stories/${currentUser.id}/${storyId}`,
@@ -853,7 +846,7 @@ export default function App() {
   }
 
   async function handleMarkStorySeen(storyId: string) {
-    if (!currentUser || !auth.currentUser?.emailVerified) return;
+    if (!currentUser) return;
     const target = stories.find((s) => s.id === storyId);
     if (!target || target.seenBy.includes(currentUser.id)) return;
     const seenBy = [...target.seenBy, currentUser.id];
@@ -912,10 +905,6 @@ export default function App() {
     poll: { question: string; options: { text: string }[] } | null;
   }) {
     if (!currentUser) return;
-    if (!auth.currentUser?.emailVerified) {
-      showToast('Please verify your email to publish posts online.');
-      return;
-    }
 
     const postId = makeId('p');
     const uploadedMedia: PostMediaItem[] = [];
@@ -1739,12 +1728,12 @@ export default function App() {
           activeTab === 'messages' ? 'pb-16 lg:pb-0' : 'pb-20 lg:pb-8'
         }`}
       >
-        {!emailVerified && activeTab !== 'admin' && (
+        {currentUser.isAdmin && !emailVerified && activeTab !== 'admin' && (
           <div className="mx-3 sm:mx-6 mt-3 rounded-2xl border border-amber-200 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/35 p-3.5 flex flex-wrap items-center justify-between gap-2.5">
             <div className="flex items-start gap-2.5 min-w-0">
               <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
               <p className="text-xs text-amber-900 dark:text-amber-200">
-                <strong>Verify your email</strong> ({currentUser.email}) to sync messages, posts, and deletions live across phone and laptop.
+                <strong>Verify your admin email</strong> ({currentUser.email}) to unlock Admin Console controls and announcements.
               </p>
             </div>
             <div className="flex items-center gap-2 shrink-0">
@@ -1846,6 +1835,7 @@ export default function App() {
             onSearchChange={setExploreSearch}
             onToggleFollow={handleToggleFollow}
             onOpenProfile={handleOpenProfile}
+            onOpenChat={handleOpenChat}
             onOpenPostViewer={setViewerPostId}
           />
         )}

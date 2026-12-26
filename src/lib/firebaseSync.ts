@@ -42,7 +42,15 @@ export const STORY_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours for stories
 export const FIRESTORE_MEDIA_CHAR_LIMIT = 330_000; // Safely below 350,000 rule limit
 
 function canWriteFirestore(): boolean {
-  return Boolean(auth.currentUser && auth.currentUser.emailVerified);
+  return Boolean(auth.currentUser);
+}
+
+function canWriteAsAdmin(): boolean {
+  return Boolean(
+    auth.currentUser &&
+      auth.currentUser.emailVerified &&
+      isAdminEmail(auth.currentUser.email)
+  );
 }
 
 function safeRemoteOrLocalPath(val?: string | null): string {
@@ -83,9 +91,6 @@ export function formatFirestoreWriteError(error: unknown): string {
   const code = (error as { code?: string })?.code || '';
   const message = error instanceof Error ? error.message : String(error || '');
   if (code === 'permission-denied' || message.includes('permission-denied')) {
-    if (auth.currentUser && !auth.currentUser.emailVerified) {
-      return 'Please verify your email first to save and sync data online.';
-    }
     return 'Permission denied by Firebase rules. Please sign in again and retry.';
   }
   if (code === 'resource-exhausted' || message.toLowerCase().includes('quota')) {
@@ -600,8 +605,8 @@ export function subscribeAllMessagesForAdmin(
  */
 export async function ensurePublicProfileExists(user: UserProfile): Promise<void> {
   const fbUser = auth.currentUser;
-  if (!fbUser || !fbUser.emailVerified || fbUser.uid !== user.id) return;
-  const admin = isAdminEmail(fbUser.email);
+  if (!fbUser || fbUser.uid !== user.id) return;
+  const admin = isAdminEmail(fbUser.email) && fbUser.emailVerified;
   const docRef = doc(db, 'publicProfiles', user.id);
   const snap = await getDoc(docRef);
 
@@ -627,8 +632,8 @@ export async function ensurePublicProfileExists(user: UserProfile): Promise<void
 
 export async function syncPublicProfileToFirestore(user: UserProfile): Promise<void> {
   const fbUser = auth.currentUser;
-  if (!fbUser || !fbUser.emailVerified || fbUser.uid !== user.id) return;
-  const admin = isAdminEmail(fbUser.email);
+  if (!fbUser || fbUser.uid !== user.id) return;
+  const admin = isAdminEmail(fbUser.email) && fbUser.emailVerified;
   const docRef = doc(db, 'publicProfiles', user.id);
   const avatarUrl = safeMediaField(
     user.avatar || (admin ? '/src/assets/images/lycee_avatar_1798283253012.jpg' : '')
@@ -691,7 +696,7 @@ export async function syncPublicProfileToFirestore(user: UserProfile): Promise<v
 
 export async function touchUserLastActive(uid: string): Promise<void> {
   const fbUser = auth.currentUser;
-  if (!fbUser || !fbUser.emailVerified || fbUser.uid !== uid) return;
+  if (!fbUser || fbUser.uid !== uid) return;
   try {
     await updateDoc(doc(db, 'publicProfiles', uid), {
       lastActiveMs: Math.round(Date.now()),
@@ -709,7 +714,7 @@ export async function updateFollowRelationInFirestore(
   meFallback?: UserProfile
 ): Promise<void> {
   if (!canWriteFirestore() || auth.currentUser?.uid !== meId) {
-    throw new Error('Verify your email to follow classmates.');
+    throw new Error('Please sign in to follow classmates.');
   }
   const meRef = doc(db, 'publicProfiles', meId);
   const targetRef = doc(db, 'publicProfiles', targetId);
@@ -1000,7 +1005,7 @@ export async function saveNoteInFirestore(userId: string, text: string): Promise
 export async function createAnnouncementInFirestore(
   item: AnnouncementItem
 ): Promise<void> {
-  if (!canWriteFirestore() || !isAdminEmail(auth.currentUser?.email)) {
+  if (!canWriteAsAdmin()) {
     throw new Error('Admin sign-in with verified email is required.');
   }
   await setDoc(doc(db, 'announcements', item.id), {
@@ -1017,7 +1022,7 @@ export async function createAnnouncementInFirestore(
 }
 
 export async function deleteAnnouncementInFirestore(id: string): Promise<void> {
-  if (!canWriteFirestore() || !isAdminEmail(auth.currentUser?.email)) {
+  if (!canWriteAsAdmin()) {
     throw new Error('Admin sign-in with verified email is required.');
   }
   await deleteDoc(doc(db, 'announcements', id));
@@ -1029,7 +1034,7 @@ export async function submitVerificationRequestToFirestore(
   req: VerificationRequestItem
 ): Promise<void> {
   if (!canWriteFirestore() || !auth.currentUser || req.userId !== auth.currentUser.uid) {
-    throw new Error('Please verify your email before requesting a badge.');
+    throw new Error('Please sign in before requesting a badge.');
   }
   const docRef = doc(db, 'verificationRequests', req.userId);
   const snap = await getDoc(docRef);
@@ -1061,7 +1066,7 @@ export async function decideVerificationInFirestore(
   userId: string,
   status: 'approved' | 'rejected'
 ): Promise<void> {
-  if (!canWriteFirestore() || !isAdminEmail(auth.currentUser?.email)) {
+  if (!canWriteAsAdmin()) {
     throw new Error('Admin sign-in with verified email is required.');
   }
   const reqRef = doc(db, 'verificationRequests', userId);
@@ -1083,7 +1088,7 @@ export async function setVerifiedInFirestore(
   userId: string,
   verified: boolean
 ): Promise<void> {
-  if (!canWriteFirestore() || !isAdminEmail(auth.currentUser?.email)) {
+  if (!canWriteAsAdmin()) {
     throw new Error('Admin sign-in with verified email is required.');
   }
   const profRef = doc(db, 'publicProfiles', userId);
@@ -1108,7 +1113,7 @@ export interface DeleteAccountResult {
 export async function deleteUserAccountFromFirestore(
   targetUserId: string
 ): Promise<DeleteAccountResult> {
-  if (!canWriteFirestore() || !isAdminEmail(auth.currentUser?.email)) {
+  if (!canWriteAsAdmin()) {
     throw new Error('Admin sign-in with verified email is required to delete accounts.');
   }
   const result: DeleteAccountResult = {
@@ -1177,7 +1182,7 @@ export async function deleteUserAccountFromFirestore(
  * the current admin account (kwitondaapacifique@gmail.com) represents Lycée de Ruhango.
  */
 export async function cleanupDuplicateLyceeAccounts(adminUid: string): Promise<number> {
-  if (!canWriteFirestore() || !isAdminEmail(auth.currentUser?.email)) {
+  if (!canWriteAsAdmin()) {
     return 0;
   }
   let removed = 0;
@@ -1242,7 +1247,7 @@ export interface ResetAccountsResult {
 export async function deleteAllNonAdminAccounts(
   adminUid: string
 ): Promise<ResetAccountsResult> {
-  if (!canWriteFirestore() || !isAdminEmail(auth.currentUser?.email)) {
+  if (!canWriteAsAdmin()) {
     throw new Error('Admin sign-in with verified email is required.');
   }
   const res: ResetAccountsResult = {
@@ -1315,7 +1320,7 @@ export async function runFirestoreRetentionCleanup(): Promise<RetentionCleanupRe
     deletedMessages: 0,
     strippedMessageMedia: 0,
   };
-  if (!canWriteFirestore() || !isAdminEmail(auth.currentUser?.email)) {
+  if (!canWriteAsAdmin()) {
     return result;
   }
   const now = Date.now();

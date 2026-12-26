@@ -249,7 +249,7 @@ export async function syncUserMetaToFirestore(
   user: User,
   combination = ''
 ): Promise<void> {
-  if (!user.uid || !user.email || !user.emailVerified) return;
+  if (!user.uid || !user.email) return;
   const path = `users/${user.uid}`;
   const ref = doc(db, 'users', user.uid);
   try {

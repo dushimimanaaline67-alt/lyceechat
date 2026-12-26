@@ -129,6 +129,7 @@ export function ExploreView({
   search,
   onSearchChange,
   onToggleFollow,
+  onOpenChat,
   onOpenProfile,
   onOpenPostViewer,
 }: {
@@ -138,6 +139,7 @@ export function ExploreView({
   search: string;
   onSearchChange: (val: string) => void;
   onToggleFollow: (userId: string) => void;
+  onOpenChat: (userId: string) => void;
   onOpenProfile: (userId: string) => void;
   onOpenPostViewer: (postId: string) => void;
 }) {
@@ -204,17 +206,28 @@ export function ExploreView({
             </div>
           </div>
         </button>
-        <button
-          type="button"
-          onClick={() => onToggleFollow(u.id)}
-          className={`px-4 py-2 rounded-full text-xs font-semibold shrink-0 tap-bounce ${
-            isFollowing
-              ? 'bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200'
-              : 'bg-[#0066FF] hover:bg-[#1D4ED8] text-white'
-          }`}
-        >
-          {isFollowing ? 'Following' : 'Follow'}
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => onOpenChat(u.id)}
+            className="w-9 h-9 rounded-full bg-blue-50 dark:bg-blue-950/50 text-[#0066FF] dark:text-[#60A5FA] hover:bg-blue-100 dark:hover:bg-blue-950 flex items-center justify-center tap-bounce"
+            aria-label={`Message ${u.name}`}
+            title={`Message ${u.name}`}
+          >
+            <MessageSquareText className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => onToggleFollow(u.id)}
+            className={`px-3.5 py-2 rounded-full text-xs font-semibold tap-bounce ${
+              isFollowing
+                ? 'bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200'
+                : 'bg-[#0066FF] hover:bg-[#1D4ED8] text-white'
+            }`}
+          >
+            {isFollowing ? 'Following' : 'Follow'}
+          </button>
+        </div>
       </div>
     );
   }
@@ -240,7 +253,7 @@ export function ExploreView({
       {classmates.length > 0 && (
         <div className="space-y-2.5">
           <h2 className="text-xs font-semibold text-[#0066FF] dark:text-[#60A5FA]">
-            Classmates in {myCombo}
+            Classmates in {myCombo} ({classmates.length})
           </h2>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             {classmates.map((u) => renderUserCard(u, true))}
@@ -250,14 +263,18 @@ export function ExploreView({
 
       {matchedUsers.length > 0 && (
         <div className="space-y-2.5">
-          {classmates.length > 0 && (
-            <h2 className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-              People on campus
-            </h2>
-          )}
+          <h2 className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+            People on Ikirezi ({matchedUsers.length})
+          </h2>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             {matchedUsers.map((u) => renderUserCard(u, false))}
           </div>
+        </div>
+      )}
+
+      {classmates.length === 0 && matchedUsers.length === 0 && (
+        <div className="bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 rounded-2xl p-8 text-center text-sm text-slate-500 dark:text-slate-400">
+          No other accounts found yet. Share Ikirezi App so classmates appear here.
         </div>
       )}
 
