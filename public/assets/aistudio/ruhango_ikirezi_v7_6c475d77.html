@@ -1,0 +1,2129 @@
+<!DOCTYPE html>
+<html lang="en" class="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Ruhango Ikirezi v7 — Social & Messaging</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css" />
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+
+  <!-- Firebase SDKs (Compat) — Ready to switch from Local Storage to Cloud later -->
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
+
+
+  <!-- ==================== EDIT POST MODAL ==================== -->
+  <div id="edit-post-modal" class="fixed inset-0 z-50 hidden bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="w-full max-w-md bg-white dark:bg-[#0A0A0A] rounded-3xl border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden">
+      <div class="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+        <h3 class="font-bold text-base">Edit Your Post</h3>
+        <button onclick="closeEditPostModal()" class="w-8 h-8 rounded-full hover:bg-slate-100 dark:hover:bg-[#121212] flex items-center justify-center"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+      <form onsubmit="saveEditedPost(event)" class="p-5 space-y-3.5">
+        <input id="edit-post-id" type="hidden" />
+        <textarea id="edit-post-caption" rows="3" class="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-[#121212] text-sm" required></textarea>
+        <input id="edit-post-location" type="text" class="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-[#121212] text-sm" required />
+        <label class="block w-full py-2 px-3 rounded-xl bg-blue-50 dark:bg-blue-950/40 text-[#0066FF] text-xs font-semibold text-center cursor-pointer">
+          Replace / Add Audio (Audio or Video sound)
+          <input type="file" accept="audio/*,video/*" class="hidden" onchange="handleEditPostAudio(event)" />
+        </label>
+        <div class="flex gap-2">
+          <button type="button" onclick="removeEditPostAudio()" class="px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-[#121212] text-xs font-semibold">Remove Audio</button>
+          <button type="submit" class="flex-1 py-2.5 rounded-xl bg-[#0066FF] text-white font-semibold text-sm">Save Changes</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== POST DETAIL VIEWER MODAL ==================== -->
+  <div id="post-viewer-modal" class="fixed inset-0 z-50 hidden bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6">
+    <div id="post-viewer-content" class="w-full max-w-2xl max-h-[90vh] overflow-y-auto bg-white dark:bg-[#0A0A0A] border border-slate-200 dark:border-slate-800 rounded-3xl shadow-2xl"></div>
+  </div>
+
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: { sans: ['Inter', 'sans-serif'] },
+          colors: {
+            brand: { 50: '#EFF6FF', 100: '#DBEAFE', 400: '#60A5FA', 500: '#3B82F6', 600: '#0066FF', 700: '#1D4ED8', 800: '#1E40AF', 900: '#1E3A8A' }
+          }
+        }
+      }
+    }
+  </script>
+
+  <style>
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: rgba(59, 130, 246, 0.35); border-radius: 9999px; }
+    ::-webkit-scrollbar-thumb:hover { background: rgba(0, 102, 255, 0.65); }
+    .no-scrollbar::-webkit-scrollbar { display: none; }
+    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
+
+    .story-ring { background: linear-gradient(135deg, #0066FF 0%, #38BDF8 50%, #1D4ED8 100%); }
+    .story-ring-verified { background: linear-gradient(135deg, #0066FF 0%, #0EA5E9 40%, #6366F1 100%); }
+    .story-ring-seen { background: #CBD5E1; }
+    .dark .story-ring-seen { background: #334155; }
+
+    @keyframes progressFill { from { width: 0%; } to { width: 100%; } }
+    .story-progress-active { animation: progressFill 6s linear forwards; }
+    .story-progress-paused { animation-play-state: paused !important; }
+
+    @keyframes badgePulse {
+      0%, 100% { transform: scale(1); }
+      50% { transform: scale(1.16); }
+    }
+    .badge-pulse { animation: badgePulse 1.6s ease-in-out infinite; }
+
+    body, aside, header, main, nav, div, section { transition: background-color 0.2s ease, border-color 0.2s ease, color 0.15s ease; }
+    .google-g-svg { width: 18px; height: 18px; flex-shrink: 0; }
+
+    .ig-audio-pill {
+      position: absolute;
+      top: 12px;
+      left: 12px;
+      z-index: 15;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 6px 11px;
+      border-radius: 9999px;
+      background: rgba(0, 0, 0, 0.62);
+      backdrop-filter: blur(8px);
+      color: #fff;
+      font-size: 11px;
+      font-weight: 600;
+      border: 1px solid rgba(255,255,255,0.18);
+      max-width: 78%;
+    }
+    .ig-eq { display: inline-flex; align-items: flex-end; gap: 2px; height: 11px; }
+    .ig-eq span { width: 2.5px; background: #fff; border-radius: 2px; animation: eqBounce 0.9s infinite ease-in-out; }
+    .ig-eq span:nth-child(2) { animation-delay: 0.2s; }
+    .ig-eq span:nth-child(3) { animation-delay: 0.4s; }
+    .ig-eq.paused span { animation: none; height: 4px; opacity: 0.65; }
+    @keyframes eqBounce { 0%,100% { height: 3px; } 50% { height: 11px; } }
+
+
+    @keyframes igHeartPop {
+      0% { transform: translate(-50%, -50%) scale(0.3); opacity: 0; }
+      35% { transform: translate(-50%, -50%) scale(1.22); opacity: 1; }
+      70% { transform: translate(-50%, -50%) scale(0.95); opacity: 1; }
+      100% { transform: translate(-50%, -50%) scale(1.4); opacity: 0; }
+    }
+    .ig-heart-pop {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      z-index: 25;
+      color: #fff;
+      font-size: 76px;
+      text-shadow: 0 10px 30px rgba(0,0,0,0.45);
+      pointer-events: none;
+      animation: igHeartPop 0.78s ease-out forwards;
+    }
+    .ig-note-bubble {
+      background: #f1f5f9;
+      color: #0f172a;
+      border-radius: 14px;
+      padding: 5px 8px;
+      font-size: 10px;
+      line-height: 1.2;
+      max-width: 96px;
+      text-align: center;
+      box-shadow: 0 4px 12px rgba(0,0,0,0.08);
+      position: relative;
+    }
+    .dark .ig-note-bubble {
+      background: #18181b;
+      color: #f4f4f5;
+      border: 1px solid rgba(255,255,255,0.08);
+    }
+
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-900 dark:bg-black dark:text-slate-100 font-sans antialiased overflow-x-hidden">
+
+  <div id="toast-container" class="fixed top-5 right-5 z-[120] flex flex-col gap-2 pointer-events-none"></div>
+
+  <!-- ==================== AUTHENTICATION SCREEN ==================== -->
+  <div id="auth-screen" class="fixed inset-0 z-[90] bg-gradient-to-br from-slate-50 via-blue-50 to-slate-100 dark:from-black dark:via-[#071124] dark:to-black flex items-center justify-center p-4 overflow-y-auto">
+    <div class="w-full max-w-md bg-white dark:bg-[#0A0A0A] border border-slate-200 dark:border-slate-800 rounded-3xl shadow-2xl overflow-hidden my-auto">
+      <div class="bg-gradient-to-r from-[#0066FF] to-[#1D4ED8] px-6 py-7 text-white text-center relative">
+        <button onclick="toggleTheme()" class="absolute top-4 right-4 w-9 h-9 rounded-full bg-white/15 hover:bg-white/25 flex items-center justify-center" title="Toggle theme">
+          <i id="theme-icon-auth" class="fa-solid fa-moon text-sm"></i>
+        </button>
+        <div class="w-16 h-16 mx-auto rounded-2xl bg-white/15 border border-white/30 flex items-center justify-center shadow-lg mb-3">
+          <svg viewBox="0 0 64 64" class="w-10 h-10" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <rect x="4" y="4" width="56" height="56" rx="14" stroke="rgba(255,255,255,0.4)" stroke-width="2.5"/>
+            <path d="M16 45V19H27.5C32.2 19 35.5 21.8 35.5 26.2C35.5 29.8 33.2 32.3 29.5 33.1L36.2 45H29.4L23.5 33.8H21.8V45H16ZM21.8 29.1H26.9C28.8 29.1 29.9 28 29.9 26.3C29.9 24.6 28.8 23.6 26.9 23.6H21.8V29.1Z" fill="#FFFFFF"/>
+            <path d="M39.5 19H45.2V40.1H52.5V45H39.5V19Z" fill="#DBEAFE"/>
+            <path d="M47 13L48.3 16.2L51.5 17.5L48.3 18.8L47 22L45.7 18.8L42.5 17.5L45.7 16.2L47 13Z" fill="#FFFFFF"/>
+          </svg>
+        </div>
+        <h1 class="text-2xl font-extrabold tracking-tight">Ruhango Ikirezi</h1>
+        <p class="text-xs text-blue-100 mt-1">Local Testing Mode • Per-Account Chats • Alerts</p>
+      </div>
+
+      <div class="p-6">
+        <div class="grid grid-cols-2 gap-1.5 p-1 bg-slate-100 dark:bg-[#121212] rounded-xl mb-5">
+          <button id="auth-tab-login" onclick="setAuthMode('login')" class="py-2 rounded-lg text-xs font-bold bg-white dark:bg-[#0A0A0A] text-[#0066FF] shadow-sm transition-all">Sign In</button>
+          <button id="auth-tab-signup" onclick="setAuthMode('signup')" class="py-2 rounded-lg text-xs font-bold text-slate-500 dark:text-slate-400 transition-all">Create Account</button>
+        </div>
+
+        <form id="auth-form" onsubmit="handleAuthSubmit(event)" class="space-y-3.5">
+          <div id="signup-fields" class="hidden space-y-3.5">
+            <div>
+              <label class="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">Full Name</label>
+              <input id="auth-fullname" type="text" placeholder="Your full name" class="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-[#121212] border border-transparent focus:border-[#0066FF] text-sm focus:outline-none" />
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">Username</label>
+              <input id="auth-username" type="text" placeholder="e.g. your_name_rl" class="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-[#121212] border border-transparent focus:border-[#0066FF] text-sm focus:outline-none" />
+            </div>
+          </div>
+
+          <div>
+            <label class="block text-xs font-semibold text-slate-600 dark:text-slate-400 mb-1">Email or Username</label>
+            <input id="auth-email" type="text" placeholder="name@gmail.com or 11" class="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-[#121212] border border-transparent focus:border-[#0066FF] text-sm focus:outline-none" required />
+          </div>
+
+          <div>
+            <div class="flex items-center justify-between mb-1">
+              <label class="text-xs font-semibold text-slate-600 dark:text-slate-400">Password</label>
+              <button type="button" onclick="openForgotModal()" class="text-[11px] font-semibold text-[#0066FF] dark:text-[#3B82F6] hover:underline">Forgot password?</button>
+            </div>
+            <input id="auth-password" type="password" placeholder="Enter your password" class="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-[#121212] border border-transparent focus:border-[#0066FF] text-sm focus:outline-none" required />
+          </div>
+
+          <p id="auth-error" class="hidden text-xs font-semibold text-red-500 bg-red-50 dark:bg-red-950/40 px-3 py-2 rounded-xl"></p>
+
+          <button id="auth-submit-btn" type="submit" class="w-full py-3 rounded-xl bg-gradient-to-r from-[#0066FF] to-[#1D4ED8] hover:from-[#1D4ED8] hover:to-[#1E40AF] text-white font-bold text-sm shadow-lg shadow-blue-500/25">
+            Sign In
+          </button>
+        </form>
+
+        <div class="flex items-center gap-3 my-4">
+          <div class="flex-1 h-px bg-slate-200 dark:bg-slate-800"></div>
+          <span class="text-xs font-medium text-slate-400">OR</span>
+          <div class="flex-1 h-px bg-slate-200 dark:bg-slate-800"></div>
+        </div>
+
+        <!-- Continue with Google (Local Testing / Firebase Ready) -->
+        <button type="button" onclick="handleGoogleSignIn()" class="w-full py-2.5 px-4 rounded-xl bg-white dark:bg-[#121212] border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800/80 text-slate-800 dark:text-slate-100 font-semibold text-sm flex items-center justify-center gap-2.5 shadow-sm">
+          <svg class="google-g-svg" viewBox="0 0 24 24">
+            <path fill="#4285F4" d="M23.49 12.27c0-.79-.07-1.54-.19-2.27H12v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58v3h3.86c2.26-2.09 3.56-5.17 3.56-8.82z"/>
+            <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.86-3c-1.08.72-2.45 1.16-4.07 1.16-3.13 0-5.78-2.11-6.73-4.96H1.29v3.09C3.26 21.3 7.31 24 12 24z"/>
+            <path fill="#FBBC05" d="M5.27 14.29c-.25-.72-.38-1.49-.38-2.29s.14-1.57.38-2.29V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.98-3.09z"/>
+            <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.98 3.09c.95-2.85 3.6-4.96 6.73-4.96z"/>
+          </svg>
+          <span>Continue with Google</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== FORGOT PASSWORD MODAL ==================== -->
+  <div id="forgot-modal" class="fixed inset-0 z-[100] hidden bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="w-full max-w-sm bg-white dark:bg-[#0A0A0A] border border-slate-200 dark:border-slate-800 rounded-3xl shadow-2xl p-5">
+      <div class="flex items-center justify-between mb-3">
+        <h3 class="font-bold text-base">Reset Password</h3>
+        <button onclick="closeForgotModal()" class="w-8 h-8 rounded-full hover:bg-slate-100 dark:hover:bg-[#121212] flex items-center justify-center"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+      <form onsubmit="handleForgotPassword(event)" class="space-y-3">
+        <input id="forgot-email" type="text" placeholder="Email or username" class="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-[#121212] text-sm focus:outline-none focus:ring-2 focus:ring-[#0066FF]" required />
+        <input id="forgot-new-password" type="password" placeholder="New password (min 4 chars)" class="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-[#121212] text-sm focus:outline-none focus:ring-2 focus:ring-[#0066FF]" required />
+        <button type="submit" class="w-full py-2.5 rounded-xl bg-[#0066FF] text-white font-semibold text-sm">Reset Password</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== MAIN APP SHELL ==================== -->
+  <div id="app-shell" class="hidden min-h-screen flex flex-col lg:flex-row">
+    <!-- DESKTOP SIDEBAR -->
+    <aside class="hidden lg:flex lg:flex-col lg:w-64 xl:w-72 lg:fixed lg:inset-y-0 lg:left-0 bg-white dark:bg-[#0A0A0A] border-r border-slate-200 dark:border-slate-800/80 z-30 px-4 py-6 justify-between">
+      <div>
+        <button onclick="switchTab('feed')" class="flex items-center gap-3 px-2 mb-8 w-full text-left group">
+          <div class="w-11 h-11 rounded-2xl bg-gradient-to-br from-[#0066FF] to-[#1D4ED8] flex items-center justify-center shadow-lg shadow-blue-500/25">
+            <svg viewBox="0 0 64 64" class="w-8 h-8" fill="none">
+              <rect x="4" y="4" width="56" height="56" rx="14" stroke="rgba(255,255,255,0.35)" stroke-width="2.5"/>
+              <path d="M16 45V19H27.5C32.2 19 35.5 21.8 35.5 26.2C35.5 29.8 33.2 32.3 29.5 33.1L36.2 45H29.4L23.5 33.8H21.8V45H16ZM21.8 29.1H26.9C28.8 29.1 29.9 28 29.9 26.3C29.9 24.6 28.8 23.6 26.9 23.6H21.8V29.1Z" fill="#FFFFFF"/>
+              <path d="M39.5 19H45.2V40.1H52.5V45H39.5V19Z" fill="#DBEAFE"/>
+              <path d="M47 13L48.3 16.2L51.5 17.5L48.3 18.8L47 22L45.7 18.8L42.5 17.5L45.7 16.2L47 13Z" fill="#FFFFFF"/>
+            </svg>
+          </div>
+          <div>
+            <div class="font-extrabold text-lg leading-tight tracking-tight">Ruhango <span class="text-[#0066FF] dark:text-[#3B82F6]">Ikirezi</span></div>
+            <div class="text-[11px] font-medium text-slate-500 dark:text-slate-400">Local Testing • 10d Posts • 24h Stories</div>
+          </div>
+        </button>
+
+        <nav class="space-y-1.5" id="desktop-nav">
+          <button data-tab="feed" onclick="switchTab('feed')" class="nav-btn w-full flex items-center gap-3.5 px-3.5 py-3 rounded-xl font-medium text-sm"><i class="fa-solid fa-house text-lg w-6 text-center"></i><span>Home Feed</span></button>
+          <button data-tab="messages" onclick="switchTab('messages')" class="nav-btn w-full flex items-center justify-between px-3.5 py-3 rounded-xl font-medium text-sm">
+            <span class="flex items-center gap-3.5"><i class="fa-solid fa-comment-dots text-lg w-6 text-center"></i><span>Messages</span></span>
+            <span id="sidebar-unread-badge" class="hidden bg-red-500 text-white text-[11px] font-extrabold px-2 py-0.5 rounded-full badge-pulse">0</span>
+          </button>
+          <button data-tab="notifications" onclick="switchTab('notifications')" class="nav-btn w-full flex items-center justify-between px-3.5 py-3 rounded-xl font-medium text-sm">
+            <span class="flex items-center gap-3.5"><i class="fa-solid fa-bell text-lg w-6 text-center"></i><span>Notifications</span></span>
+            <span id="sidebar-notif-badge" class="hidden bg-[#0066FF] text-white text-[11px] font-extrabold px-2 py-0.5 rounded-full badge-pulse">0</span>
+          </button>
+          <button data-tab="explore" onclick="switchTab('explore')" class="nav-btn w-full flex items-center gap-3.5 px-3.5 py-3 rounded-xl font-medium text-sm"><i class="fa-solid fa-compass text-lg w-6 text-center"></i><span>Explore</span></button>
+          <button data-tab="profile" onclick="openProfile('lycee_de_ruhango')" class="nav-btn w-full flex items-center gap-3.5 px-3.5 py-3 rounded-xl font-medium text-sm">
+            <i class="fa-solid fa-circle-user text-lg w-6 text-center"></i>
+            <span class="flex items-center gap-1.5">Lycée de Ruhango <i class="fa-solid fa-circle-check text-[#0066FF] text-xs"></i></span>
+          </button>
+
+          <div class="pt-4 space-y-2">
+            <button onclick="openCreatePostModal()" class="w-full flex items-center justify-center gap-2 py-3 rounded-xl bg-gradient-to-r from-[#0066FF] to-[#1D4ED8] text-white font-semibold text-sm shadow-lg shadow-blue-500/25"><i class="fa-solid fa-plus"></i><span>Create Post</span></button>
+            <button onclick="openCreateStoryModal()" class="w-full flex items-center justify-center gap-2 py-2.5 rounded-xl bg-blue-50 dark:bg-blue-950/50 text-[#0066FF] dark:text-[#3B82F6] font-semibold text-xs"><i class="fa-solid fa-circle-plus"></i><span>Add Story</span></button>
+          </div>
+        </nav>
+      </div>
+
+      <div class="space-y-2.5 pt-4 border-t border-slate-200 dark:border-slate-800/80">
+        <button onclick="toggleTheme()" class="w-full flex items-center justify-between px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-[#121212] text-sm font-medium">
+          <span class="flex items-center gap-2.5"><i id="theme-icon-desktop" class="fa-solid fa-moon text-[#0066FF]"></i><span id="theme-label-desktop">Dark Mode</span></span>
+        </button>
+        <button onclick="openProfile(currentUserId)" class="w-full flex items-center gap-3 px-2 py-2 rounded-xl hover:bg-slate-100 dark:hover:bg-[#121212] text-left">
+          <div class="relative flex-shrink-0">
+            <img id="sidebar-user-avatar" src="" class="w-9 h-9 rounded-full object-cover border-2 border-[#0066FF]" />
+            <span class="absolute bottom-0 right-0 w-2.5 h-2.5 bg-emerald-500 border-2 border-white dark:border-[#0A0A0A] rounded-full"></span>
+          </div>
+          <div class="min-w-0 flex-1">
+            <div id="sidebar-user-name" class="text-sm font-semibold truncate">User</div>
+            <div id="sidebar-user-handle" class="text-xs text-slate-500 truncate">@user</div>
+          </div>
+        </button>
+        <button onclick="logout()" class="w-full flex items-center justify-center gap-2 py-2 rounded-xl text-xs font-semibold text-red-500 hover:bg-red-50 dark:hover:bg-red-950/30"><i class="fa-solid fa-right-from-bracket"></i><span>Sign Out</span></button>
+      </div>
+    </aside>
+
+    <!-- MOBILE TOP HEADER -->
+    <header class="lg:hidden sticky top-0 z-30 bg-white/90 dark:bg-[#0A0A0A]/90 backdrop-blur-md border-b border-slate-200 dark:border-slate-800/80 px-4 py-3 flex items-center justify-between">
+      <button onclick="switchTab('feed')" class="flex items-center gap-2.5">
+        <div class="w-9 h-9 rounded-xl bg-gradient-to-br from-[#0066FF] to-[#1D4ED8] flex items-center justify-center font-black text-white text-sm">RL</div>
+        <span class="font-extrabold text-base tracking-tight">Ruhango <span class="text-[#0066FF]">Ikirezi</span></span>
+      </button>
+      <div class="flex items-center gap-2">
+        <button onclick="switchTab('notifications')" class="relative w-9 h-9 rounded-full bg-slate-100 dark:bg-[#121212] flex items-center justify-center">
+          <i class="fa-solid fa-bell text-sm"></i>
+          <span id="header-notif-badge" class="hidden absolute -top-0.5 -right-0.5 bg-[#0066FF] text-white text-[9px] font-extrabold min-w-[16px] h-4 px-1 rounded-full flex items-center justify-center badge-pulse">0</span>
+        </button>
+        <button onclick="openCreatePostModal()" class="w-9 h-9 rounded-full bg-slate-100 dark:bg-[#121212] flex items-center justify-center"><i class="fa-solid fa-plus text-sm"></i></button>
+        <button onclick="toggleTheme()" class="w-9 h-9 rounded-full bg-slate-100 dark:bg-[#121212] text-[#0066FF] flex items-center justify-center"><i id="theme-icon-mobile" class="fa-solid fa-moon text-sm"></i></button>
+      </div>
+    </header>
+
+    <!-- MAIN CONTENT -->
+    <main class="flex-1 lg:ml-64 xl:ml-72 pb-20 lg:pb-6 min-h-screen">
+      <!-- FEED -->
+      <section id="view-feed" class="view-section max-w-2xl mx-auto px-3 sm:px-6 py-4 sm:py-6">
+        <!-- IG Notes / Quick Status Row -->
+        <div id="ig-notes-bar" class="bg-white dark:bg-[#0A0A0A] border border-slate-200 dark:border-slate-800/80 rounded-2xl px-4 py-3 mb-3 flex items-center gap-3 overflow-x-auto no-scrollbar"></div>
+        <div class="bg-white dark:bg-[#0A0A0A] border border-slate-200 dark:border-slate-800/80 rounded-2xl p-4 mb-5 shadow-sm">
+          <div id="stories-bar" class="flex gap-4 overflow-x-auto no-scrollbar pb-1"></div>
+        </div>
+        <div id="feed-posts" class="space-y-5"></div>
+      </section>
+
+      <!-- MESSAGES (Strictly per-account) -->
+      <section id="view-messages" class="view-section hidden h-[calc(100vh-120px)] lg:h-screen">
+        <div class="h-full flex bg-white dark:bg-black lg:border-l border-slate-200 dark:border-slate-800/80">
+          <div id="chat-list-pane" class="w-full md:w-80 xl:w-96 flex flex-col border-r border-slate-200 dark:border-slate-800/80 bg-white dark:bg-[#0A0A0A]">
+            <div class="p-4 border-b border-slate-200 dark:border-slate-800/80">
+              <h2 class="text-xl font-bold mb-3">Messages</h2>
+              <input id="chat-search-input" oninput="renderChatList()" type="text" placeholder="Search users..." class="w-full px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-[#121212] text-sm focus:outline-none focus:ring-2 focus:ring-[#0066FF]" />
+            </div>
+            <div id="conversations-list" class="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/60"></div>
+          </div>
+
+          <div id="chat-window-pane" class="hidden md:flex flex-1 flex-col bg-slate-100 dark:bg-[#050505]">
+            <div id="active-chat-header" class="px-4 py-3 bg-white dark:bg-[#0A0A0A] border-b border-slate-200 dark:border-slate-800/80 flex items-center justify-between"></div>
+            <div id="chat-messages-area" class="flex-1 overflow-y-auto p-4 space-y-2.5"></div>
+
+            <div id="chat-reply-preview" class="hidden px-4 py-2 bg-white dark:bg-[#0A0A0A] border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+              <div class="border-l-4 border-[#0066FF] pl-3 min-w-0">
+                <div class="text-[11px] font-bold text-[#0066FF]">Replying to</div>
+                <div id="reply-preview-text" class="text-xs text-slate-500 truncate"></div>
+              </div>
+              <button onclick="cancelChatReply()" class="text-slate-400"><i class="fa-solid fa-xmark text-xs"></i></button>
+            </div>
+
+            <div id="chat-photo-preview" class="hidden px-4 py-2.5 bg-white dark:bg-[#0A0A0A] border-t border-slate-200 dark:border-slate-800 flex items-center gap-3">
+              <div class="relative w-16 h-16 rounded-xl overflow-hidden border border-slate-200 flex-shrink-0">
+                <img id="chat-photo-preview-img" src="" class="w-full h-full object-cover" />
+                <button onclick="clearChatPhoto()" class="absolute top-0.5 right-0.5 w-5 h-5 rounded-full bg-black/70 text-white text-[10px]"><i class="fa-solid fa-xmark"></i></button>
+              </div>
+              <div class="text-xs text-slate-500">Photo attached.</div>
+            </div>
+
+            <div id="emoji-bar" class="hidden px-4 py-2 bg-white dark:bg-[#0A0A0A] border-t border-slate-200 dark:border-slate-800 flex gap-2.5 overflow-x-auto no-scrollbar"></div>
+
+            <form onsubmit="sendMessage(event)" class="p-3 bg-white dark:bg-[#0A0A0A] border-t border-slate-200 dark:border-slate-800 flex items-center gap-2">
+              <button type="button" onclick="toggleEmojiBar()" class="w-10 h-10 rounded-full hover:bg-slate-100 dark:hover:bg-[#121212] text-slate-500 flex items-center justify-center"><i class="fa-regular fa-face-smile text-lg"></i></button>
+              <label class="w-10 h-10 rounded-full hover:bg-slate-100 dark:hover:bg-[#121212] text-slate-500 flex items-center justify-center cursor-pointer" title="Send Photo">
+                <i class="fa-regular fa-image text-lg"></i>
+                <input id="chat-photo-input" type="file" accept="image/*" class="hidden" onchange="handleChatPhotoSelected(event)" />
+              </label>
+              <input id="chat-message-input" type="text" placeholder="Type a message..." class="flex-1 px-4 py-2.5 rounded-full bg-slate-100 dark:bg-[#121212] text-sm focus:outline-none focus:ring-2 focus:ring-[#0066FF]" autocomplete="off" />
+              <button type="submit" class="w-10 h-10 rounded-full bg-[#0066FF] text-white flex items-center justify-center"><i class="fa-solid fa-paper-plane text-sm"></i></button>
+            </form>
+          </div>
+        </div>
+      </section>
+
+      <!-- NOTIFICATIONS (Strictly per-account) -->
+      <section id="view-notifications" class="view-section hidden max-w-2xl mx-auto px-3 sm:px-6 py-4 sm:py-6">
+        <div class="flex items-center justify-between mb-4">
+          <h2 class="text-2xl font-bold">Notifications</h2>
+          <button onclick="markAllNotificationsRead()" class="text-xs font-semibold text-[#0066FF] hover:underline">Mark all read</button>
+        </div>
+        <div id="notifications-list" class="bg-white dark:bg-[#0A0A0A] border border-slate-200 dark:border-slate-800 rounded-2xl divide-y divide-slate-100 dark:divide-slate-800/70 overflow-hidden"></div>
+      </section>
+
+      <!-- EXPLORE -->
+      <section id="view-explore" class="view-section hidden max-w-4xl mx-auto px-3 sm:px-6 py-4 sm:py-6">
+        <h2 class="text-2xl font-bold mb-3">Explore Ruhango</h2>
+        <input id="explore-search-input" oninput="renderExplore()" type="text" placeholder="Search users or posts..." class="w-full px-4 py-3 mb-5 rounded-2xl bg-white dark:bg-[#0A0A0A] border border-slate-200 dark:border-slate-800 text-sm focus:outline-none focus:ring-2 focus:ring-[#0066FF]" />
+        <div id="explore-users" class="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-6"></div>
+        <div id="explore-grid" class="grid grid-cols-2 sm:grid-cols-3 gap-2 sm:gap-3"></div>
+      </section>
+
+      <!-- PROFILE -->
+      <section id="view-profile" class="view-section hidden max-w-3xl mx-auto px-3 sm:px-6 py-4 sm:py-6">
+        <div class="flex gap-2 mb-5 bg-slate-200/70 dark:bg-[#121212] p-1 rounded-xl w-fit">
+          <button id="profile-switch-lycee" onclick="openProfile('lycee_de_ruhango')" class="px-4 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5"><span>Lycée de Ruhango</span><i class="fa-solid fa-circle-check text-[#0066FF]"></i></button>
+          <button id="profile-switch-me" onclick="openProfile(currentUserId)" class="px-4 py-1.5 rounded-lg text-xs font-semibold">My Profile</button>
+        </div>
+        <div id="profile-content" class="bg-white dark:bg-[#0A0A0A] border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden shadow-sm"></div>
+      </section>
+    </main>
+
+    <!-- MOBILE BOTTOM NAV (with live unread message dot/badge) -->
+    <nav class="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-white/95 dark:bg-[#0A0A0A]/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 px-2 py-2 flex items-center justify-around">
+      <button data-tab="feed" onclick="switchTab('feed')" class="mobile-nav-btn p-2.5 rounded-xl"><i class="fa-solid fa-house text-lg"></i></button>
+      <button data-tab="explore" onclick="switchTab('explore')" class="mobile-nav-btn p-2.5 rounded-xl"><i class="fa-solid fa-compass text-lg"></i></button>
+      <button data-tab="messages" onclick="switchTab('messages')" class="mobile-nav-btn relative p-2.5 rounded-xl">
+        <i class="fa-solid fa-comment-dots text-lg"></i>
+        <span id="mobile-unread-badge" class="hidden absolute top-0.5 right-0.5 bg-red-500 text-white text-[9px] font-extrabold min-w-[16px] h-4 px-1 rounded-full flex items-center justify-center badge-pulse">0</span>
+      </button>
+      <button data-tab="notifications" onclick="switchTab('notifications')" class="mobile-nav-btn relative p-2.5 rounded-xl">
+        <i class="fa-solid fa-bell text-lg"></i>
+        <span id="mobile-notif-badge" class="hidden absolute top-0.5 right-0.5 bg-[#0066FF] text-white text-[9px] font-extrabold min-w-[16px] h-4 px-1 rounded-full flex items-center justify-center badge-pulse">0</span>
+      </button>
+      <button data-tab="profile" onclick="openProfile(currentUserId)" class="mobile-nav-btn p-2.5 rounded-xl"><i class="fa-solid fa-circle-user text-lg"></i></button>
+    </nav>
+  </div>
+
+  <!-- ==================== FULLSCREEN STORY VIEWER ==================== -->
+  <div id="story-modal" class="fixed inset-0 z-50 hidden bg-black/95 flex items-center justify-center p-0 sm:p-4">
+    <div id="story-card" class="relative w-full h-full sm:max-w-md sm:h-[86vh] sm:rounded-3xl overflow-hidden bg-slate-900 shadow-2xl flex flex-col"
+         onmousedown="pauseStory()" onmouseup="resumeStoryIfNotTyping()">
+      <div class="absolute top-0 inset-x-0 z-20 p-3 bg-gradient-to-b from-black/75 to-transparent">
+        <div id="story-segments" class="flex gap-1 mb-3"></div>
+        <div class="flex items-center justify-between">
+          <div class="flex items-center gap-2.5">
+            <img id="story-avatar" src="" class="w-9 h-9 rounded-full object-cover border-2 border-[#0066FF]" />
+            <div>
+              <div class="flex items-center gap-1 text-white text-sm font-semibold"><span id="story-username"></span><i id="story-verified" class="fa-solid fa-circle-check text-[#3B82F6] text-xs hidden"></i></div>
+              <div class="flex items-center gap-2 text-[11px] text-white/75"><span id="story-time"></span><span id="story-paused-badge" class="hidden px-1.5 py-0.5 rounded bg-white/20 text-[10px] font-bold">PAUSED</span></div>
+            </div>
+          </div>
+          <button onclick="closeStory()" class="w-8 h-8 rounded-full bg-black/40 text-white flex items-center justify-center"><i class="fa-solid fa-xmark"></i></button>
+        </div>
+      </div>
+
+      <button onclick="event.stopPropagation(); navigateStory(-1)" class="absolute left-2 top-1/2 -translate-y-1/2 z-20 w-9 h-9 rounded-full bg-black/40 text-white flex items-center justify-center hover:bg-black/70"><i class="fa-solid fa-chevron-left text-sm"></i></button>
+      <button onclick="event.stopPropagation(); navigateStory(1)" class="absolute right-2 top-1/2 -translate-y-1/2 z-20 w-9 h-9 rounded-full bg-black/40 text-white flex items-center justify-center hover:bg-black/70"><i class="fa-solid fa-chevron-right text-sm"></i></button>
+
+      <img id="story-image" src="" class="w-full h-full object-cover hidden" />
+      <video id="story-video" class="w-full h-full object-cover hidden" playsinline autoplay controls></video>
+
+      <div class="absolute bottom-16 inset-x-0 px-4 py-3 bg-gradient-to-t from-black/80 via-black/40 to-transparent z-10">
+        <p id="story-caption" class="text-white text-sm font-medium drop-shadow"></p>
+      </div>
+
+      <form onsubmit="replyToStory(event)" class="absolute bottom-0 inset-x-0 p-3 bg-black/65 backdrop-blur-sm flex items-center gap-2 z-20">
+        <button type="button" onclick="toggleStoryLike()" class="h-9 px-3 rounded-full bg-white/15 border border-white/25 text-white flex items-center gap-1.5 text-xs font-semibold">
+          <i id="story-like-icon" class="fa-regular fa-heart"></i><span id="story-like-count">0</span>
+        </button>
+        <input id="story-reply-input" onfocus="pauseStory(true)" onblur="resumeStoryFromInput()" type="text" placeholder="Reply to story..." class="flex-1 px-4 py-2 rounded-full bg-white/15 border border-white/25 text-white placeholder-white/70 text-sm focus:outline-none focus:border-[#3B82F6]" />
+        <button type="submit" class="w-9 h-9 rounded-full bg-[#0066FF] text-white flex items-center justify-center"><i class="fa-solid fa-paper-plane text-xs"></i></button>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== CREATE STORY MODAL ==================== -->
+  <div id="create-story-modal" class="fixed inset-0 z-50 hidden bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="w-full max-w-md bg-white dark:bg-[#0A0A0A] rounded-3xl border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden">
+      <div class="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+        <div><h3 class="font-bold text-base">Add to Your Story</h3><p class="text-[11px] text-slate-500">Expires automatically in 24 hours</p></div>
+        <button onclick="closeCreateStoryModal()" class="w-8 h-8 rounded-full hover:bg-slate-100 dark:hover:bg-[#121212] flex items-center justify-center"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+      <form onsubmit="publishNewStory(event)" class="p-5 space-y-4">
+        <label class="block w-full border-2 border-dashed border-blue-300 dark:border-blue-900 rounded-2xl p-5 text-center cursor-pointer hover:bg-blue-50/50">
+          <i class="fa-solid fa-cloud-arrow-up text-2xl text-[#0066FF] mb-2"></i>
+          <div class="text-sm font-semibold">Choose a photo or video</div>
+          <div class="text-xs text-slate-500 mt-0.5">Video max: 14 MB &amp; 1 minute (60s)</div>
+          <input id="story-file-input" type="file" accept="image/*,video/*" class="hidden" onchange="previewStoryFile(event)" />
+        </label>
+        <div id="story-file-preview-wrap" class="hidden rounded-2xl overflow-hidden max-h-56 bg-black flex items-center justify-center">
+          <img id="story-file-preview-img" src="" class="hidden w-full h-56 object-cover" />
+          <video id="story-file-preview-vid" class="hidden w-full h-56 object-cover" controls></video>
+        </div>
+        <input id="new-story-caption" type="text" placeholder="Add a caption..." class="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-[#121212] text-sm focus:outline-none focus:ring-2 focus:ring-[#0066FF]" />
+        <button type="submit" class="w-full py-3 rounded-xl bg-gradient-to-r from-[#0066FF] to-[#1D4ED8] text-white font-semibold text-sm">Publish Story</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== CREATE POST MODAL ==================== -->
+  <div id="create-post-modal" class="fixed inset-0 z-50 hidden bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="w-full max-w-md bg-white dark:bg-[#0A0A0A] rounded-3xl border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden max-h-[90vh] flex flex-col">
+      <div class="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+        <div><h3 class="font-bold text-base">Create New Post</h3><p class="text-[11px] text-slate-500">Posts stay live for 10 days</p></div>
+        <button onclick="closeCreatePostModal()" class="w-8 h-8 rounded-full hover:bg-slate-100 dark:hover:bg-[#121212] flex items-center justify-center"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+      <form onsubmit="publishNewPost(event)" class="p-5 space-y-4 overflow-y-auto">
+        <label class="block w-full border-2 border-dashed border-blue-300 dark:border-blue-900 rounded-2xl p-5 text-center cursor-pointer hover:bg-blue-50/50">
+          <i class="fa-solid fa-photo-film text-2xl text-[#0066FF] mb-1.5"></i>
+          <div class="text-sm font-semibold">Select photo(s) or a video</div>
+          <div class="text-xs text-slate-500 mt-0.5">Video max: 14 MB &amp; 1 minute (60s)</div>
+          <input id="post-files-input" type="file" accept="image/*,video/*" multiple class="hidden" onchange="handlePostFilesSelected(event)" />
+        </label>
+        <div id="post-thumbnails" class="hidden flex gap-2 overflow-x-auto pb-1"></div>
+        <textarea id="post-caption" rows="3" placeholder="Share something with Ruhango Ikirezi..." class="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-[#121212] text-sm focus:outline-none focus:ring-2 focus:ring-[#0066FF]" required></textarea>
+        <input id="post-location" type="text" value="Ruhango, Rwanda" class="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-[#121212] text-sm focus:outline-none focus:ring-2 focus:ring-[#0066FF]" />
+
+        <!-- IG-Style Local Audio / Video Sound + 20s Trim -->
+        <div class="p-3.5 rounded-2xl bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200/70 dark:border-blue-900/60 space-y-3">
+          <div class="flex items-center justify-between">
+            <span class="text-xs font-bold text-[#0066FF] dark:text-[#3B82F6] flex items-center gap-1.5"><i class="fa-solid fa-music"></i> IG Audio (20s Clip)</span>
+            <button type="button" onclick="clearPendingPostAudio()" class="text-[11px] text-red-500 font-semibold">Clear</button>
+          </div>
+          <label class="block w-full py-2.5 px-3 rounded-xl bg-white dark:bg-[#121212] border border-dashed border-blue-300 dark:border-blue-800 text-center cursor-pointer text-xs font-semibold">
+            Choose Audio (.mp3, .wav, .m4a) or Video to extract sound
+            <input id="post-audio-input" type="file" accept="audio/*,video/*" class="hidden" onchange="handlePostAudioSelected(event)" />
+          </label>
+          <div id="post-audio-status" class="text-[11px] text-slate-600 dark:text-slate-300">No audio attached.</div>
+          <div id="post-audio-trim-box" class="hidden space-y-2 pt-1">
+            <div class="flex items-center justify-between text-[11px] font-semibold">
+              <span>Start: <span id="trim-start-label">0s</span></span>
+              <span class="text-[#0066FF]">Clip: 20s max</span>
+              <span>End: <span id="trim-end-label">20s</span></span>
+            </div>
+            <input id="post-audio-start" type="range" min="0" max="120" value="0" step="1" class="w-full accent-[#0066FF]" oninput="updateAudioTrimPreview()" />
+            <div class="flex items-center gap-2">
+              <button type="button" onclick="previewTrimmedAudio()" class="px-3 py-1.5 rounded-xl bg-[#0066FF] text-white text-xs font-semibold">Preview 20s Clip</button>
+              <audio id="post-audio-preview" controls class="flex-1 h-8"></audio>
+            </div>
+          </div>
+        </div>
+
+        <!-- Optional Engagement Poll -->
+        <div class="p-3.5 rounded-2xl bg-slate-50 dark:bg-[#121212] border border-slate-200 dark:border-slate-800 space-y-2">
+          <div class="text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center gap-1.5"><i class="fa-solid fa-square-poll-vertical text-[#0066FF]"></i> Optional Quick Poll (Boost Engagement)</div>
+          <input id="post-poll-question" type="text" placeholder="Poll question (optional)..." class="w-full px-3 py-2 rounded-xl bg-white dark:bg-[#0A0A0A] text-xs border border-slate-200 dark:border-slate-800" />
+          <div class="grid grid-cols-2 gap-2">
+            <input id="post-poll-opt1" type="text" placeholder="Option 1" class="px-3 py-2 rounded-xl bg-white dark:bg-[#0A0A0A] text-xs border border-slate-200 dark:border-slate-800" />
+            <input id="post-poll-opt2" type="text" placeholder="Option 2" class="px-3 py-2 rounded-xl bg-white dark:bg-[#0A0A0A] text-xs border border-slate-200 dark:border-slate-800" />
+          </div>
+        </div>
+
+        <button type="submit" class="w-full py-3 rounded-xl bg-gradient-to-r from-[#0066FF] to-[#1D4ED8] text-white font-semibold text-sm">Publish Post</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== COMMENTS MODAL ==================== -->
+  <div id="comments-modal" class="fixed inset-0 z-50 hidden bg-black/60 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
+    <div class="w-full sm:max-w-lg bg-white dark:bg-[#0A0A0A] rounded-t-3xl sm:rounded-3xl border border-slate-200 dark:border-slate-800 shadow-2xl max-h-[82vh] flex flex-col">
+      <div class="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+        <h3 class="font-bold text-base">Comments</h3>
+        <button onclick="closeCommentsModal()" class="w-8 h-8 rounded-full hover:bg-slate-100 dark:hover:bg-[#121212] flex items-center justify-center"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+      <div id="comments-list" class="flex-1 overflow-y-auto p-5 space-y-4"></div>
+      <form onsubmit="submitComment(event)" class="p-3 border-t border-slate-200 dark:border-slate-800 flex items-center gap-2">
+        <input id="new-comment-input" type="text" placeholder="Write a comment..." class="flex-1 px-4 py-2.5 rounded-full bg-slate-100 dark:bg-[#121212] text-sm focus:outline-none focus:ring-2 focus:ring-[#0066FF]" required />
+        <button type="submit" class="px-4 py-2.5 rounded-full bg-[#0066FF] text-white text-sm font-semibold">Post</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== EDIT PROFILE & SECURITY MODAL ==================== -->
+  <div id="edit-profile-modal" class="fixed inset-0 z-50 hidden bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="w-full max-w-md bg-white dark:bg-[#0A0A0A] rounded-3xl border border-slate-200 dark:border-slate-800 shadow-2xl overflow-hidden max-h-[90vh] flex flex-col">
+      <div class="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+        <h3 class="font-bold text-base">Edit Profile &amp; Security</h3>
+        <button onclick="closeEditProfileModal()" class="w-8 h-8 rounded-full hover:bg-slate-100 dark:hover:bg-[#121212] flex items-center justify-center"><i class="fa-solid fa-xmark"></i></button>
+      </div>
+      <div class="p-5 space-y-4 overflow-y-auto">
+        <form onsubmit="saveProfileChanges(event)" class="space-y-3">
+          <div class="flex items-center gap-3">
+            <img id="edit-avatar-preview" src="" class="w-14 h-14 rounded-full object-cover border-2 border-[#0066FF]" />
+            <label class="px-3 py-1.5 rounded-xl bg-blue-50 dark:bg-blue-950/60 text-[#0066FF] text-xs font-semibold cursor-pointer">Change Photo<input type="file" accept="image/*" class="hidden" onchange="handleAvatarFileChange(event)" /></label>
+          </div>
+          <input id="edit-name" type="text" placeholder="Full Name" class="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-[#121212] text-sm" required />
+          <input id="edit-username" type="text" placeholder="Username" class="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-[#121212] text-sm" required />
+          <textarea id="edit-bio" rows="2" placeholder="Your bio..." class="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-[#121212] text-sm"></textarea>
+          <button type="submit" class="w-full py-2.5 rounded-xl bg-[#0066FF] text-white font-semibold text-sm">Save Profile</button>
+        </form>
+        <div class="pt-4 border-t border-slate-200 dark:border-slate-800">
+          <h4 class="text-xs font-bold uppercase text-slate-500 mb-2.5">Change Password</h4>
+          <form onsubmit="handleChangePassword(event)" class="space-y-2.5">
+            <input id="cp-current" type="password" placeholder="Current password" class="w-full px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-[#121212] text-sm" required />
+            <input id="cp-new" type="password" placeholder="New password (min 4 chars)" class="w-full px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-[#121212] text-sm" required />
+            <button type="submit" class="w-full py-2 rounded-xl bg-slate-900 dark:bg-slate-800 text-white text-xs font-semibold">Update Password</button>
+          </form>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- LIGHTBOX -->
+  <div id="lightbox-modal" onclick="closeLightbox()" class="fixed inset-0 z-[110] hidden bg-black/95 flex items-center justify-center p-4">
+    <img id="lightbox-img" src="" class="max-w-full max-h-[90vh] rounded-2xl object-contain" />
+    <button onclick="closeLightbox()" class="absolute top-5 right-5 w-10 h-10 rounded-full bg-white/15 text-white flex items-center justify-center"><i class="fa-solid fa-xmark"></i></button>
+  </div>
+
+  <script>
+    // =========================================================================
+    // 1. STORAGE ADAPTER (Local Storage for Testing -> Swap to Cloud Later)
+    // =========================================================================
+    const STORAGE_MODE = 'local'; // 'local' | 'firebase' (ready for future migration)
+    const LOCAL_DB_KEY = 'ruhango_ikirezi_local_v7';
+    const TEN_DAYS_MS = 10 * 24 * 60 * 60 * 1000;
+    const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+    const MAX_VIDEO_BYTES = 14 * 1024 * 1024; // 14 MB
+    const MAX_VIDEO_SECONDS = 60; // 1 minute
+
+    const initialState = {
+      theme: 'light',
+      currentUserId: null,
+      accounts: [
+        { userId: 'lycee_de_ruhango', email: '11', password: '12345', provider: 'password' }
+      ],
+      users: {
+        lycee_de_ruhango: {
+          id: 'lycee_de_ruhango',
+          name: 'Lycée de Ruhango',
+          username: 'lycee_de_ruhango',
+          verified: true,
+          avatar: 'https://placehold.co/200x200/0066FF/FFFFFF?text=RL',
+          bio: 'Official verified account of Lycée de Ruhango. Excellence, Discipline & Innovation.',
+          followers: 1,
+          following: 0,
+          isFollowing: false,
+          lastActive: Date.now()
+        }
+      },
+      stories: [],
+      posts: [],
+      // Strictly per-account mailboxes:
+      // mailboxes[ownerUserId] = { chats: { [peerUserId]: { unread: number, messages: [] } }, notifications: [] }
+      mailboxes: {
+        lycee_de_ruhango: { chats: {}, notifications: [] }
+      }
+    };
+
+    let state = loadLocalDB();
+    let currentUserId = state.currentUserId;
+    let activeTab = 'feed';
+    let activeChatPeerId = null;
+    let activeCommentPostId = null;
+    let activeStoryIndex = -1;
+    let storyTimer = null;
+    let storyTypingPaused = false;
+    let currentProfileId = 'lycee_de_ruhango';
+    let authMode = 'login';
+    let pendingPostMedia = [];
+    let pendingStoryMedia = null;
+    let pendingChatPhoto = null;
+    let replyingToMsg = null;
+    let carouselIndexes = {};
+    let touchStartX = 0;
+    const quickEmojis = ['😊', '😂', '❤️', '🔥', '👏', '🇷🇼', '📚', '⚽', '🚀', '💙', '👍', '✨'];
+
+    function loadLocalDB() {
+      try {
+        const raw = localStorage.getItem(LOCAL_DB_KEY);
+        if (!raw) return structuredClone(initialState);
+        const parsed = JSON.parse(raw);
+        return {
+          ...structuredClone(initialState),
+          ...parsed,
+          users: { ...initialState.users, ...(parsed.users || {}) },
+          mailboxes: parsed.mailboxes || {}
+        };
+      } catch (e) { return structuredClone(initialState); }
+    }
+
+    function saveLocalDB() {
+      pruneExpiredContent();
+      try {
+        state.currentUserId = currentUserId;
+        localStorage.setItem(LOCAL_DB_KEY, JSON.stringify(state));
+      } catch (e) {
+        showToast('Local storage full — older media may not save.');
+      }
+    }
+
+    function ensureMailbox(userId) {
+      if (!userId) return { chats: {}, notifications: [] };
+      if (!state.mailboxes[userId]) {
+        state.mailboxes[userId] = { chats: {}, notifications: [] };
+      }
+      if (!state.mailboxes[userId].chats) state.mailboxes[userId].chats = {};
+      if (!state.mailboxes[userId].notifications) state.mailboxes[userId].notifications = [];
+      return state.mailboxes[userId];
+    }
+
+    function pruneExpiredContent() {
+      const now = Date.now();
+      state.posts = (state.posts || []).filter(p => !p.createdAt || (now - p.createdAt) < TEN_DAYS_MS);
+      state.stories = (state.stories || []).filter(s => !s.createdAt || (now - s.createdAt) < ONE_DAY_MS);
+    }
+
+    function timeAgo(ts) {
+      const diff = Math.max(0, Date.now() - (ts || Date.now()));
+      const m = Math.floor(diff / 60000);
+      if (m < 1) return 'Just now';
+      if (m < 60) return `${m}m ago`;
+      const h = Math.floor(m / 60);
+      if (h < 24) return `${h}h ago`;
+      return `${Math.floor(h / 24)}d ago`;
+    }
+
+    function daysLeftLabel(createdAt) {
+      const leftMs = TEN_DAYS_MS - (Date.now() - (createdAt || Date.now()));
+      const days = Math.max(1, Math.ceil(leftMs / 86400000));
+      return `${days}d left`;
+    }
+
+    function validateAndReadVideo(file) {
+      return new Promise((resolve, reject) => {
+        if (file.size > MAX_VIDEO_BYTES) return reject('Video exceeds the 14 MB limit.');
+        const url = URL.createObjectURL(file);
+        const vid = document.createElement('video');
+        vid.preload = 'metadata';
+        vid.onloadedmetadata = () => {
+          URL.revokeObjectURL(url);
+          if (vid.duration > MAX_VIDEO_SECONDS) return reject('Video must be 1 minute (60 seconds) or shorter.');
+          const reader = new FileReader();
+          reader.onload = (ev) => resolve(ev.target.result);
+          reader.onerror = () => reject('Could not read video file.');
+          reader.readAsDataURL(file);
+        };
+        vid.onerror = () => { URL.revokeObjectURL(url); reject('Invalid video file.'); };
+        vid.src = url;
+      });
+    }
+
+    function compressImage(file, maxWidth = 900, quality = 0.72) {
+      return new Promise((resolve) => {
+        const reader = new FileReader();
+        reader.onload = (ev) => {
+          const img = new Image();
+          img.onload = () => {
+            const canvas = document.createElement('canvas');
+            const scale = Math.min(1, maxWidth / img.width);
+            canvas.width = Math.round(img.width * scale);
+            canvas.height = Math.round(img.height * scale);
+            canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+            resolve(canvas.toDataURL('image/jpeg', quality));
+          };
+          img.onerror = () => resolve(ev.target.result);
+          img.src = ev.target.result;
+        };
+        reader.readAsDataURL(file);
+      });
+    }
+
+    function showToast(msg) {
+      const el = document.createElement('div');
+      el.className = 'bg-slate-900 dark:bg-[#0066FF] text-white text-xs font-semibold px-4 py-2.5 rounded-xl shadow-xl pointer-events-auto';
+      el.textContent = msg;
+      document.getElementById('toast-container').appendChild(el);
+      setTimeout(() => el.remove(), 2800);
+    }
+
+    function verifiedBadge(v) { return v ? `<i class="fa-solid fa-circle-check text-[#0066FF] text-[13px]"></i>` : ''; }
+    function isUserOnline(u) { return u && (Date.now() - (u.lastActive || 0)) < 180000; }
+    function getLastSeenText(u) { return isUserOnline(u) ? 'Online' : 'Last seen ' + timeAgo(u?.lastActive); }
+    function openLightbox(src) { document.getElementById('lightbox-img').src = src; document.getElementById('lightbox-modal').classList.remove('hidden'); }
+    function closeLightbox() { document.getElementById('lightbox-modal').classList.add('hidden'); }
+
+    function applyTheme(t) {
+      const d = t === 'dark';
+      document.documentElement.classList.toggle('dark', d);
+      const id = document.getElementById('theme-icon-desktop');
+      const ld = document.getElementById('theme-label-desktop');
+      const im = document.getElementById('theme-icon-mobile');
+      if (id) id.className = d ? 'fa-solid fa-sun text-yellow-400' : 'fa-solid fa-moon text-[#0066FF]';
+      if (ld) ld.textContent = d ? 'Light Mode' : 'Dark Mode';
+      if (im) im.className = d ? 'fa-solid fa-sun text-yellow-400 text-sm' : 'fa-solid fa-moon text-[#0066FF] text-sm';
+    }
+    function toggleTheme() { state.theme = state.theme === 'dark' ? 'light' : 'dark'; applyTheme(state.theme); saveLocalDB(); }
+
+    // =========================================================================
+    // 2. NOTIFICATIONS & BADGES (App/Web Badge Rule + Per-Account)
+    // =========================================================================
+    function addNotification(targetUserId, type, actorId, text, refId = null) {
+      if (!targetUserId || targetUserId === actorId) return;
+      const box = ensureMailbox(targetUserId);
+      box.notifications.unshift({
+        id: 'n' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+        type, // 'message' | 'like' | 'comment' | 'follow' | 'story_reply'
+        actorId,
+        text,
+        refId,
+        createdAt: Date.now(),
+        read: false
+      });
+      saveLocalDB();
+      updateAllBadges();
+    }
+
+    function updateAllBadges() {
+      if (!currentUserId) return;
+      const box = ensureMailbox(currentUserId);
+      const unreadMsg = Object.values(box.chats).reduce((sum, ch) => sum + (ch.unread || 0), 0);
+      const unreadNotif = box.notifications.filter(n => !n.read).length;
+
+      ['sidebar-unread-badge', 'mobile-unread-badge'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) {
+          el.textContent = unreadMsg > 99 ? '99+' : unreadMsg;
+          el.classList.toggle('hidden', unreadMsg <= 0);
+        }
+      });
+
+      ['sidebar-notif-badge', 'header-notif-badge', 'mobile-notif-badge'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) {
+          el.textContent = unreadNotif > 99 ? '99+' : unreadNotif;
+          el.classList.toggle('hidden', unreadNotif <= 0);
+        }
+      });
+
+      // Browser tab title badge (standard Web/App unread rule)
+      const totalAlerts = unreadMsg + unreadNotif;
+      document.title = totalAlerts > 0
+        ? `(${totalAlerts}) Ruhango Ikirezi v7 — Social & Messaging`
+        : 'Ruhango Ikirezi v7 — Social & Messaging';
+    }
+
+    function renderNotifications() {
+      const box = ensureMailbox(currentUserId);
+      const list = document.getElementById('notifications-list');
+      if (!box.notifications.length) {
+        list.innerHTML = `<div class="p-8 text-center text-xs text-slate-400">No notifications yet for this account.</div>`;
+        return;
+      }
+      const iconMap = {
+        message: 'fa-comment-dots text-[#0066FF]',
+        story_reply: 'fa-reply text-sky-500',
+        like: 'fa-heart text-red-500',
+        comment: 'fa-comment text-emerald-500',
+        follow: 'fa-user-plus text-indigo-500'
+      };
+      list.innerHTML = box.notifications.map(n => {
+        const actor = state.users[n.actorId] || { name: 'Member', avatar: 'https://placehold.co/100x100/0066FF/FFFFFF?text=U' };
+        return `
+          <button onclick="openNotificationTarget('${n.id}')" class="w-full px-4 py-3.5 flex items-center gap-3 text-left ${n.read ? '' : 'bg-blue-50/70 dark:bg-blue-950/30'} hover:bg-slate-50 dark:hover:bg-[#121212]">
+            <div class="relative flex-shrink-0">
+              <img src="${actor.avatar}" class="w-11 h-11 rounded-full object-cover" />
+              <span class="absolute -bottom-1 -right-1 w-5 h-5 rounded-full bg-white dark:bg-[#0A0A0A] flex items-center justify-center shadow"><i class="fa-solid ${iconMap[n.type] || 'fa-bell text-[#0066FF]'} text-[10px]"></i></span>
+            </div>
+            <div class="min-w-0 flex-1">
+              <p class="text-sm"><span class="font-bold">${actor.name}</span> ${n.text}</p>
+              <div class="text-[11px] text-slate-400">${timeAgo(n.createdAt)}</div>
+            </div>
+            ${!n.read ? '<span class="w-2.5 h-2.5 rounded-full bg-[#0066FF] flex-shrink-0"></span>' : ''}
+          </button>`;
+      }).join('');
+    }
+
+    function openNotificationTarget(notifId) {
+      const box = ensureMailbox(currentUserId);
+      const n = box.notifications.find(x => x.id === notifId);
+      if (!n) return;
+      n.read = true;
+      saveLocalDB();
+      updateAllBadges();
+      renderNotifications();
+      if (n.type === 'message' || n.type === 'story_reply') {
+        switchTab('messages');
+        selectChat(n.actorId);
+      } else if (n.type === 'follow') {
+        openProfile(n.actorId);
+      } else {
+        switchTab('feed');
+      }
+    }
+
+    function markAllNotificationsRead() {
+      const box = ensureMailbox(currentUserId);
+      box.notifications.forEach(n => n.read = true);
+      saveLocalDB();
+      updateAllBadges();
+      renderNotifications();
+    }
+
+    // =========================================================================
+    // 3. AUTHENTICATION & GOOGLE SIGN-IN (Local Testing Mode)
+    // =========================================================================
+    function setAuthMode(m) {
+      authMode = m;
+      const s = m === 'signup';
+      document.getElementById('signup-fields').classList.toggle('hidden', !s);
+      document.getElementById('auth-submit-btn').textContent = s ? 'Create Account' : 'Sign In';
+      document.getElementById('auth-tab-login').className = `py-2 rounded-lg text-xs font-bold ${!s ? 'bg-white dark:bg-[#0A0A0A] text-[#0066FF] shadow-sm' : 'text-slate-500'}`;
+      document.getElementById('auth-tab-signup').className = `py-2 rounded-lg text-xs font-bold ${s ? 'bg-white dark:bg-[#0A0A0A] text-[#0066FF] shadow-sm' : 'text-slate-500'}`;
+      document.getElementById('auth-error').classList.add('hidden');
+    }
+
+    function enterApp(uid) {
+      currentUserId = uid;
+      activeChatPeerId = null;
+      ensureMailbox(uid);
+      if (state.users[uid]) state.users[uid].lastActive = Date.now();
+      pruneExpiredContent();
+      saveLocalDB();
+      document.getElementById('auth-screen').classList.add('hidden');
+      document.getElementById('app-shell').classList.remove('hidden');
+      const u = state.users[uid];
+      document.getElementById('sidebar-user-avatar').src = u.avatar;
+      document.getElementById('sidebar-user-name').textContent = u.name;
+      document.getElementById('sidebar-user-handle').textContent = '@' + u.username;
+      updateAllBadges();
+      switchTab('feed');
+    }
+
+    function handleAuthSubmit(e) {
+      e.preventDefault();
+      const email = document.getElementById('auth-email').value.trim().toLowerCase();
+      const password = document.getElementById('auth-password').value.trim();
+      const err = document.getElementById('auth-error');
+      err.classList.add('hidden');
+
+      if (authMode === 'login') {
+        if (email === '11' && password === '12345') {
+          showToast('Signed in as Verified Lycée de Ruhango');
+          return enterApp('lycee_de_ruhango');
+        }
+        const acc = state.accounts.find(a => a.email.toLowerCase() === email && a.password === password);
+        if (acc && state.users[acc.userId]) return enterApp(acc.userId);
+        err.textContent = 'Invalid email/username or password.';
+        err.classList.remove('hidden');
+      } else {
+        const name = document.getElementById('auth-fullname').value.trim() || email.split('@')[0];
+        const username = (document.getElementById('auth-username').value.trim() || email.split('@')[0]).replace(/[^a-zA-Z0-9_]/g, '').toLowerCase();
+        if (password.length < 4) { err.textContent = 'Password must be at least 4 characters.'; return err.classList.remove('hidden'); }
+        if (state.accounts.find(a => a.email.toLowerCase() === email)) { err.textContent = 'Account already exists.'; return err.classList.remove('hidden'); }
+        const uid = 'u_' + Date.now();
+        state.users[uid] = {
+          id: uid,
+          name,
+          username: username || 'member',
+          verified: false,
+          avatar: `https://placehold.co/200x200/0066FF/FFFFFF?text=${encodeURIComponent(name.charAt(0).toUpperCase())}`,
+          bio: 'Member on Ruhango Ikirezi',
+          followers: 0,
+          following: 0,
+          isFollowing: false,
+          lastActive: Date.now()
+        };
+        ensureMailbox(uid);
+        state.accounts.push({ userId: uid, email, password, provider: 'password' });
+        showToast('Account created (Local Testing)!');
+        enterApp(uid);
+      }
+    }
+
+    function handleGoogleSignIn() {
+      // Local testing Google account flow (swappable to Firebase GoogleAuthProvider when moving to cloud)
+      const existing = state.accounts.find(a => a.provider === 'google_local');
+      if (existing && state.users[existing.userId]) {
+        showToast('Signed in with Google (Local Test)');
+        return enterApp(existing.userId);
+      }
+      const uid = 'g_' + Date.now();
+      state.users[uid] = {
+        id: uid,
+        name: 'Google Tester',
+        username: 'google_tester',
+        verified: false,
+        avatar: 'https://placehold.co/200x200/0066FF/FFFFFF?text=G',
+        bio: 'Google account (Local Testing Mode)',
+        followers: 0,
+        following: 0,
+        isFollowing: false,
+        lastActive: Date.now()
+      };
+      ensureMailbox(uid);
+      state.accounts.push({ userId: uid, email: 'google_tester@local.test', password: '', provider: 'google_local' });
+      showToast('Connected with Google (Local Test)');
+      enterApp(uid);
+    }
+
+    function logout() {
+      currentUserId = null;
+      activeChatPeerId = null;
+      document.title = 'Ruhango Ikirezi v7 — Social & Messaging';
+      saveLocalDB();
+      document.getElementById('app-shell').classList.add('hidden');
+      document.getElementById('auth-screen').classList.remove('hidden');
+    }
+
+    function openForgotModal() { document.getElementById('forgot-modal').classList.remove('hidden'); }
+    function closeForgotModal() { document.getElementById('forgot-modal').classList.add('hidden'); }
+    function handleForgotPassword(e) {
+      e.preventDefault();
+      const email = document.getElementById('forgot-email').value.trim().toLowerCase();
+      const newPw = document.getElementById('forgot-new-password').value.trim();
+      const acc = state.accounts.find(a => a.email.toLowerCase() === email);
+      if (acc && newPw.length >= 4) { acc.password = newPw; saveLocalDB(); showToast('Password updated!'); closeForgotModal(); }
+      else showToast('Account not found or password too short.');
+    }
+
+    // =========================================================================
+    // 4. NAVIGATION
+    // =========================================================================
+    function switchTab(tab) {
+      activeTab = tab;
+      document.querySelectorAll('.view-section').forEach(s => s.classList.add('hidden'));
+      document.getElementById(`view-${tab}`).classList.remove('hidden');
+      document.querySelectorAll('.nav-btn').forEach(btn => {
+        const a = btn.dataset.tab === tab;
+        btn.className = `nav-btn w-full flex items-center justify-between px-3.5 py-3 rounded-xl font-medium text-sm ${a ? 'bg-blue-50 dark:bg-blue-950/60 text-[#0066FF] font-semibold' : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#121212]'}`;
+      });
+      document.querySelectorAll('.mobile-nav-btn').forEach(btn => {
+        const a = btn.dataset.tab === tab;
+        btn.className = `mobile-nav-btn relative p-2.5 rounded-xl ${a ? 'text-[#0066FF]' : 'text-slate-500'}`;
+      });
+      updateAllBadges();
+      if (tab === 'feed') { pruneExpiredContent(); renderStories(); renderFeed(); }
+      if (tab === 'messages') { renderChatList(); renderActiveChat(); }
+      if (tab === 'notifications') { renderNotifications(); }
+      if (tab === 'explore') { renderExplore(); }
+      if (tab === 'profile') { renderProfile(); }
+    }
+
+    // =========================================================================
+    // 5. STORIES (24h expiry, Slide Prev/Next + Swipe, Video <= 14MB/60s)
+    // =========================================================================
+    function renderStories() {
+      const bar = document.getElementById('stories-bar');
+      const addBtn = `
+        <button onclick="openCreateStoryModal()" class="flex flex-col items-center gap-1.5 flex-shrink-0 w-16">
+          <div class="w-14 h-14 rounded-full border-2 border-dashed border-[#0066FF] flex items-center justify-center bg-blue-50 dark:bg-blue-950/40 text-[#0066FF]"><i class="fa-solid fa-plus text-lg"></i></div>
+          <span class="text-[11px] font-semibold text-[#0066FF]">Add Story</span>
+        </button>`;
+      const items = state.stories.map((st, idx) => {
+        const u = state.users[st.userId] || state.users.lycee_de_ruhango;
+        return `
+          <button onclick="openStoryAt(${idx})" class="flex flex-col items-center gap-1.5 flex-shrink-0 w-16">
+            <div class="relative p-[2.5px] rounded-full ${st.seen ? 'story-ring-seen' : (u.verified ? 'story-ring-verified' : 'story-ring')}">
+              <div class="p-[2px] rounded-full bg-white dark:bg-[#0A0A0A]">
+                <img src="${u.avatar}" class="w-12 h-12 rounded-full object-cover" />
+              </div>
+              ${st.mediaType === 'video' ? '<span class="absolute -bottom-0.5 -right-0.5 w-4 h-4 rounded-full bg-[#0066FF] text-white text-[8px] flex items-center justify-center"><i class="fa-solid fa-play"></i></span>' : ''}
+            </div>
+            <span class="text-[11px] font-medium truncate max-w-full">${u.name.split(' ')[0]}</span>
+          </button>`;
+      }).join('');
+      bar.innerHTML = addBtn + (items || '<div class="flex items-center text-xs text-slate-400 pl-2">No active stories yet. Add one!</div>');
+    }
+
+    function openStoryAt(index) {
+      if (index < 0 || index >= state.stories.length) return closeStory();
+      activeStoryIndex = index;
+      const st = state.stories[index];
+      st.seen = true;
+      storyTypingPaused = false;
+      const u = state.users[st.userId] || state.users.lycee_de_ruhango;
+
+      document.getElementById('story-segments').innerHTML = state.stories.map((_, i) => `
+        <div class="flex-1 h-1 bg-white/30 rounded-full overflow-hidden">
+          <div id="seg-${i}" class="h-full bg-white ${i < index ? 'w-full' : 'w-0'} ${i === index ? 'story-progress-active' : ''}"></div>
+        </div>
+      `).join('');
+
+      document.getElementById('story-avatar').src = u.avatar;
+      document.getElementById('story-username').textContent = u.name;
+      document.getElementById('story-verified').classList.toggle('hidden', !u.verified);
+      document.getElementById('story-time').textContent = timeAgo(st.createdAt);
+      document.getElementById('story-caption').textContent = st.caption || '';
+      document.getElementById('story-paused-badge').classList.add('hidden');
+      document.getElementById('story-like-count').textContent = st.likes || 0;
+      document.getElementById('story-like-icon').className = st.liked ? 'fa-solid fa-heart text-red-500' : 'fa-regular fa-heart';
+
+      const imgEl = document.getElementById('story-image');
+      const vidEl = document.getElementById('story-video');
+      if (st.mediaType === 'video') {
+        imgEl.classList.add('hidden');
+        vidEl.classList.remove('hidden');
+        vidEl.src = st.src;
+        vidEl.play().catch(() => {});
+        clearTimeout(storyTimer);
+        vidEl.onended = () => navigateStory(1);
+      } else {
+        vidEl.pause();
+        vidEl.classList.add('hidden');
+        imgEl.classList.remove('hidden');
+        imgEl.src = st.src;
+        clearTimeout(storyTimer);
+        storyTimer = setTimeout(() => navigateStory(1), 6000);
+      }
+
+      document.getElementById('story-modal').classList.remove('hidden');
+      saveLocalDB();
+      renderStories();
+    }
+
+    function navigateStory(delta) {
+      const next = activeStoryIndex + delta;
+      if (next >= 0 && next < state.stories.length) openStoryAt(next);
+      else closeStory();
+    }
+
+    function pauseStory(fromTyping = false) {
+      if (fromTyping) storyTypingPaused = true;
+      clearTimeout(storyTimer);
+      const seg = document.getElementById(`seg-${activeStoryIndex}`);
+      if (seg) seg.classList.add('story-progress-paused');
+      document.getElementById('story-paused-badge').classList.remove('hidden');
+      const vid = document.getElementById('story-video');
+      if (!vid.classList.contains('hidden')) vid.pause();
+    }
+
+    function resumeStoryIfNotTyping() {
+      if (storyTypingPaused) return;
+      const seg = document.getElementById(`seg-${activeStoryIndex}`);
+      if (seg) seg.classList.remove('story-progress-paused');
+      document.getElementById('story-paused-badge').classList.add('hidden');
+      const vid = document.getElementById('story-video');
+      if (!vid.classList.contains('hidden')) vid.play().catch(() => {});
+      else { clearTimeout(storyTimer); storyTimer = setTimeout(() => navigateStory(1), 4000); }
+    }
+
+    function resumeStoryFromInput() { storyTypingPaused = false; resumeStoryIfNotTyping(); }
+    function closeStory() { clearTimeout(storyTimer); document.getElementById('story-video').pause(); document.getElementById('story-modal').classList.add('hidden'); }
+
+    const storyCard = document.getElementById('story-card');
+    storyCard.addEventListener('touchstart', (e) => { touchStartX = e.changedTouches[0].screenX; pauseStory(); }, { passive: true });
+    storyCard.addEventListener('touchend', (e) => {
+      const diff = e.changedTouches[0].screenX - touchStartX;
+      if (diff < -50) navigateStory(1);
+      else if (diff > 50) navigateStory(-1);
+      else resumeStoryIfNotTyping();
+    }, { passive: true });
+
+    function toggleStoryLike() {
+      const st = state.stories[activeStoryIndex];
+      if (!st) return;
+      st.liked = !st.liked;
+      st.likes = (st.likes || 0) + (st.liked ? 1 : -1);
+      document.getElementById('story-like-count').textContent = st.likes;
+      document.getElementById('story-like-icon').className = st.liked ? 'fa-solid fa-heart text-red-500' : 'fa-regular fa-heart';
+      if (st.liked) addNotification(st.userId, 'like', currentUserId, 'liked your story.', st.id);
+      saveLocalDB();
+    }
+
+    function replyToStory(e) {
+      e.preventDefault();
+      const input = document.getElementById('story-reply-input');
+      const text = input.value.trim();
+      const st = state.stories[activeStoryIndex];
+      if (!text || !st) return;
+      deliverAccountMessage(currentUserId, st.userId, 'Story reply: ' + text, null, null, true);
+      input.value = '';
+      closeStory();
+      showToast('Story reply sent!');
+    }
+
+    function openCreateStoryModal() {
+      pendingStoryMedia = null;
+      document.getElementById('story-file-preview-wrap').classList.add('hidden');
+      document.getElementById('story-file-preview-img').classList.add('hidden');
+      document.getElementById('story-file-preview-vid').classList.add('hidden');
+      document.getElementById('new-story-caption').value = '';
+      document.getElementById('create-story-modal').classList.remove('hidden');
+    }
+    function closeCreateStoryModal() { document.getElementById('create-story-modal').classList.add('hidden'); }
+
+    async function previewStoryFile(e) {
+      const file = e.target.files[0]; if (!file) return;
+      const wrap = document.getElementById('story-file-preview-wrap');
+      const img = document.getElementById('story-file-preview-img');
+      const vid = document.getElementById('story-file-preview-vid');
+      img.classList.add('hidden'); vid.classList.add('hidden');
+      if (file.type.startsWith('video/')) {
+        try {
+          const src = await validateAndReadVideo(file);
+          pendingStoryMedia = { type: 'video', src };
+          vid.src = src; vid.classList.remove('hidden'); wrap.classList.remove('hidden');
+        } catch (err) { showToast(err); e.target.value = ''; }
+      } else {
+        const src = await compressImage(file, 900, 0.72);
+        pendingStoryMedia = { type: 'image', src };
+        img.src = src; img.classList.remove('hidden'); wrap.classList.remove('hidden');
+      }
+    }
+
+    function publishNewStory(e) {
+      e.preventDefault();
+      if (!pendingStoryMedia) return showToast('Choose a photo or video first.');
+      state.stories.unshift({
+        id: 's' + Date.now(), userId: currentUserId, mediaType: pendingStoryMedia.type, src: pendingStoryMedia.src,
+        caption: document.getElementById('new-story-caption').value.trim(), createdAt: Date.now(), seen: false, likes: 0, liked: false
+      });
+      saveLocalDB(); closeCreateStoryModal(); renderStories();
+      showToast('Story published! Expires in 24 hours.');
+    }
+
+    // =========================================================================
+    // 6. POSTS (10-day expiry, Video <= 14MB/60s)
+    // =========================================================================
+    function renderFeed() {
+      const container = document.getElementById('feed-posts');
+      if (!state.posts.length) {
+        container.innerHTML = `<div class="bg-white dark:bg-[#0A0A0A] border border-slate-200 dark:border-slate-800 rounded-2xl p-10 text-center">
+          <i class="fa-solid fa-camera text-3xl text-[#0066FF] mb-2"></i>
+          <h3 class="font-bold text-base">No posts yet</h3>
+          <p class="text-xs text-slate-500 mt-1 mb-4">Share a photo or short video (max 14 MB, 1 min). Posts stay live for 10 days.</p>
+          <button onclick="openCreatePostModal()" class="px-5 py-2.5 rounded-xl bg-[#0066FF] text-white text-xs font-semibold">Create First Post</button>
+        </div>`;
+        return;
+      }
+      container.innerHTML = state.posts.map(post => {
+        const u = state.users[post.userId] || state.users.lycee_de_ruhango;
+        const items = post.media || [];
+        const idx = Math.max(0, Math.min(carouselIndexes[post.id] || 0, items.length - 1));
+        const cur = items[idx] || { type: 'image', src: '' };
+        const mediaHtml = cur.type === 'video'
+          ? `<video src="${cur.src}" controls class="w-full max-h-[520px] bg-black"></video>`
+          : `<img src="${cur.src}" class="w-full max-h-[520px] object-cover" />`;
+        return `
+          <article class="bg-white dark:bg-[#0A0A0A] border border-slate-200 dark:border-slate-800/80 rounded-2xl overflow-hidden shadow-sm">
+            <div class="px-4 py-3 flex items-center justify-between">
+              <button onclick="openProfile('${u.id}')" class="flex items-center gap-3 text-left">
+                <img src="${u.avatar}" class="w-10 h-10 rounded-full object-cover border border-slate-200" />
+                <div>
+                  <div class="font-bold text-sm flex items-center gap-1">${u.name} ${verifiedBadge(u.verified)}</div>
+                  <div class="text-[11px] text-slate-500">${post.location} • ${daysLeftLabel(post.createdAt)}</div>
+                </div>
+              </button>
+              ${u.id !== currentUserId ? `<button onclick="openChatFromProfile('${u.id}')" class="px-3 py-1.5 rounded-full text-xs font-semibold bg-blue-50 dark:bg-blue-950/60 text-[#0066FF]">Message</button>` : ''}
+            </div>
+            <div class="relative bg-slate-100 dark:bg-[#121212]" ondblclick="toggleLike('${post.id}')">
+              ${mediaHtml}
+              ${items.length > 1 ? `
+                <span class="absolute top-3 right-3 bg-black/65 text-white text-[11px] font-bold px-2.5 py-1 rounded-full">${idx + 1}/${items.length}</span>
+                ${idx > 0 ? `<button onclick="event.stopPropagation(); carouselIndexes['${post.id}']=${idx-1}; renderFeed()" class="absolute left-3 top-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-black/55 text-white"><i class="fa-solid fa-chevron-left text-xs"></i></button>` : ''}
+                ${idx < items.length - 1 ? `<button onclick="event.stopPropagation(); carouselIndexes['${post.id}']=${idx+1}; renderFeed()" class="absolute right-3 top-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-black/55 text-white"><i class="fa-solid fa-chevron-right text-xs"></i></button>` : ''}
+              ` : ''}
+            </div>
+            <div class="px-4 pt-3 pb-2 flex items-center justify-between">
+              <div class="flex items-center gap-4">
+                <button onclick="toggleLike('${post.id}')" class="text-xl ${post.liked ? 'text-red-500' : ''}"><i class="${post.liked ? 'fa-solid' : 'fa-regular'} fa-heart"></i></button>
+                <button onclick="openCommentsModal('${post.id}')" class="text-xl"><i class="fa-regular fa-comment"></i></button>
+              </div>
+              <button onclick="toggleBookmark('${post.id}')" class="text-xl ${post.bookmarked ? 'text-[#0066FF]' : ''}"><i class="${post.bookmarked ? 'fa-solid' : 'fa-regular'} fa-bookmark"></i></button>
+            </div>
+            <div class="px-4 pb-4 space-y-1">
+              <div class="text-sm font-bold">${post.likes || 0} likes</div>
+              <p class="text-sm"><span class="font-bold mr-1">${u.username}</span>${post.caption}</p>
+              <button onclick="openCommentsModal('${post.id}')" class="text-xs text-slate-500">View all ${(post.comments||[]).length} comments</button>
+              <div class="text-[10px] text-slate-400 uppercase">${timeAgo(post.createdAt)}</div>
+            </div>
+          </article>`;
+      }).join('');
+    }
+
+    function toggleLike(id) {
+      const p = state.posts.find(x => x.id === id); if (!p) return;
+      p.liked = !p.liked;
+      p.likes = (p.likes || 0) + (p.liked ? 1 : -1);
+      if (p.liked) addNotification(p.userId, 'like', currentUserId, 'liked your post.', p.id);
+      saveLocalDB(); renderFeed();
+    }
+    function toggleBookmark(id) { const p = state.posts.find(x => x.id === id); if (!p) return; p.bookmarked = !p.bookmarked; saveLocalDB(); renderFeed(); }
+    function openCommentsModal(id) { activeCommentPostId = id; renderComments(); document.getElementById('comments-modal').classList.remove('hidden'); }
+    function closeCommentsModal() { document.getElementById('comments-modal').classList.add('hidden'); }
+    function renderComments() {
+      const p = state.posts.find(x => x.id === activeCommentPostId);
+      document.getElementById('comments-list').innerHTML = (p?.comments || []).map(c => `<div class="bg-slate-50 dark:bg-[#121212] rounded-2xl px-3.5 py-2 text-sm"><div class="font-bold text-xs">${c.user}</div><p>${c.text}</p></div>`).join('') || '<div class="text-xs text-slate-400">No comments yet.</div>';
+    }
+    function submitComment(e) {
+      e.preventDefault();
+      const input = document.getElementById('new-comment-input');
+      const text = input.value.trim();
+      const p = state.posts.find(x => x.id === activeCommentPostId);
+      if (!text || !p) return;
+      p.comments.push({ user: state.users[currentUserId].name, text });
+      addNotification(p.userId, 'comment', currentUserId, `commented: "${text}"`, p.id);
+      input.value = '';
+      saveLocalDB(); renderComments(); renderFeed();
+    }
+
+    function openCreatePostModal() { pendingPostMedia = []; document.getElementById('post-thumbnails').classList.add('hidden'); document.getElementById('post-thumbnails').innerHTML = ''; document.getElementById('create-post-modal').classList.remove('hidden'); }
+    function closeCreatePostModal() { document.getElementById('create-post-modal').classList.add('hidden'); }
+
+    async function handlePostFilesSelected(e) {
+      const files = Array.from(e.target.files || []);
+      for (const file of files) {
+        if (file.type.startsWith('video/')) {
+          try { pendingPostMedia.push({ type: 'video', src: await validateAndReadVideo(file) }); }
+          catch (err) { showToast(err); }
+        } else {
+          pendingPostMedia.push({ type: 'image', src: await compressImage(file, 900, 0.72) });
+        }
+      }
+      renderPostThumbnails();
+    }
+
+    function renderPostThumbnails() {
+      const wrap = document.getElementById('post-thumbnails');
+      if (!pendingPostMedia.length) { wrap.classList.add('hidden'); return; }
+      wrap.classList.remove('hidden');
+      wrap.innerHTML = pendingPostMedia.map((m, i) => `
+        <div class="relative w-20 h-20 rounded-xl overflow-hidden flex-shrink-0 border bg-black">
+          ${m.type === 'video' ? `<video src="${m.src}" class="w-full h-full object-cover"></video>` : `<img src="${m.src}" class="w-full h-full object-cover" />`}
+          <button type="button" onclick="pendingPostMedia.splice(${i},1); renderPostThumbnails()" class="absolute top-1 right-1 w-5 h-5 rounded-full bg-black/70 text-white text-[10px]"><i class="fa-solid fa-xmark"></i></button>
+        </div>
+      `).join('');
+    }
+
+    function publishNewPost(e) {
+      e.preventDefault();
+      if (!pendingPostMedia.length) return showToast('Please select a photo or video.');
+      state.posts.unshift({
+        id: 'p' + Date.now(), userId: currentUserId, location: document.getElementById('post-location').value.trim() || 'Ruhango, Rwanda',
+        media: [...pendingPostMedia], caption: document.getElementById('post-caption').value.trim(),
+        likes: 0, liked: false, bookmarked: false, createdAt: Date.now(), comments: []
+      });
+      saveLocalDB(); closeCreatePostModal(); e.target.reset(); switchTab('feed');
+      showToast('Post published! Expires in 10 days.');
+    }
+
+    // =========================================================================
+    // 7. PER-ACCOUNT MESSAGES (Strictly bound to each account's mailbox)
+    // =========================================================================
+    function deliverAccountMessage(senderId, receiverId, text, image = null, replyTo = null, isStoryReply = false) {
+      const now = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      const msgObj = {
+        id: 'm' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+        sender: senderId,
+        receiver: receiverId,
+        text,
+        image,
+        replyTo,
+        time: now,
+        createdAt: Date.now()
+      };
+
+      // Write to sender's own mailbox
+      const senderBox = ensureMailbox(senderId);
+      if (!senderBox.chats[receiverId]) senderBox.chats[receiverId] = { unread: 0, messages: [] };
+      senderBox.chats[receiverId].messages.push(msgObj);
+
+      // Write to receiver's own mailbox & increment receiver's unread badge + notification
+      if (receiverId !== senderId) {
+        const receiverBox = ensureMailbox(receiverId);
+        if (!receiverBox.chats[senderId]) receiverBox.chats[senderId] = { unread: 0, messages: [] };
+        receiverBox.chats[senderId].messages.push(msgObj);
+        receiverBox.chats[senderId].unread = (receiverBox.chats[senderId].unread || 0) + 1;
+
+        addNotification(
+          receiverId,
+          isStoryReply ? 'story_reply' : 'message',
+          senderId,
+          isStoryReply ? `replied to your story: "${text}"` : (image ? 'sent you a photo.' : `sent you a message: "${text}"`),
+          senderId
+        );
+      }
+
+      saveLocalDB();
+      updateAllBadges();
+    }
+
+    function renderChatList() {
+      const q = (document.getElementById('chat-search-input').value || '').toLowerCase();
+      const box = ensureMailbox(currentUserId);
+      const usersList = Object.values(state.users).filter(u => u.id !== currentUserId && u.name.toLowerCase().includes(q));
+      const list = document.getElementById('conversations-list');
+
+      list.innerHTML = usersList.map(u => {
+        const ch = box.chats[u.id] || { unread: 0, messages: [] };
+        const last = ch.messages[ch.messages.length - 1];
+        const preview = last ? ((last.sender === currentUserId ? 'You: ' : '') + (last.image ? '📷 Photo' : last.text)) : 'Tap to start chatting';
+        const unread = ch.unread || 0;
+        return `
+          <button onclick="selectChat('${u.id}')" class="w-full px-4 py-3.5 flex items-center gap-3 text-left ${activeChatPeerId === u.id ? 'bg-blue-50/80 dark:bg-blue-950/40' : 'hover:bg-slate-50 dark:hover:bg-[#121212]'}">
+            <div class="relative flex-shrink-0">
+              <img src="${u.avatar}" class="w-12 h-12 rounded-full object-cover" />
+              ${isUserOnline(u) ? '<span class="absolute bottom-0 right-0 w-3 h-3 bg-emerald-500 border-2 border-white rounded-full"></span>' : ''}
+            </div>
+            <div class="min-w-0 flex-1">
+              <div class="flex items-center justify-between gap-2">
+                <div class="font-semibold text-sm truncate flex items-center gap-1">${u.name} ${verifiedBadge(u.verified)}</div>
+                ${unread > 0 ? `<span class="bg-red-500 text-white text-[10px] font-extrabold min-w-[20px] h-5 px-1.5 rounded-full flex items-center justify-center badge-pulse">${unread}</span>` : ''}
+              </div>
+              <p class="text-xs ${unread > 0 ? 'font-bold text-slate-900 dark:text-white' : 'text-slate-500'} truncate">${preview}</p>
+            </div>
+          </button>`;
+      }).join('') || '<div class="p-6 text-xs text-slate-400 text-center">No other users yet.</div>';
+    }
+
+    function selectChat(peerId) {
+      activeChatPeerId = peerId;
+      const box = ensureMailbox(currentUserId);
+      if (!box.chats[peerId]) box.chats[peerId] = { unread: 0, messages: [] };
+      box.chats[peerId].unread = 0;
+      saveLocalDB();
+      updateAllBadges();
+      renderChatList();
+      renderActiveChat();
+      if (window.innerWidth < 768) {
+        document.getElementById('chat-list-pane').classList.add('hidden');
+        document.getElementById('chat-window-pane').classList.remove('hidden');
+        document.getElementById('chat-window-pane').classList.add('flex');
+      }
+    }
+
+    function backToChatList() {
+      document.getElementById('chat-list-pane').classList.remove('hidden');
+      document.getElementById('chat-window-pane').classList.add('hidden');
+    }
+
+    function renderActiveChat() {
+      const header = document.getElementById('active-chat-header');
+      const area = document.getElementById('chat-messages-area');
+      const u = state.users[activeChatPeerId];
+      if (!u) { header.innerHTML = '<div class="text-xs text-slate-400">Select a conversation</div>'; area.innerHTML = ''; return; }
+      const box = ensureMailbox(currentUserId);
+      const msgs = box.chats[u.id]?.messages || [];
+
+      header.innerHTML = `
+        <div class="flex items-center gap-3">
+          <button onclick="backToChatList()" class="md:hidden w-8 h-8 rounded-full hover:bg-slate-100"><i class="fa-solid fa-arrow-left"></i></button>
+          <img src="${u.avatar}" class="w-10 h-10 rounded-full object-cover" />
+          <div>
+            <div class="font-bold text-sm flex items-center gap-1">${u.name} ${verifiedBadge(u.verified)}</div>
+            <div class="text-[11px] ${isUserOnline(u) ? 'text-emerald-500' : 'text-slate-400'}">${getLastSeenText(u)}</div>
+          </div>
+        </div>`;
+
+      area.innerHTML = msgs.map(m => {
+        const isMe = m.sender === currentUserId;
+        return `
+          <div class="flex ${isMe ? 'justify-end' : 'justify-start'} group">
+            <div class="max-w-[80%] sm:max-w-[65%]">
+              <div class="px-3.5 py-2.5 rounded-2xl text-sm ${isMe ? 'bg-[#0066FF] text-white rounded-br-sm' : 'bg-white dark:bg-[#121212] border border-slate-200 dark:border-slate-800 rounded-bl-sm'}">
+                ${m.replyTo ? `<div class="text-[11px] mb-1 px-2 py-0.5 rounded bg-black/15 truncate">${m.replyTo}</div>` : ''}
+                ${m.image ? `<img src="${m.image}" onclick="openLightbox('${m.image}')" class="w-full max-w-[260px] rounded-xl mb-1.5 cursor-pointer" />` : ''}
+                ${m.text ? `<p class="break-words">${m.text}</p>` : ''}
+                <div class="text-[10px] text-right mt-1 opacity-75">${m.time} ${isMe ? '<i class="fa-solid fa-check-double"></i>' : ''}</div>
+              </div>
+              <div class="flex gap-2 mt-0.5 opacity-0 group-hover:opacity-100 ${isMe ? 'justify-end' : 'justify-start'}">
+                <button onclick="startReply('${m.id}')" class="text-[10px] text-slate-400">Reply</button>
+                ${isMe ? `<button onclick="deleteMsg('${m.id}')" class="text-[10px] text-red-400">Delete</button>` : ''}
+              </div>
+            </div>
+          </div>`;
+      }).join('') || '<div class="text-center text-xs text-slate-400 pt-10">Say hello to start the conversation!</div>';
+      area.scrollTop = area.scrollHeight;
+    }
+
+    function startReply(mid) {
+      const box = ensureMailbox(currentUserId);
+      const msgs = box.chats[activeChatPeerId]?.messages || [];
+      const m = msgs.find(x => x.id === mid); if (!m) return;
+      replyingToMsg = m.image ? '📷 Photo' : m.text;
+      document.getElementById('reply-preview-text').textContent = replyingToMsg;
+      document.getElementById('chat-reply-preview').classList.remove('hidden');
+    }
+    function cancelChatReply() { replyingToMsg = null; document.getElementById('chat-reply-preview').classList.add('hidden'); }
+    function deleteMsg(mid) {
+      const box = ensureMailbox(currentUserId);
+      const ch = box.chats[activeChatPeerId]; if (!ch) return;
+      ch.messages = ch.messages.filter(x => x.id !== mid);
+      saveLocalDB(); renderActiveChat(); renderChatList();
+    }
+
+    async function handleChatPhotoSelected(e) {
+      const f = e.target.files[0]; if (!f) return;
+      pendingChatPhoto = await compressImage(f, 900, 0.72);
+      document.getElementById('chat-photo-preview-img').src = pendingChatPhoto;
+      document.getElementById('chat-photo-preview').classList.remove('hidden');
+    }
+    function clearChatPhoto() { pendingChatPhoto = null; document.getElementById('chat-photo-input').value = ''; document.getElementById('chat-photo-preview').classList.add('hidden'); }
+
+    function sendMessage(e) {
+      e.preventDefault();
+      if (!activeChatPeerId) return showToast('Select a user first.');
+      const input = document.getElementById('chat-message-input');
+      const text = input.value.trim();
+      if (!text && !pendingChatPhoto) return;
+      deliverAccountMessage(currentUserId, activeChatPeerId, text, pendingChatPhoto || null, replyingToMsg, false);
+      input.value = ''; clearChatPhoto(); cancelChatReply();
+      renderActiveChat(); renderChatList();
+    }
+
+    function toggleEmojiBar() {
+      const bar = document.getElementById('emoji-bar');
+      if (bar.classList.contains('hidden')) {
+        bar.innerHTML = quickEmojis.map(em => `<button type="button" onclick="document.getElementById('chat-message-input').value+='${em}'" class="text-xl">${em}</button>`).join('');
+        bar.classList.remove('hidden');
+      } else bar.classList.add('hidden');
+    }
+
+    function openChatFromProfile(uid) { if (uid === currentUserId) return; switchTab('messages'); selectChat(uid); }
+
+    // =========================================================================
+    // 8. EXPLORE & PROFILE
+    // =========================================================================
+    function renderExplore() {
+      const q = (document.getElementById('explore-search-input').value || '').toLowerCase();
+      document.getElementById('explore-users').innerHTML = Object.values(state.users)
+        .filter(u => u.id !== currentUserId && (u.name.toLowerCase().includes(q) || u.username.toLowerCase().includes(q)))
+        .map(u => `
+          <div class="bg-white dark:bg-[#0A0A0A] border border-slate-200 dark:border-slate-800 rounded-2xl p-3.5 flex items-center justify-between gap-3">
+            <button onclick="openProfile('${u.id}')" class="flex items-center gap-3 text-left min-w-0">
+              <img src="${u.avatar}" class="w-12 h-12 rounded-full object-cover" />
+              <div class="min-w-0"><div class="font-bold text-sm truncate">${u.name} ${verifiedBadge(u.verified)}</div><div class="text-xs text-slate-500">@${u.username}</div></div>
+            </button>
+            <button onclick="toggleFollow('${u.id}')" class="px-3.5 py-1.5 rounded-full text-xs font-semibold ${u.isFollowing ? 'bg-slate-100 dark:bg-[#121212]' : 'bg-[#0066FF] text-white'}">${u.isFollowing ? 'Following' : 'Follow'}</button>
+          </div>`).join('');
+
+      document.getElementById('explore-grid').innerHTML = state.posts.map(p => {
+        const m = (p.media && p.media[0]) || { type: 'image', src: '' };
+        return `<button onclick="switchTab('feed')" class="aspect-square rounded-2xl overflow-hidden bg-slate-200 dark:bg-[#121212]">${m.type === 'video' ? `<video src="${m.src}" class="w-full h-full object-cover"></video>` : `<img src="${m.src}" class="w-full h-full object-cover" />`}</button>`;
+      }).join('');
+    }
+
+    function toggleFollow(uid) {
+      const u = state.users[uid]; if (!u) return;
+      u.isFollowing = !u.isFollowing;
+      u.followers = Math.max(0, (u.followers || 0) + (u.isFollowing ? 1 : -1));
+      if (u.isFollowing) addNotification(uid, 'follow', currentUserId, 'started following you.', currentUserId);
+      saveLocalDB();
+      if (activeTab === 'explore') renderExplore();
+      if (activeTab === 'profile') renderProfile();
+    }
+
+    function openProfile(uid) { currentProfileId = uid; switchTab('profile'); }
+    function renderProfile() {
+      const u = state.users[currentProfileId] || state.users.lycee_de_ruhango;
+      const uPosts = state.posts.filter(p => p.userId === u.id);
+      document.getElementById('profile-content').innerHTML = `
+        <div class="h-32 sm:h-40 bg-gradient-to-r from-[#0066FF] to-[#1D4ED8]"></div>
+        <div class="px-5 pb-6">
+          <div class="flex flex-wrap items-end justify-between -mt-12 mb-4 gap-3 relative z-10">
+            <img src="${u.avatar}" class="w-24 h-24 rounded-full object-cover border-4 border-white dark:border-[#0A0A0A]" />
+            <div class="flex gap-2">
+              ${u.id !== currentUserId
+                ? `<button onclick="toggleFollow('${u.id}')" class="px-4 py-2 rounded-full text-xs font-semibold ${u.isFollowing ? 'bg-slate-100 dark:bg-[#121212]' : 'bg-[#0066FF] text-white'}">${u.isFollowing ? 'Following' : 'Follow'}</button><button onclick="openChatFromProfile('${u.id}')" class="px-4 py-2 rounded-full text-xs font-semibold bg-blue-50 text-[#0066FF]">Message</button>`
+                : `<button onclick="openEditProfileModal()" class="px-4 py-2 rounded-full text-xs font-semibold bg-slate-100 dark:bg-[#121212]">Edit &amp; Security</button>`}
+            </div>
+          </div>
+          <h2 class="text-xl font-extrabold flex items-center gap-2">${u.name} ${verifiedBadge(u.verified)}</h2>
+          <p class="text-xs text-slate-500 mb-2">@${u.username} • ${getLastSeenText(u)}</p>
+          <p class="text-sm mb-4">${u.bio || ''}</p>
+          <div class="flex gap-6 py-3 border-y border-slate-100 dark:border-slate-800 mb-5 text-sm">
+            <div><b>${uPosts.length}</b> Posts</div>
+            <div><b>${u.followers || 0}</b> Followers</div>
+            <div><b>${u.following || 0}</b> Following</div>
+          </div>
+          <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
+            ${uPosts.map(p => { const m = p.media[0]; return `<div class="aspect-square rounded-xl overflow-hidden bg-black">${m.type === 'video' ? `<video src="${m.src}" class="w-full h-full object-cover"></video>` : `<img src="${m.src}" class="w-full h-full object-cover" />`}</div>`; }).join('') || '<div class="col-span-full py-8 text-center text-xs text-slate-400">No posts yet.</div>'}
+          </div>
+        </div>`;
+    }
+
+    function openEditProfileModal() {
+      const u = state.users[currentUserId];
+      document.getElementById('edit-avatar-preview').src = u.avatar;
+      document.getElementById('edit-name').value = u.name;
+      document.getElementById('edit-username').value = u.username;
+      document.getElementById('edit-bio').value = u.bio || '';
+      document.getElementById('edit-profile-modal').classList.remove('hidden');
+    }
+    function closeEditProfileModal() { document.getElementById('edit-profile-modal').classList.add('hidden'); }
+    async function handleAvatarFileChange(e) { const f = e.target.files[0]; if (f) document.getElementById('edit-avatar-preview').src = await compressImage(f, 300, 0.75); }
+    function saveProfileChanges(e) {
+      e.preventDefault();
+      const u = state.users[currentUserId];
+      u.name = document.getElementById('edit-name').value.trim();
+      u.username = document.getElementById('edit-username').value.trim();
+      u.bio = document.getElementById('edit-bio').value.trim();
+      u.avatar = document.getElementById('edit-avatar-preview').src;
+      saveLocalDB(); closeEditProfileModal(); renderProfile(); showToast('Profile saved!');
+    }
+    function handleChangePassword(e) {
+      e.preventDefault();
+      const cur = document.getElementById('cp-current').value.trim();
+      const nw = document.getElementById('cp-new').value.trim();
+      const acc = state.accounts.find(a => a.userId === currentUserId);
+      if (acc && acc.password && acc.password !== cur) return showToast('Current password is wrong.');
+      if (nw.length < 4) return showToast('Password too short.');
+      if (acc) acc.password = nw;
+      saveLocalDB(); e.target.reset(); showToast('Password updated!');
+    }
+
+
+    let pendingPostAudio = null;
+    let editPostAudioTemp = undefined;
+    const REACTION_EMOJIS = ['❤️', '🔥', '😂', '👏', '🙏'];
+
+    function clearPendingPostAudio() {
+      pendingPostAudio = null;
+      const inp = document.getElementById('post-audio-input');
+      if (inp) inp.value = '';
+      const st = document.getElementById('post-audio-status');
+      if (st) st.textContent = 'No audio attached.';
+      const au = document.getElementById('post-audio-preview');
+      if (au) { au.pause(); au.src = ''; au.classList.add('hidden'); }
+    }
+
+    async function extractAudioFromFile(file) {
+      return new Promise((resolve, reject) => {
+        if (file.size > 25 * 1024 * 1024) return reject('Audio/video source is too large for local storage (max 25 MB).');
+        const reader = new FileReader();
+        reader.onload = async (ev) => {
+          const dataUrl = ev.target.result;
+          // Try Web Audio API decode + WAV export when possible for clean audio extraction from video
+          try {
+            const AudioCtx = window.AudioContext || window.webkitAudioContext;
+            if (AudioCtx && file.type.startsWith('video/')) {
+              const arrBuf = await file.arrayBuffer();
+              const ctx = new AudioCtx();
+              const decoded = await ctx.decodeAudioData(arrBuf.slice(0));
+              const wavUrl = audioBufferToWavDataUrl(decoded);
+              ctx.close().catch(() => {});
+              if (wavUrl && wavUrl.length < 7 * 1024 * 1024) {
+                return resolve({ src: wavUrl, label: `Extracted audio from ${file.name}` });
+              }
+            }
+          } catch (_) { /* Fallback to direct media src */ }
+          resolve({ src: dataUrl, label: file.type.startsWith('video/') ? `Sound track from ${file.name}` : file.name });
+        };
+        reader.onerror = () => reject('Failed to load audio file.');
+        reader.readAsDataURL(file);
+      });
+    }
+
+    function audioBufferToWavDataUrl(buffer) {
+      const numChannels = Math.min(2, buffer.numberOfChannels);
+      const sampleRate = Math.min(22050, buffer.sampleRate);
+      const length = Math.min(buffer.length, sampleRate * 45);
+      const pcm = new Int16Array(length * numChannels);
+      for (let i = 0; i < length; i++) {
+        for (let ch = 0; ch < numChannels; ch++) {
+          const data = buffer.getChannelData(ch);
+          const srcIdx = Math.min(data.length - 1, Math.floor(i * (buffer.sampleRate / sampleRate)));
+          const s = Math.max(-1, Math.min(1, data[srcIdx] || 0));
+          pcm[i * numChannels + ch] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+        }
+      }
+      const wavBuf = new ArrayBuffer(44 + pcm.byteLength);
+      const view = new DataView(wavBuf);
+      const writeStr = (off, str) => { for (let i = 0; i < str.length; i++) view.setUint8(off + i, str.charCodeAt(i)); };
+      writeStr(0, 'RIFF');
+      view.setUint32(4, 36 + pcm.byteLength, true);
+      writeStr(8, 'WAVE');
+      writeStr(12, 'fmt ');
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true);
+      view.setUint16(22, numChannels, true);
+      view.setUint32(24, sampleRate, true);
+      view.setUint32(28, sampleRate * numChannels * 2, true);
+      view.setUint16(32, numChannels * 2, true);
+      view.setUint16(34, 16, true);
+      writeStr(36, 'data');
+      view.setUint32(40, pcm.byteLength, true);
+      new Int16Array(wavBuf, 44).set(pcm);
+      let bin = '';
+      const bytes = new Uint8Array(wavBuf);
+      const chunk = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunk) {
+        bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+      }
+      return 'data:audio/wav;base64,' + btoa(bin);
+    }
+
+    async function handlePostAudioSelected(e) {
+      const file = e.target.files[0]; if (!file) return;
+      document.getElementById('post-audio-status').textContent = 'Extracting audio...';
+      try {
+        const res = await extractAudioFromFile(file);
+        pendingPostAudio = res;
+        document.getElementById('post-audio-status').textContent = 'Attached: ' + res.label;
+        const au = document.getElementById('post-audio-preview');
+        au.src = res.src;
+        au.classList.remove('hidden');
+      } catch (err) {
+        showToast(err);
+        clearPendingPostAudio();
+      }
+    }
+
+    // Override publishNewPost to include audio & optional poll
+    const _origPublishNewPost = publishNewPost;
+    publishNewPost = function(e) {
+      e.preventDefault();
+      if (!pendingPostMedia.length) return showToast('Please select a photo or video.');
+      const pq = (document.getElementById('post-poll-question')?.value || '').trim();
+      const o1 = (document.getElementById('post-poll-opt1')?.value || '').trim();
+      const o2 = (document.getElementById('post-poll-opt2')?.value || '').trim();
+      const poll = (pq && o1 && o2) ? { question: pq, options: [{ text: o1, votes: 0 }, { text: o2, votes: 0 }], votedBy: {} } : null;
+
+      state.posts.unshift({
+        id: 'p' + Date.now(),
+        userId: currentUserId,
+        location: document.getElementById('post-location').value.trim() || 'Ruhango, Rwanda',
+        media: [...pendingPostMedia],
+        audio: pendingPostAudio ? { ...pendingPostAudio } : null,
+        poll,
+        reactions: {},
+        reposts: 0,
+        pinned: false,
+        caption: document.getElementById('post-caption').value.trim(),
+        likes: 0,
+        liked: false,
+        bookmarked: false,
+        createdAt: Date.now(),
+        comments: []
+      });
+      clearPendingPostAudio();
+      if (document.getElementById('post-poll-question')) document.getElementById('post-poll-question').value = '';
+      if (document.getElementById('post-poll-opt1')) document.getElementById('post-poll-opt1').value = '';
+      if (document.getElementById('post-poll-opt2')) document.getElementById('post-poll-opt2').value = '';
+      saveLocalDB(); closeCreatePostModal(); e.target.reset(); switchTab('feed');
+      showToast('Post published with audio/engagement features!');
+    };
+
+    function addReaction(postId, emoji) {
+      const p = state.posts.find(x => x.id === postId); if (!p) return;
+      p.reactions = p.reactions || {};
+      p.reactions[emoji] = (p.reactions[emoji] || 0) + 1;
+      if (p.userId !== currentUserId) addNotification(p.userId, 'like', currentUserId, `reacted ${emoji} to your post.`, postId);
+      saveLocalDB();
+      if (activeTab === 'feed') renderFeed();
+      if (!document.getElementById('post-viewer-modal').classList.contains('hidden')) openPostViewer(postId);
+    }
+
+    function repostPost(postId) {
+      const orig = state.posts.find(x => x.id === postId); if (!orig) return;
+      orig.reposts = (orig.reposts || 0) + 1;
+      state.posts.unshift({
+        id: 'p' + Date.now(),
+        userId: currentUserId,
+        location: orig.location,
+        media: [...(orig.media || [])],
+        audio: orig.audio ? { ...orig.audio } : null,
+        caption: `Reposted @${(state.users[orig.userId]?.username || 'member')}: ${orig.caption}`,
+        likes: 0, liked: false, bookmarked: false, reactions: {}, reposts: 0, pinned: false,
+        createdAt: Date.now(), comments: []
+      });
+      addNotification(orig.userId, 'like', currentUserId, 'reposted your post.', postId);
+      saveLocalDB(); renderFeed(); showToast('Reposted to your feed!');
+    }
+
+    function votePoll(postId, idx) {
+      const p = state.posts.find(x => x.id === postId); if (!p || !p.poll) return;
+      p.poll.votedBy = p.poll.votedBy || {};
+      if (p.poll.votedBy[currentUserId] !== undefined) return showToast('You already voted on this poll.');
+      p.poll.votedBy[currentUserId] = idx;
+      p.poll.options[idx].votes = (p.poll.options[idx].votes || 0) + 1;
+      saveLocalDB(); renderFeed(); showToast('Vote recorded!');
+    }
+
+    function openEditPostModal(postId) {
+      const p = state.posts.find(x => x.id === postId); if (!p) return;
+      editPostAudioTemp = undefined;
+      document.getElementById('edit-post-id').value = p.id;
+      document.getElementById('edit-post-caption').value = p.caption;
+      document.getElementById('edit-post-location').value = p.location || 'Ruhango, Rwanda';
+      document.getElementById('edit-post-modal').classList.remove('hidden');
+    }
+    function closeEditPostModal() { document.getElementById('edit-post-modal').classList.add('hidden'); }
+    async function handleEditPostAudio(e) {
+      const f = e.target.files[0]; if (!f) return;
+      try { editPostAudioTemp = await extractAudioFromFile(f); showToast('Audio ready: ' + editPostAudioTemp.label); }
+      catch (err) { showToast(err); }
+    }
+    function removeEditPostAudio() { editPostAudioTemp = null; showToast('Audio will be removed on save.'); }
+    function saveEditedPost(e) {
+      e.preventDefault();
+      const id = document.getElementById('edit-post-id').value;
+      const p = state.posts.find(x => x.id === id); if (!p) return;
+      p.caption = document.getElementById('edit-post-caption').value.trim();
+      p.location = document.getElementById('edit-post-location').value.trim();
+      if (editPostAudioTemp !== undefined) p.audio = editPostAudioTemp;
+      saveLocalDB(); closeEditPostModal();
+      if (activeTab === 'feed') renderFeed();
+      if (activeTab === 'profile') renderProfile();
+      showToast('Post updated!');
+    }
+
+    function deletePost(postId) {
+      state.posts = state.posts.filter(p => p.id !== postId);
+      saveLocalDB();
+      document.getElementById('post-viewer-modal').classList.add('hidden');
+      if (activeTab === 'feed') renderFeed();
+      if (activeTab === 'profile') renderProfile();
+      showToast('Post deleted.');
+    }
+
+    function togglePinPost(postId) {
+      const p = state.posts.find(x => x.id === postId); if (!p || p.userId !== currentUserId) return;
+      state.posts.forEach(x => { if (x.userId === currentUserId && x.id !== postId) x.pinned = false; });
+      p.pinned = !p.pinned;
+      saveLocalDB(); renderProfile(); showToast(p.pinned ? 'Post pinned to top of profile!' : 'Post unpinned.');
+    }
+
+    function openPostViewer(postId) {
+      const p = state.posts.find(x => x.id === postId); if (!p) return;
+      const u = state.users[p.userId] || state.users.lycee_de_ruhango;
+      const m = (p.media && p.media[0]) || { type: 'image', src: '' };
+      const isOwner = p.userId === currentUserId;
+      document.getElementById('post-viewer-content').innerHTML = `
+        <div class="p-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+          <div class="flex items-center gap-3">
+            <img src="${u.avatar}" class="w-10 h-10 rounded-full object-cover" />
+            <div><div class="font-bold text-sm">${u.name} ${verifiedBadge(u.verified)}</div><div class="text-[11px] text-slate-500">${p.location} • ${timeAgo(p.createdAt)}</div></div>
+          </div>
+          <div class="flex items-center gap-2">
+            ${isOwner ? `<button onclick="closePostViewer(); openEditPostModal('${p.id}')" class="px-3 py-1.5 rounded-xl bg-blue-50 text-[#0066FF] text-xs font-semibold">Edit</button><button onclick="deletePost('${p.id}')" class="px-3 py-1.5 rounded-xl bg-red-50 text-red-500 text-xs font-semibold">Delete</button>` : ''}
+            <button onclick="closePostViewer()" class="w-8 h-8 rounded-full hover:bg-slate-100 dark:hover:bg-[#121212]"><i class="fa-solid fa-xmark"></i></button>
+          </div>
+        </div>
+        <div class="bg-black">${m.type === 'video' ? `<video src="${m.src}" controls class="w-full max-h-[460px]"></video>` : `<img src="${m.src}" class="w-full max-h-[460px] object-contain mx-auto" />`}</div>
+        ${p.audio ? `<div class="p-3 bg-blue-50 dark:bg-blue-950/30 border-b border-slate-200 dark:border-slate-800"><div class="text-[11px] font-bold text-[#0066FF] mb-1"><i class="fa-solid fa-music mr-1"></i>${p.audio.label || 'Attached Audio'}</div><audio src="${p.audio.src}" controls class="w-full h-9"></audio></div>` : ''}
+        <div class="p-4 space-y-3">
+          <p class="text-sm">${p.caption}</p>
+          <div class="flex flex-wrap gap-1.5">
+            ${REACTION_EMOJIS.map(em => `<button onclick="addReaction('${p.id}','${em}')" class="px-2.5 py-1 rounded-full bg-slate-100 dark:bg-[#121212] text-xs font-semibold">${em} ${(p.reactions?.[em]||0)}</button>`).join('')}
+          </div>
+          <div class="space-y-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+            ${(p.comments||[]).map(c => `<div class="text-xs bg-slate-50 dark:bg-[#121212] rounded-xl px-3 py-2"><b>${c.user}:</b> ${c.text}</div>`).join('') || '<div class="text-xs text-slate-400">No comments yet.</div>'}
+          </div>
+        </div>`;
+      document.getElementById('post-viewer-modal').classList.remove('hidden');
+    }
+    function closePostViewer() { document.getElementById('post-viewer-modal').classList.add('hidden'); }
+
+    let activePostAudioEl = null;
+    let activePostAudioTimer = null;
+    let activePostAudioPostId = null;
+
+    function toggleIgPostAudio(postId, btnEl) {
+      const post = state.posts.find(p => p.id === postId);
+      if (!post || !post.audio) return;
+      const startSec = Number(post.audio.startSec || 0);
+      const maxDur = Number(post.audio.durationSec || 20);
+
+      if (activePostAudioPostId === postId && activePostAudioEl && !activePostAudioEl.paused) {
+        activePostAudioEl.pause();
+        clearTimeout(activePostAudioTimer);
+        activePostAudioPostId = null;
+        renderFeed();
+        return;
+      }
+
+      if (activePostAudioEl) { activePostAudioEl.pause(); clearTimeout(activePostAudioTimer); }
+      const aud = new Audio(post.audio.src);
+      aud.currentTime = startSec;
+      activePostAudioEl = aud;
+      activePostAudioPostId = postId;
+      aud.play().catch(() => showToast('Tap again to allow audio playback.'));
+      activePostAudioTimer = setTimeout(() => {
+        aud.pause();
+        activePostAudioPostId = null;
+        renderFeed();
+      }, maxDur * 1000);
+      aud.onended = () => { activePostAudioPostId = null; renderFeed(); };
+      renderFeed();
+    }
+
+    function updateAudioTrimPreview() {
+      const startVal = Number(document.getElementById('post-audio-start')?.value || 0);
+      const endVal = startVal + 20;
+      const sLbl = document.getElementById('trim-start-label');
+      const eLbl = document.getElementById('trim-end-label');
+      if (sLbl) sLbl.textContent = startVal + 's';
+      if (eLbl) eLbl.textContent = endVal + 's';
+      if (pendingPostAudio) {
+        pendingPostAudio.startSec = startVal;
+        pendingPostAudio.durationSec = 20;
+      }
+    }
+
+    function previewTrimmedAudio() {
+      const au = document.getElementById('post-audio-preview');
+      if (!au || !pendingPostAudio) return;
+      const startVal = Number(document.getElementById('post-audio-start')?.value || 0);
+      au.currentTime = startVal;
+      au.play().catch(() => {});
+      clearTimeout(window._trimPreviewTimer);
+      window._trimPreviewTimer = setTimeout(() => au.pause(), 20000);
+    }
+
+    const _origHandlePostAudioSelected = handlePostAudioSelected;
+    handlePostAudioSelected = async function(e) {
+      await _origHandlePostAudioSelected(e);
+      if (pendingPostAudio) {
+        pendingPostAudio.startSec = 0;
+        pendingPostAudio.durationSec = 20;
+        const box = document.getElementById('post-audio-trim-box');
+        if (box) box.classList.remove('hidden');
+        const au = document.getElementById('post-audio-preview');
+        if (au) {
+          au.onloadedmetadata = () => {
+            const dur = Math.floor(au.duration || 60);
+            const slider = document.getElementById('post-audio-start');
+            if (slider) slider.max = Math.max(0, dur - 1);
+            updateAudioTrimPreview();
+          };
+        }
+      }
+    };
+
+    // Enhance Feed rendering with IG-Top Audio Pill, Polls, Reactions, Repost, Owner Edit/Delete
+    const _origRenderFeed = renderFeed;
+    renderFeed = function() {
+      _origRenderFeed();
+      const cards = document.querySelectorAll('#feed-posts > article');
+      cards.forEach((art, idx) => {
+        const post = state.posts[idx];
+        if (!post) return;
+        // Place IG audio pill at TOP of media container
+        const mediaWrap = art.querySelector('div.relative.bg-slate-100, div.relative.bg-slate-100.dark\:bg-\[\#121212\]');
+        if (post.audio && mediaWrap && !mediaWrap.querySelector('.ig-audio-pill')) {
+          const isPlaying = activePostAudioPostId === post.id && activePostAudioEl && !activePostAudioEl.paused;
+          const startSec = Number(post.audio.startSec || 0);
+          const pill = document.createElement('button');
+          pill.type = 'button';
+          pill.className = 'ig-audio-pill';
+          pill.onclick = (ev) => { ev.stopPropagation(); toggleIgPostAudio(post.id, pill); };
+          pill.innerHTML = `
+            <span class="ig-eq ${isPlaying ? '' : 'paused'}"><span></span><span></span><span></span></span>
+            <span class="truncate">${post.audio.label || 'Original Audio'}</span>
+            <span class="text-[10px] opacity-80 flex-shrink-0">${startSec}s–${startSec+20}s</span>
+            <i class="fa-solid ${isPlaying ? 'fa-volume-high' : 'fa-volume-xmark'} text-[10px] flex-shrink-0"></i>
+          `;
+          mediaWrap.appendChild(pill);
+        }
+
+        const body = art.querySelector('div.px-4.pb-4');
+        if (!body) return;
+        let extra = '';
+        if (post.poll) {
+          const total = post.poll.options.reduce((s, o) => s + (o.votes || 0), 0);
+          extra += `<div class="my-2.5 p-3 rounded-xl bg-slate-50 dark:bg-[#121212] border border-slate-200 dark:border-slate-800 space-y-1.5">
+            <div class="text-xs font-bold">${post.poll.question}</div>
+            ${post.poll.options.map((o, oi) => {
+              const pct = total ? Math.round(((o.votes || 0) / total) * 100) : 0;
+              return `<button onclick="votePoll('${post.id}',${oi})" class="w-full text-left px-3 py-1.5 rounded-lg bg-white dark:bg-[#0A0A0A] border border-slate-200 dark:border-slate-800 text-xs flex justify-between"><span>${o.text}</span><span class="font-bold text-[#0066FF]">${pct}%</span></button>`;
+            }).join('')}
+          </div>`;
+        }
+        extra += `<div class="flex flex-wrap items-center justify-between gap-2 pt-2">
+          <div class="flex flex-wrap gap-1">
+            ${REACTION_EMOJIS.map(em => `<button onclick="addReaction('${post.id}','${em}')" class="px-2 py-0.5 rounded-full bg-slate-100 dark:bg-[#121212] text-[11px]">${em} ${(post.reactions?.[em]||0)}</button>`).join('')}
+          </div>
+          <div class="flex items-center gap-2">
+            <button onclick="repostPost('${post.id}')" class="text-[11px] font-semibold text-slate-500 hover:text-[#0066FF]"><i class="fa-solid fa-retweet mr-1"></i>${post.reposts || 0}</button>
+            <button onclick="openPostViewer('${post.id}')" class="text-[11px] font-semibold text-[#0066FF]">Open</button>
+          </div>
+        </div>`;
+        const holder = document.createElement('div');
+        holder.innerHTML = extra;
+        body.appendChild(holder);
+      });
+    };
+
+    // Enhance Profile rendering so visiting any user shows all their posts & clicking opens full viewer, and owner gets Edit/Delete/Pin
+    const _origRenderProfile = renderProfile;
+    renderProfile = function() {
+      _origRenderProfile();
+      const u = state.users[currentProfileId] || state.users.lycee_de_ruhango;
+      const uPosts = state.posts.filter(p => p.userId === u.id).sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0));
+      const grid = document.querySelector('#profile-content .grid');
+      if (!grid) return;
+      grid.innerHTML = uPosts.map(p => {
+        const m = (p.media && p.media[0]) || { type: 'image', src: '' };
+        const isOwner = u.id === currentUserId;
+        return `
+          <div class="relative aspect-square rounded-xl overflow-hidden bg-black group border border-slate-200 dark:border-slate-800">
+            <button onclick="openPostViewer('${p.id}')" class="w-full h-full block">
+              ${m.type === 'video' ? `<video src="${m.src}" class="w-full h-full object-cover"></video>` : `<img src="${m.src}" class="w-full h-full object-cover" />`}
+            </button>
+            ${p.pinned ? '<span class="absolute top-1.5 left-1.5 bg-[#0066FF] text-white text-[9px] font-bold px-1.5 py-0.5 rounded">PINNED</span>' : ''}
+            ${p.audio ? '<span class="absolute bottom-1.5 left-1.5 bg-black/70 text-white text-[9px] px-1.5 py-0.5 rounded"><i class="fa-solid fa-music"></i></span>' : ''}
+            ${isOwner ? `
+              <div class="absolute top-1.5 right-1.5 flex gap-1 opacity-95">
+                <button onclick="event.stopPropagation(); togglePinPost('${p.id}')" title="Pin" class="w-6 h-6 rounded-full bg-black/70 text-white text-[10px]"><i class="fa-solid fa-thumbtack"></i></button>
+                <button onclick="event.stopPropagation(); openEditPostModal('${p.id}')" title="Edit" class="w-6 h-6 rounded-full bg-[#0066FF] text-white text-[10px]"><i class="fa-solid fa-pen"></i></button>
+                <button onclick="event.stopPropagation(); deletePost('${p.id}')" title="Delete" class="w-6 h-6 rounded-full bg-red-600 text-white text-[10px]"><i class="fa-solid fa-trash"></i></button>
+              </div>` : ''}
+          </div>`;
+      }).join('') || '<div class="col-span-full py-8 text-center text-xs text-slate-400">No posts yet.</div>';
+    };
+
+    window.addEventListener('DOMContentLoaded', () => {
+      applyTheme(state.theme || 'light');
+      pruneExpiredContent();
+      if (currentUserId && state.users[currentUserId]) enterApp(currentUserId);
+    });
+
+    // ==================== IG v7 FEATURES ====================
+    state.notes = state.notes || {};
+
+    function renderIgNotes() {
+      const bar = document.getElementById('ig-notes-bar');
+      if (!bar || !currentUserId) return;
+      const myNote = state.notes[currentUserId] || '';
+      const users = Object.values(state.users || {});
+      const items = [
+        `<button onclick="setMyIgNote()" class="flex flex-col items-center gap-1 flex-shrink-0 w-20">
+          <div class="ig-note-bubble truncate">${myNote ? myNote : 'Leave a note...'}</div>
+          <span class="text-[10px] font-semibold text-[#0066FF]">Your note</span>
+        </button>`
+      ];
+      users.filter(u => u.id !== currentUserId).slice(0, 6).forEach(u => {
+        const note = state.notes[u.id];
+        if (!note) return;
+        items.push(`
+          <button onclick="openChatFromProfile('${u.id}')" class="flex flex-col items-center gap-1 flex-shrink-0 w-20">
+            <div class="ig-note-bubble truncate">${note}</div>
+            <span class="text-[10px] text-slate-500 truncate max-w-full">${u.name.split(' ')[0]}</span>
+          </button>
+        `);
+      });
+      bar.innerHTML = items.join('');
+    }
+
+    function setMyIgNote() {
+      const cur = state.notes[currentUserId] || '';
+      const val = prompt('IG Note (max 60 chars):', cur);
+      if (val === null) return;
+      state.notes[currentUserId] = val.trim().slice(0, 60);
+      saveLocalDB();
+      renderIgNotes();
+      showToast(state.notes[currentUserId] ? 'Note updated!' : 'Note cleared.');
+    }
+
+    function formatIgCaption(text) {
+      const safe = String(text || '')
+        .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      return safe
+        .replace(/(#[a-zA-Z0-9_]+)/g, `<button type="button" onclick="quickSearchExplore('$1')" class="text-[#0066FF] font-semibold hover:underline">$1</button>`)
+        .replace(/(@[a-zA-Z0-9_]+)/g, `<span class="text-[#0066FF] font-semibold">$1</span>`);
+    }
+
+    function quickSearchExplore(term) {
+      switchTab('explore');
+      const inp = document.getElementById('explore-search-input');
+      if (inp) { inp.value = term.replace(/^#/, ''); renderExplore(); }
+    }
+
+    function sharePostLink(postId) {
+      const url = `${location.origin}${location.pathname}#post-${postId}`;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(url).catch(() => {});
+      }
+      showToast('Post link copied (IG Share ready)!');
+    }
+
+    function triggerHeartBurst(container) {
+      if (!container) return;
+      const heart = document.createElement('i');
+      heart.className = 'fa-solid fa-heart ig-heart-pop';
+      container.appendChild(heart);
+      setTimeout(() => heart.remove(), 820);
+    }
+
+    const _origToggleLike = toggleLike;
+    toggleLike = function(id) {
+      const p = state.posts.find(x => x.id === id);
+      const wasLiked = p ? !!p.liked : false;
+      _origToggleLike(id);
+      if (p && !wasLiked) {
+        const cards = Array.from(document.querySelectorAll('#feed-posts > article'));
+        const idx = state.posts.findIndex(x => x.id === id);
+        const mediaWrap = cards[idx]?.querySelector('div.relative.bg-slate-100, div.relative.bg-slate-100.dark\:bg-\[\#121212\]');
+        triggerHeartBurst(mediaWrap);
+      }
+    };
+
+    const _origRenderFeedV7 = renderFeed;
+    renderFeed = function() {
+      renderIgNotes();
+      _origRenderFeedV7();
+      const cards = document.querySelectorAll('#feed-posts > article');
+      cards.forEach((art, idx) => {
+        const post = state.posts[idx];
+        if (!post) return;
+        art.id = 'post-' + post.id;
+
+        // Format hashtags & @mentions in caption
+        const capEl = art.querySelector('div.px-4.pb-4 p.text-sm');
+        if (capEl && post.caption) {
+          const u = state.users[post.userId] || state.users.lycee_de_ruhango;
+          capEl.innerHTML = `<span class="font-bold mr-1">${u.username}</span>` + formatIgCaption(post.caption);
+        }
+
+        // Add IG Share button next to bookmark
+        const actionRow = art.querySelector('div.px-4.pt-3.pb-2');
+        if (actionRow && !actionRow.querySelector('.ig-share-btn')) {
+          const shareBtn = document.createElement('button');
+          shareBtn.type = 'button';
+          shareBtn.className = 'ig-share-btn text-xl hover:text-[#0066FF] mr-3';
+          shareBtn.title = 'Share post';
+          shareBtn.innerHTML = '<i class="fa-regular fa-paper-plane"></i>';
+          shareBtn.onclick = () => sharePostLink(post.id);
+          const bm = actionRow.querySelector('button[onclick*="toggleBookmark"]');
+          if (bm) actionRow.insertBefore(shareBtn, bm);
+        }
+      });
+    };
+
+    const _origRenderProfileV7 = renderProfile;
+    renderProfile = function() {
+      _origRenderProfileV7();
+      const container = document.getElementById('profile-content');
+      if (!container || container.querySelector('.ig-saved-section')) return;
+      const savedPosts = state.posts.filter(p => p.bookmarked);
+      const sec = document.createElement('div');
+      sec.className = 'ig-saved-section px-5 pb-6 pt-2 border-t border-slate-100 dark:border-slate-800';
+      sec.innerHTML = `
+        <div class="flex items-center justify-between mb-3">
+          <h3 class="text-xs font-extrabold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
+            <i class="fa-regular fa-bookmark text-[#0066FF]"></i> Saved Posts (${savedPosts.length})
+          </h3>
+        </div>
+        <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
+          ${savedPosts.map(p => {
+            const m = (p.media && p.media[0]) || { type: 'image', src: '' };
+            return `<button onclick="openPostViewer('${p.id}')" class="aspect-square rounded-xl overflow-hidden bg-black border border-slate-200 dark:border-slate-800">
+              ${m.type === 'video' ? `<video src="${m.src}" class="w-full h-full object-cover"></video>` : `<img src="${m.src}" class="w-full h-full object-cover" />`}
+            </button>`;
+          }).join('') || '<div class="col-span-full py-4 text-center text-xs text-slate-400">No saved posts yet.</div>'}
+        </div>
+      `;
+      container.appendChild(sec);
+    };
+
+  </script>
+</body>
+</html>

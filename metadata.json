@@ -1,0 +1,6 @@
+{
+  "name": "lruh chat",
+  "description": "Real-time messaging, stories, audio posts, polls, and community social hub for Lycée de Ruhango.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

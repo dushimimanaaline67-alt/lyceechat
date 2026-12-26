@@ -1,0 +1,669 @@
+import { FormEvent, useMemo, useState } from 'react';
+import {
+  ArrowLeft,
+  ArrowRight,
+  Eye,
+  EyeOff,
+  GraduationCap,
+  Moon,
+  ShieldCheck,
+  Sun,
+  X,
+} from 'lucide-react';
+import { BrandEmblem } from './BrandMark';
+import { apiRequest } from '../utils/api';
+import { signInWithGooglePopup, syncUserMetaToFirestore } from '../lib/firebase';
+import {
+  LYCEE_COMBINATIONS,
+  type AppStatePayload,
+  type UserProfile,
+} from '../types';
+
+interface AuthSuccess {
+  token: string;
+  user: UserProfile;
+  state: AppStatePayload;
+}
+
+function getPasswordStrength(pw: string): { score: number; label: string; color: string } {
+  if (!pw) return { score: 0, label: '', color: 'bg-slate-200 dark:bg-slate-800' };
+  let score = 0;
+  if (pw.length >= 6) score += 1;
+  if (pw.length >= 9) score += 1;
+  if (/[A-Z]/.test(pw) || /[0-9]/.test(pw)) score += 1;
+  if (/[^A-Za-z0-9]/.test(pw)) score += 1;
+  if (score <= 1) return { score: 1, label: 'Weak', color: 'bg-red-500' };
+  if (score === 2) return { score: 2, label: 'Fair', color: 'bg-amber-500' };
+  if (score === 3) return { score: 3, label: 'Good', color: 'bg-sky-500' };
+  return { score: 4, label: 'Strong', color: 'bg-emerald-500' };
+}
+
+export function AuthView({
+  theme,
+  onToggleTheme,
+  onAuthenticated,
+  onToast,
+}: {
+  theme: 'light' | 'dark';
+  onToggleTheme: () => void;
+  onAuthenticated: (payload: AuthSuccess, message?: string) => void;
+  onToast: (msg: string) => void;
+}) {
+  const [mode, setMode] = useState<'login' | 'signup'>('login');
+  const [signupStep, setSignupStep] = useState<1 | 2>(1);
+
+  const [name, setName] = useState('');
+  const [username, setUsername] = useState('');
+  const [identifier, setIdentifier] = useState('');
+  const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [age, setAge] = useState('');
+  const [combination, setCombination] = useState('');
+  const [bio, setBio] = useState('');
+  const [honeypot, setHoneypot] = useState('');
+  const [showPw, setShowPw] = useState(false);
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const [forgotOpen, setForgotOpen] = useState(false);
+  const [forgotId, setForgotId] = useState('');
+  const [forgotNewPw, setForgotNewPw] = useState('');
+  const [forgotConfirm, setForgotConfirm] = useState('');
+  const [forgotError, setForgotError] = useState('');
+
+  const pwStrength = useMemo(() => getPasswordStrength(password), [password]);
+
+  function switchMode(next: 'login' | 'signup') {
+    setMode(next);
+    setSignupStep(1);
+    setError('');
+  }
+
+  function goToStep2(e: FormEvent) {
+    e.preventDefault();
+    setError('');
+    if (!name.trim()) return setError('Please enter your full name.');
+    if (!username.trim()) return setError('Please choose a username.');
+    if (!identifier.trim()) return setError('Please enter your email or phone.');
+    if (password.length < 6) {
+      return setError('Password must be at least 6 characters.');
+    }
+    if (password !== confirmPassword) {
+      return setError('Passwords do not match.');
+    }
+    setSignupStep(2);
+  }
+
+  async function finalizeSignup(skipExtras = false) {
+    setError('');
+    setBusy(true);
+    try {
+      const res = await apiRequest<AuthSuccess>(
+        '/api/auth/signup',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            name: name.trim(),
+            username: username.trim(),
+            email: identifier.trim(),
+            password,
+            website: honeypot,
+            age: skipExtras || !age.trim() ? null : Number(age),
+            combination: skipExtras ? '' : combination,
+            bio: skipExtras ? '' : bio.trim(),
+          }),
+        },
+        null
+      );
+      onAuthenticated(res, 'Account created successfully.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Sign-up failed.');
+      setSignupStep(1);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleLogin(e: FormEvent) {
+    e.preventDefault();
+    setError('');
+    setBusy(true);
+    try {
+      const res = await apiRequest<AuthSuccess>(
+        '/api/auth/login',
+        {
+          method: 'POST',
+          body: JSON.stringify({ identifier, password }),
+        },
+        null
+      );
+      onAuthenticated(res, `Welcome back, ${res.user.name}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Authentication failed.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleGoogleSignIn() {
+    setError('');
+    setBusy(true);
+    try {
+      const { user: fbUser, idToken } = await signInWithGooglePopup();
+      const res = await apiRequest<AuthSuccess>(
+        '/api/auth/google',
+        {
+          method: 'POST',
+          body: JSON.stringify({ idToken }),
+        },
+        null
+      );
+      syncUserMetaToFirestore(fbUser, res.user.combination || '').catch(() => {});
+      onAuthenticated(res, `Welcome, ${res.user.name}`);
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        setError('');
+      } else if (code === 'auth/popup-blocked') {
+        setError('Pop-up blocked by browser. Please allow pop-ups and try again.');
+      } else {
+        setError(err instanceof Error ? err.message : 'Google sign-in failed.');
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleResetPassword(e: FormEvent) {
+    e.preventDefault();
+    setForgotError('');
+    if (forgotNewPw.length < 6) {
+      return setForgotError('New password must be at least 6 characters.');
+    }
+    if (forgotNewPw !== forgotConfirm) {
+      return setForgotError('Passwords do not match.');
+    }
+    try {
+      await apiRequest(
+        '/api/auth/reset-password',
+        {
+          method: 'POST',
+          body: JSON.stringify({ identifier: forgotId, newPassword: forgotNewPw }),
+        },
+        null
+      );
+      setForgotOpen(false);
+      setForgotId('');
+      setForgotNewPw('');
+      setForgotConfirm('');
+      onToast('Password updated. You can sign in now.');
+    } catch (err) {
+      setForgotError(err instanceof Error ? err.message : 'Could not reset password.');
+    }
+  }
+
+  return (
+    <div className="min-h-screen bg-slate-50 dark:bg-[#070A10] flex items-center justify-center p-4 sm:p-6">
+      <div className="w-full max-w-5xl bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 rounded-3xl overflow-hidden shadow-xl grid grid-cols-1 lg:grid-cols-12 items-stretch modal-pop">
+        {/* Left editorial hero — icon emblem only */}
+        <div className="hidden lg:block lg:col-span-6 relative min-h-[620px] bg-slate-900">
+          <img
+            src="/src/assets/images/lruh_auth_hero_1798283253961.jpg"
+            alt="Students on campus at Lycée de Ruhango"
+            referrerPolicy="no-referrer"
+            className="w-full h-full object-cover"
+          />
+          <div className="absolute inset-0 bg-gradient-to-t from-slate-950/90 via-slate-950/35 to-slate-950/20 flex flex-col justify-between p-10 text-white">
+            <div className="flex items-center">
+              <BrandEmblem className="w-12 h-12" />
+            </div>
+            <div className="space-y-3 max-w-md">
+              <h1 className="font-display text-4xl font-bold leading-tight text-balance">
+                Connect with your campus, classmates, and stories.
+              </h1>
+              <p className="text-sm text-slate-200/90 leading-relaxed">
+                Real-time messaging, 24-hour stories, trimmed song posts, and classmate discovery built for Lycée de Ruhango.
+              </p>
+            </div>
+          </div>
+        </div>
+
+        {/* Right form panel */}
+        <div className="lg:col-span-6 p-6 sm:p-10 flex flex-col justify-center relative">
+          <button
+            type="button"
+            onClick={onToggleTheme}
+            className="absolute top-5 right-5 w-10 h-10 rounded-full border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 flex items-center justify-center tap-bounce"
+            aria-label="Toggle theme"
+          >
+            {theme === 'dark' ? (
+              <Sun className="w-4 h-4 text-amber-400" />
+            ) : (
+              <Moon className="w-4 h-4 text-[#0066FF]" />
+            )}
+          </button>
+
+          <div className="flex items-center mb-6 lg:hidden">
+            <BrandEmblem className="w-11 h-11" />
+          </div>
+
+          <div className="mb-5">
+            <h2 className="font-display text-2xl font-bold text-slate-900 dark:text-white tracking-tight">
+              {mode === 'login'
+                ? 'Welcome back'
+                : signupStep === 1
+                  ? 'Create your account'
+                  : 'Complete your profile'}
+            </h2>
+            <p className="text-sm text-slate-500 dark:text-slate-400 mt-1 flex items-center gap-1.5">
+              {mode === 'login' ? (
+                <>
+                  <ShieldCheck className="w-4 h-4 text-[#0066FF] shrink-0" />
+                  <span>Protected sign-in for Lycée de Ruhango</span>
+                </>
+              ) : signupStep === 1 ? (
+                <span>Step 1 of 2 · Account credentials</span>
+              ) : (
+                <span>Step 2 of 2 · Optional details to find classmates</span>
+              )}
+            </p>
+          </div>
+
+          {/* Mode tabs */}
+          <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 dark:bg-slate-900 rounded-xl mb-5">
+            <button
+              type="button"
+              onClick={() => switchMode('login')}
+              className={`py-2.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap tap-bounce ${
+                mode === 'login'
+                  ? 'bg-white dark:bg-[#111622] text-[#0066FF] dark:text-[#60A5FA] shadow-sm'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              Sign In
+            </button>
+            <button
+              type="button"
+              onClick={() => switchMode('signup')}
+              className={`py-2.5 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap tap-bounce ${
+                mode === 'signup'
+                  ? 'bg-white dark:bg-[#111622] text-[#0066FF] dark:text-[#60A5FA] shadow-sm'
+                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+              }`}
+            >
+              Create Account
+            </button>
+          </div>
+
+          {mode === 'login' ? (
+            <form onSubmit={handleLogin} className="space-y-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                  Email or Username
+                </label>
+                <input
+                  type="text"
+                  value={identifier}
+                  onChange={(e) => setIdentifier(e.target.value)}
+                  placeholder="name@example.com or username"
+                  autoComplete="username"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-transparent focus:border-[#0066FF] text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none transition-colors"
+                  required
+                />
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Password
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setForgotOpen(true)}
+                    className="text-xs font-medium text-[#0066FF] dark:text-[#60A5FA] hover:underline"
+                  >
+                    Forgot password?
+                  </button>
+                </div>
+                <div className="relative">
+                  <input
+                    type={showPw ? 'text' : 'password'}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Enter password"
+                    autoComplete="current-password"
+                    className="w-full pl-3.5 pr-11 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-transparent focus:border-[#0066FF] text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none transition-colors"
+                    required
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPw((v) => !v)}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                    aria-label={showPw ? 'Hide password' : 'Show password'}
+                  >
+                    {showPw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+
+              {error && (
+                <p className="text-xs font-medium text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/40 px-3.5 py-2.5 rounded-xl">
+                  {error}
+                </p>
+              )}
+
+              <button
+                type="submit"
+                disabled={busy}
+                className="w-full py-3 rounded-xl bg-[#0066FF] hover:bg-[#1D4ED8] disabled:opacity-60 text-white font-semibold text-sm shadow-sm tap-bounce"
+              >
+                {busy ? 'Signing in...' : 'Sign In'}
+              </button>
+            </form>
+          ) : signupStep === 1 ? (
+            <form onSubmit={goToStep2} className="space-y-3.5">
+              {/* Hidden honeypot for basic bot deterrence */}
+              <input
+                type="text"
+                name="website"
+                value={honeypot}
+                onChange={(e) => setHoneypot(e.target.value)}
+                tabIndex={-1}
+                autoComplete="off"
+                className="hidden"
+              />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Full Name
+                  </label>
+                  <input
+                    type="text"
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    placeholder="e.g. Aline Uwimana"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-transparent focus:border-[#0066FF] text-sm text-slate-900 dark:text-slate-100 focus:outline-none"
+                    required
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Username
+                  </label>
+                  <input
+                    type="text"
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value)}
+                    placeholder="aline_rl"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-transparent focus:border-[#0066FF] text-sm text-slate-900 dark:text-slate-100 focus:outline-none"
+                    required
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Email or Phone Number
+                </label>
+                <input
+                  type="text"
+                  value={identifier}
+                  onChange={(e) => setIdentifier(e.target.value)}
+                  placeholder="name@example.com or +250..."
+                  autoComplete="email"
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-transparent focus:border-[#0066FF] text-sm text-slate-900 dark:text-slate-100 focus:outline-none"
+                  required
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Password (min 6 chars)
+                  </label>
+                  <div className="relative">
+                    <input
+                      type={showPw ? 'text' : 'password'}
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="Create password"
+                      autoComplete="new-password"
+                      className="w-full pl-3.5 pr-9 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-transparent focus:border-[#0066FF] text-sm text-slate-900 dark:text-slate-100 focus:outline-none"
+                      required
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPw((v) => !v)}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400"
+                      aria-label={showPw ? 'Hide password' : 'Show password'}
+                    >
+                      {showPw ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Confirm Password
+                  </label>
+                  <input
+                    type={showPw ? 'text' : 'password'}
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    placeholder="Repeat password"
+                    autoComplete="new-password"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-transparent focus:border-[#0066FF] text-sm text-slate-900 dark:text-slate-100 focus:outline-none"
+                    required
+                  />
+                </div>
+              </div>
+
+              {password && (
+                <div className="space-y-1">
+                  <div className="flex gap-1 h-1.5">
+                    {[1, 2, 3, 4].map((lvl) => (
+                      <div
+                        key={lvl}
+                        className={`flex-1 rounded-full transition-colors ${
+                          lvl <= pwStrength.score
+                            ? pwStrength.color
+                            : 'bg-slate-200 dark:bg-slate-800'
+                        }`}
+                      />
+                    ))}
+                  </div>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Password strength: <span className="font-semibold">{pwStrength.label}</span>
+                  </p>
+                </div>
+              )}
+
+              {error && (
+                <p className="text-xs font-medium text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/40 px-3.5 py-2.5 rounded-xl">
+                  {error}
+                </p>
+              )}
+
+              <button
+                type="submit"
+                className="w-full py-3 rounded-xl bg-[#0066FF] hover:bg-[#1D4ED8] text-white font-semibold text-sm flex items-center justify-center gap-2 tap-bounce"
+              >
+                <span>Continue</span>
+                <ArrowRight className="w-4 h-4" />
+              </button>
+            </form>
+          ) : (
+            <div className="space-y-4 modal-pop">
+              <div className="p-3.5 rounded-2xl bg-blue-50/70 dark:bg-blue-950/30 flex items-start gap-2.5">
+                <GraduationCap className="w-5 h-5 text-[#0066FF] shrink-0 mt-0.5" />
+                <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
+                  These details are optional. Adding your combination helps us connect you with classmates in your trade or level.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Age (optional)
+                  </label>
+                  <input
+                    type="number"
+                    min={10}
+                    max={99}
+                    value={age}
+                    onChange={(e) => setAge(e.target.value)}
+                    placeholder="e.g. 17"
+                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-transparent focus:border-[#0066FF] text-sm text-slate-900 dark:text-slate-100 focus:outline-none tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Combination / Class (optional)
+                  </label>
+                  <select
+                    value={combination}
+                    onChange={(e) => setCombination(e.target.value)}
+                    className="w-full px-3 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-transparent focus:border-[#0066FF] text-sm text-slate-900 dark:text-slate-100 focus:outline-none"
+                  >
+                    <option value="">Select combination...</option>
+                    {LYCEE_COMBINATIONS.map((c) => (
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Short Bio (optional)
+                </label>
+                <textarea
+                  rows={2}
+                  maxLength={240}
+                  value={bio}
+                  onChange={(e) => setBio(e.target.value)}
+                  placeholder="Tell classmates a little about you..."
+                  className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 border border-transparent focus:border-[#0066FF] text-sm text-slate-900 dark:text-slate-100 focus:outline-none"
+                />
+              </div>
+
+              {error && (
+                <p className="text-xs font-medium text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/40 px-3.5 py-2.5 rounded-xl">
+                  {error}
+                </p>
+              )}
+
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setSignupStep(1)}
+                  className="w-11 h-11 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center text-slate-700 dark:text-slate-200 shrink-0 tap-bounce"
+                  aria-label="Back"
+                >
+                  <ArrowLeft className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => finalizeSignup(true)}
+                  className="px-4 py-3 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 font-semibold text-xs whitespace-nowrap tap-bounce"
+                >
+                  Skip for now
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => finalizeSignup(false)}
+                  className="flex-1 py-3 rounded-xl bg-[#0066FF] hover:bg-[#1D4ED8] disabled:opacity-60 text-white font-semibold text-sm tap-bounce"
+                >
+                  {busy ? 'Creating...' : 'Create Account'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {mode === 'login' && (
+            <>
+              <div className="flex items-center gap-3 my-5">
+                <div className="flex-1 h-px bg-slate-200 dark:bg-slate-800" />
+                <span className="text-xs text-slate-400">or</span>
+                <div className="flex-1 h-px bg-slate-200 dark:bg-slate-800" />
+              </div>
+
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleGoogleSignIn}
+                className="w-full py-2.5 px-4 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-60 text-slate-800 dark:text-slate-100 font-medium text-sm flex items-center justify-center gap-2.5 tap-bounce"
+              >
+                <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                  <path fill="#4285F4" d="M23.49 12.27c0-.79-.07-1.54-.19-2.27H12v4.51h6.47c-.29 1.48-1.14 2.73-2.4 3.58v3h3.86c2.26-2.09 3.56-5.17 3.56-8.82z" />
+                  <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.86-3c-1.08.72-2.45 1.16-4.07 1.16-3.13 0-5.78-2.11-6.73-4.96H1.29v3.09C3.26 21.3 7.31 24 12 24z" />
+                  <path fill="#FBBC05" d="M5.27 14.29c-.25-.72-.38-1.49-.38-2.29s.14-1.57.38-2.29V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.98-3.09z" />
+                  <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.98 3.09c.95-2.85 3.6-4.96 6.73-4.96z" />
+                </svg>
+                <span>{busy ? 'Connecting to Google...' : 'Continue with Google'}</span>
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+
+      {forgotOpen && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-sm bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 rounded-2xl p-6 shadow-2xl modal-pop">
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="font-display font-bold text-base text-slate-900 dark:text-white">
+                Reset Password
+              </h3>
+              <button
+                type="button"
+                onClick={() => setForgotOpen(false)}
+                className="w-9 h-9 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center text-slate-500"
+                aria-label="Close"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleResetPassword} className="space-y-3">
+              <input
+                type="text"
+                value={forgotId}
+                onChange={(e) => setForgotId(e.target.value)}
+                placeholder="Email or username"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#0066FF]"
+                required
+              />
+              <input
+                type="password"
+                value={forgotNewPw}
+                onChange={(e) => setForgotNewPw(e.target.value)}
+                placeholder="New password (min 6 characters)"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#0066FF]"
+                required
+              />
+              <input
+                type="password"
+                value={forgotConfirm}
+                onChange={(e) => setForgotConfirm(e.target.value)}
+                placeholder="Confirm new password"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#0066FF]"
+                required
+              />
+              {forgotError && (
+                <p className="text-xs text-red-600 dark:text-red-400">{forgotError}</p>
+              )}
+              <button
+                type="submit"
+                className="w-full py-2.5 rounded-xl bg-[#0066FF] hover:bg-[#1D4ED8] text-white font-semibold text-sm tap-bounce"
+              >
+                Update Password
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

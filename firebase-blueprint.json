@@ -1,0 +1,55 @@
+{
+  "entities": {
+    "UserProfileMeta": {
+      "title": "UserProfileMeta",
+      "description": "Lightweight account metadata mirrored for Firebase Auth users without binary media payloads.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID matching the document ID."
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "User display name from Google or profile."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 160,
+          "description": "Verified user email address (PII, owner-only read)."
+        },
+        "combination": {
+          "type": "string",
+          "maxLength": 60,
+          "description": "Optional Lycée de Ruhango trade or class level."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when metadata was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when metadata was last updated."
+        }
+      },
+      "required": ["uid", "displayName", "email", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserProfileMeta"
+      },
+      "description": "Private user metadata document strictly readable and writable only by its authenticated, email-verified owner."
+    }
+  }
+}
