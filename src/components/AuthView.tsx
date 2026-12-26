@@ -11,6 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { BrandEmblem } from './BrandMark';
+import { PWAInstallButton } from './PWAInstallButton';
 import { apiRequest } from '../utils/api';
 import { signInWithGooglePopup, syncUserMetaToFirestore } from '../lib/firebase';
 import {
@@ -605,6 +606,7 @@ export function AuthView({
                 </svg>
                 <span>{busy ? 'Connecting to Google...' : 'Continue with Google'}</span>
               </button>
+              <PWAInstallButton variant="auth" />
             </>
           )}
         </div>

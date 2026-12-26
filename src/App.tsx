@@ -34,6 +34,8 @@ import {
 import { apiRequest, getStoredToken, setStoredToken } from './utils/api';
 import { compressImage } from './utils/media';
 import { firebaseSignOut } from './lib/firebase';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { OfflineIndicator } from './components/OfflineIndicator';
 import type {
   AppNotification,
   AppStatePayload,
@@ -852,6 +854,7 @@ export default function App() {
           onAuthenticated={handleAuthenticated}
           onToast={showToast}
         />
+        <OfflineIndicator />
         <ToastStack toasts={toasts} />
       </>
     );
@@ -970,6 +973,7 @@ export default function App() {
         </div>
 
         <div className="space-y-2 pt-4 border-t border-slate-200 dark:border-slate-800/80">
+          <PWAInstallButton variant="sidebar" />
           <button
             type="button"
             onClick={toggleTheme}
@@ -1025,7 +1029,8 @@ export default function App() {
         >
           <BrandEmblem className="w-9 h-9" />
         </button>
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1 shrink-0">
+          <PWAInstallButton variant="compact" />
           <button
             type="button"
             onClick={() => setCreatePostOpen(true)}
@@ -1278,6 +1283,7 @@ export default function App() {
       />
 
       <LightboxModal src={lightboxSrc} onClose={() => setLightboxSrc(null)} />
+      <OfflineIndicator />
       <ToastStack toasts={toasts} />
     </div>
   );
