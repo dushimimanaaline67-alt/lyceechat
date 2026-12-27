@@ -75,6 +75,61 @@ export interface Mailbox {
   notifications: AppNotification[];
 }
 
+export type StoryPrivacy = 'contacts' | 'except' | 'only';
+
+export type StoryFontId = 'modern' | 'serif' | 'bold' | 'script' | 'mono' | 'editorial';
+export type StoryTextBgMode = 'none' | 'solid' | 'translucent' | 'pill';
+export type StoryTextAlign = 'left' | 'center' | 'right';
+
+export interface StoryTextLayer {
+  id: string;
+  kind: 'text';
+  text: string;
+  x: number; // normalized 0..1 relative to 9:16 canvas
+  y: number; // normalized 0..1 relative to 9:16 canvas
+  fontId: StoryFontId;
+  bold: boolean;
+  italic: boolean;
+  fontSize: number; // px on 360px logical width baseline
+  color: string;
+  bgMode: StoryTextBgMode;
+  bgColor: string;
+  align: StoryTextAlign;
+  rotation: number; // degrees
+  shadow: boolean;
+  scale: number;
+  visible: boolean;
+}
+
+export type StoryStickerCategory =
+  | 'emoji'
+  | 'animated'
+  | 'love'
+  | 'funny'
+  | 'celebration'
+  | 'music'
+  | 'location'
+  | 'datetime';
+
+export interface StoryStickerLayer {
+  id: string;
+  kind: 'sticker';
+  category: StoryStickerCategory;
+  stickerId: string;
+  label: string;
+  sublabel?: string;
+  glyph?: string;
+  accent?: string;
+  animation?: 'pulse' | 'spin' | 'bounce' | 'float' | 'wave' | 'none';
+  x: number; // normalized 0..1
+  y: number; // normalized 0..1
+  scale: number;
+  rotation: number; // degrees
+  visible: boolean;
+}
+
+export type StoryLayer = StoryTextLayer | StoryStickerLayer;
+
 export interface StoryItem {
   id: string;
   userId: string;
@@ -85,6 +140,17 @@ export interface StoryItem {
   createdAt: number;
   seenBy: string[];
   likedBy: string[];
+  durationSec?: number;
+  privacy?: StoryPrivacy;
+  allowedUserIds?: string[];
+  excludedUserIds?: string[];
+  bgStyle?: string;
+  musicLabel?: string;
+  musicUrl?: string;
+  musicStoragePath?: string | null;
+  musicStartSec?: number;
+  musicDurationSec?: number;
+  hasMixedAudio?: boolean;
 }
 
 export interface PostMediaItem {
@@ -158,6 +224,21 @@ export interface VerificationRequestItem {
   reason: string;
   status: 'pending' | 'approved' | 'rejected';
   createdAt: number;
+}
+
+export interface AppGuideItem {
+  id: string;
+  mediaType: 'image' | 'video';
+  title: string;
+  description: string;
+  mediaUrl: string;
+  storagePath?: string | null;
+  createdAt: number;
+}
+
+export interface AppRulesConfig {
+  rulesText: string;
+  updatedAtMs: number;
 }
 
 export interface AppStatePayload {

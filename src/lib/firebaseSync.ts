@@ -20,11 +20,14 @@ import {
   deleteObject,
   getDownloadURL,
   ref as storageRef,
+  uploadBytes,
   uploadString,
 } from 'firebase/storage';
 import { auth, db, isAdminEmail, storage } from './firebase';
 import type {
   AnnouncementItem,
+  AppGuideItem,
+  AppRulesConfig,
   ChatMessage,
   PostAudio,
   PostComment,
@@ -38,8 +41,31 @@ import type {
 
 export const MEDIA_POST_TTL_MS = 10 * 24 * 60 * 60 * 1000; // 10 days for user media & posts
 export const CHAT_TEXT_TTL_MS = 20 * 24 * 60 * 60 * 1000; // 20 days for text chat messages
-export const STORY_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours for stories
+export const STORY_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours for photo + audio stories
+export const STORY_VIDEO_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours for video stories (max 10 MB)
+export const MAX_STORY_VIDEO_BYTES = 10 * 1024 * 1024;
 export const FIRESTORE_MEDIA_CHAR_LIMIT = 330_000; // Safely below 350,000 rule limit
+
+export const DEFAULT_APP_RULES = `Amategeko n'Amabwiriza ya Ikirezi App (Lycée de Ruhango)
+
+1. Imyitwarire & Ikinyabupfura
+- Ikirezi App ni urubuga rw'abanyeshuri, abarimu n'abakozi ba Lycée de Ruhango.
+- Ubutumwa bwo gutukana, gusebanya, urugomo, cyangwa amakuru y'ibinyoma ntibwemewe.
+- Umuntu wese agomba kubaha bagenzi be n'uburenganzira bw'ubuzima bwite.
+
+2. Story (Amakuru y'umunsi)
+- Story y'ifoto (ifite cyangwa itagira umuziki/audio): imara amasaha 24 (umunsi 1), nyuma yaho ifoto na audio bigahita bisibwa kuri Firebase.
+- Story ya video: ntigomba kurenza 10 MB kandi imara amasaha 12 gusa, nyuma yaho igasibwa kuri Firebase.
+- Umu user wese agaragara mu kaziga kamwe gusa kuri Story; iyo ashyizeho nyinshi ziba zibumbiye muri ako kaziga.
+
+3. Posts, Amafoto & Ubutumwa
+- Amafoto, amavideo na posts bisanzwe (bitari pinned) bimara iminsi 10 kuri Firebase.
+- Ubutumwa bw'amagambo (Chat) bumara iminsi 20; amafoto yo muri chat amara iminsi 10.
+- Amakuru ya Profile (izina, username, bio, ifoto ya profile & cover) aguma abitswe gihoraho.
+
+4. Umuziki & Uburenganzira
+- Umukoresha agomba kuba afite uburenganzira ku muziki cyangwa amashusho ashyira kuri Story.
+- Ubuyobozi (Admin: kwitondaapacifique@gmail.com) bufite uburenganzira bwo gusiba post, story cyangwa konti irenze ku mategeko.`;
 
 function canWriteFirestore(): boolean {
   return Boolean(auth.currentUser);
@@ -168,6 +194,24 @@ export async function uploadDataUrlToStorage(
   }
 }
 
+export async function uploadBlobToStorage(
+  path: string,
+  blob: Blob
+): Promise<{ url: string; storagePath: string } | null> {
+  if (!canWriteFirestore() || !blob.size) return null;
+  try {
+    const fileRef = storageRef(storage, path);
+    await withTimeout(
+      uploadBytes(fileRef, blob, { contentType: blob.type || 'application/octet-stream' }),
+      20000
+    );
+    const url = await withTimeout(getDownloadURL(fileRef), 8000);
+    return { url, storagePath: path };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Tries Firebase Storage first; if Storage is unavailable or not yet configured,
  * automatically shrinks images so they sync reliably in real time via Firestore.
@@ -197,7 +241,7 @@ export async function prepareMediaForCloud(
     return null;
   }
 
-  if (kind === 'audio' && rawSrc.length <= Math.min(maxInlineChars, 280_000)) {
+  if (kind === 'audio' && rawSrc.length <= Math.min(maxInlineChars, 330_000)) {
     return { url: rawSrc, storagePath: '', fallbackInline: true };
   }
 
@@ -331,6 +375,9 @@ function mapPostDoc(id: string, data: Record<string, unknown>): PostItem {
 }
 
 function mapStoryDoc(id: string, data: Record<string, unknown>): StoryItem {
+  const privacyRaw = String(data.privacy || 'contacts');
+  const privacy =
+    privacyRaw === 'only' ? 'only' : privacyRaw === 'except' ? 'except' : 'contacts';
   return {
     id: String(data.id || id),
     userId: String(data.userId || ''),
@@ -341,6 +388,21 @@ function mapStoryDoc(id: string, data: Record<string, unknown>): StoryItem {
     createdAt: toIntMs(data.createdAtMs),
     seenBy: Array.isArray(data.seenBy) ? (data.seenBy as unknown[]).map(String) : [],
     likedBy: Array.isArray(data.likedBy) ? (data.likedBy as unknown[]).map(String) : [],
+    durationSec: typeof data.durationSec === 'number' ? data.durationSec : undefined,
+    privacy,
+    allowedUserIds: Array.isArray(data.allowedUserIds)
+      ? (data.allowedUserIds as unknown[]).map(String).slice(0, 500)
+      : [],
+    excludedUserIds: Array.isArray(data.excludedUserIds)
+      ? (data.excludedUserIds as unknown[]).map(String).slice(0, 500)
+      : [],
+    bgStyle: data.bgStyle ? String(data.bgStyle) : undefined,
+    musicLabel: data.musicLabel ? String(data.musicLabel) : undefined,
+    musicUrl: data.musicUrl ? String(data.musicUrl) : undefined,
+    musicStoragePath: data.musicStoragePath ? String(data.musicStoragePath) : null,
+    musicStartSec: typeof data.musicStartSec === 'number' ? data.musicStartSec : undefined,
+    musicDurationSec: typeof data.musicDurationSec === 'number' ? data.musicDurationSec : undefined,
+    hasMixedAudio: Boolean(data.hasMixedAudio),
   };
 }
 
@@ -446,7 +508,11 @@ export function subscribeStories(
       const now = Date.now();
       const items = snap.docs
         .map((d) => mapStoryDoc(d.id, d.data() as Record<string, unknown>))
-        .filter((s) => s.src && now - s.createdAt < STORY_TTL_MS);
+        .filter((s) => {
+          if (!s.src) return false;
+          const ttl = s.mediaType === 'video' ? STORY_VIDEO_TTL_MS : STORY_TTL_MS;
+          return now - s.createdAt < ttl;
+        });
       onChange(items);
     },
     (err) => {
@@ -676,17 +742,28 @@ export async function syncPublicProfileToFirestore(user: UserProfile): Promise<v
       updatedAt: serverTimestamp(),
     });
   } else {
+    const existing = snap.data();
     const patch: Record<string, unknown> = {
       name: safeName,
       username: safeUsername,
       bio: safeBio,
       age: safeAge,
       combination: safeCombo,
-      avatarUrl,
-      coverPhotoUrl,
       lastActiveMs: Math.round(Date.now()),
       updatedAt: serverTimestamp(),
     };
+    // NEVER wipe existing avatarUrl with '' when encoding failed or field wasn't replaced
+    if (avatarUrl) {
+      patch.avatarUrl = avatarUrl;
+    } else if (!existing.avatarUrl && user.avatar === '') {
+      patch.avatarUrl = '';
+    }
+    // Only clear coverPhotoUrl when user explicitly removed it (null)
+    if (coverPhotoUrl) {
+      patch.coverPhotoUrl = coverPhotoUrl;
+    } else if (user.coverPhoto === null) {
+      patch.coverPhotoUrl = '';
+    }
     if (admin) {
       patch.verified = true;
     }
@@ -878,14 +955,19 @@ export async function deletePostFromFirestore(
 
 export async function syncStoryToFirestore(story: StoryItem): Promise<void> {
   if (!canWriteFirestore() || !auth.currentUser || story.userId !== auth.currentUser.uid) {
-    throw new Error('Please verify your email to publish stories online.');
+    throw new Error('Please sign in to publish stories online.');
   }
   const mediaUrl = safeMediaField(story.src);
   if (!mediaUrl) {
     throw new Error('Story media is too large. Enable Firebase Storage or use a smaller photo.');
   }
   const createdAtMs = toIntMs(story.createdAt);
-  await setDoc(doc(db, 'stories', story.id), {
+  const musicUrl = safeMediaField(story.musicUrl);
+  const durationSec = Math.max(1, Math.min(60, Number(story.durationSec || 6)));
+  const musicStartSec = Math.max(0, Math.min(3600, Number(story.musicStartSec || 0)));
+  const musicDurationSec = Math.max(1, Math.min(60, Number(story.musicDurationSec || durationSec)));
+  const ttlMs = story.mediaType === 'video' ? STORY_VIDEO_TTL_MS : STORY_TTL_MS;
+  const payload: Record<string, unknown> = {
     id: story.id,
     userId: story.userId,
     mediaType: story.mediaType,
@@ -894,10 +976,22 @@ export async function syncStoryToFirestore(story: StoryItem): Promise<void> {
     caption: (story.caption || '').slice(0, 240),
     seenBy: (story.seenBy || []).slice(0, 500),
     likedBy: (story.likedBy || []).slice(0, 500),
-    expiresAtMs: Math.round(createdAtMs + STORY_TTL_MS),
+    durationSec,
+    privacy: story.privacy || 'contacts',
+    allowedUserIds: (story.allowedUserIds || []).slice(0, 500),
+    excludedUserIds: (story.excludedUserIds || []).slice(0, 500),
+    bgStyle: (story.bgStyle || '').slice(0, 120),
+    musicLabel: (story.musicLabel || '').slice(0, 120),
+    musicUrl,
+    musicStoragePath: safeStoragePath(story.musicStoragePath),
+    musicStartSec,
+    musicDurationSec,
+    hasMixedAudio: Boolean(story.hasMixedAudio),
+    expiresAtMs: Math.round(createdAtMs + ttlMs),
     createdAtMs,
     createdAt: serverTimestamp(),
-  });
+  };
+  await setDoc(doc(db, 'stories', story.id), payload);
 }
 
 export async function updateStoryEngagementInFirestore(
@@ -917,7 +1011,7 @@ export async function updateStoryCaptionInFirestore(
   caption: string
 ): Promise<void> {
   if (!canWriteFirestore()) {
-    throw new Error('Please verify your email to edit stories.');
+    throw new Error('Please sign in to edit stories.');
   }
   await updateDoc(doc(db, 'stories', storyId), {
     caption: caption.slice(0, 240),
@@ -926,12 +1020,14 @@ export async function updateStoryCaptionInFirestore(
 
 export async function deleteStoryFromFirestore(
   storyId: string,
-  storagePath?: string | null
+  storagePath?: string | null,
+  musicStoragePath?: string | null
 ): Promise<void> {
   if (!canWriteFirestore()) {
-    throw new Error('Please verify your email to delete stories.');
+    throw new Error('Please sign in to delete stories.');
   }
   if (storagePath) await deleteStoragePath(storagePath);
+  if (musicStoragePath) await deleteStoragePath(musicStoragePath);
   await deleteDoc(doc(db, 'stories', storyId));
 }
 
@@ -1140,7 +1236,9 @@ export async function deleteUserAccountFromFirestore(
   );
   for (const d of storiesSnap.docs) {
     const sp = d.data().storagePath ? String(d.data().storagePath) : '';
+    const msp = d.data().musicStoragePath ? String(d.data().musicStoragePath) : '';
     if (sp) await deleteStoragePath(sp);
+    if (msp) await deleteStoragePath(msp);
     await deleteDoc(d.ref);
     result.deletedStories += 1;
   }
@@ -1354,6 +1452,7 @@ export async function runFirestoreRetentionCleanup(): Promise<RetentionCleanupRe
     for (const d of snap.docs) {
       const data = d.data();
       if (data.storagePath) await deleteStoragePath(String(data.storagePath));
+      if (data.musicStoragePath) await deleteStoragePath(String(data.musicStoragePath));
       await deleteDoc(d.ref);
       result.deletedStories += 1;
     }
@@ -1399,4 +1498,97 @@ export async function runFirestoreRetentionCleanup(): Promise<RetentionCleanupRe
   }
 
   return result;
+}
+
+// ---------- App Rules & Usage Guide Media (Admin Editable) ----------
+
+export function subscribeAppRules(
+  onChange: (cfg: AppRulesConfig) => void,
+  onError?: (msg: string) => void
+): Unsubscribe {
+  return onSnapshot(
+    doc(db, 'appSettings', 'rules'),
+    (snap) => {
+      if (!snap.exists()) {
+        onChange({ rulesText: DEFAULT_APP_RULES, updatedAtMs: 0 });
+        return;
+      }
+      const data = snap.data();
+      onChange({
+        rulesText: String(data.rulesText || DEFAULT_APP_RULES),
+        updatedAtMs: toIntMs(data.updatedAtMs || 0),
+      });
+    },
+    (err) => onError?.(formatFirestoreWriteError(err))
+  );
+}
+
+export async function saveAppRulesInFirestore(rulesText: string): Promise<void> {
+  if (!canWriteAsAdmin()) {
+    throw new Error('Admin sign-in with verified email is required.');
+  }
+  await setDoc(doc(db, 'appSettings', 'rules'), {
+    rulesText: rulesText.trim().slice(0, 6000),
+    updatedAtMs: Math.round(Date.now()),
+    updatedBy: auth.currentUser?.uid || '',
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export function subscribeAppGuides(
+  onChange: (guides: AppGuideItem[]) => void,
+  onError?: (msg: string) => void
+): Unsubscribe {
+  const q = query(collection(db, 'appGuides'), orderBy('createdAtMs', 'desc'), limit(50));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items: AppGuideItem[] = snap.docs.map((d) => {
+        const data = d.data();
+        return {
+          id: String(data.id || d.id),
+          title: String(data.title || 'Guide'),
+          description: String(data.description || ''),
+          mediaType: data.mediaType === 'video' ? 'video' : 'image',
+          mediaUrl: String(data.mediaUrl || ''),
+          storagePath: data.storagePath ? String(data.storagePath) : null,
+          createdAt: toIntMs(data.createdAtMs),
+        };
+      });
+      onChange(items);
+    },
+    (err) => onError?.(formatFirestoreWriteError(err))
+  );
+}
+
+export async function createAppGuideInFirestore(item: AppGuideItem): Promise<void> {
+  if (!canWriteAsAdmin()) {
+    throw new Error('Admin sign-in with verified email is required.');
+  }
+  const mediaUrl = safeMediaField(item.mediaUrl);
+  if (!mediaUrl) {
+    throw new Error('Guide media is too large. Enable Firebase Storage or pick a smaller file.');
+  }
+  await setDoc(doc(db, 'appGuides', item.id), {
+    id: item.id,
+    title: item.title.trim().slice(0, 120),
+    description: item.description.trim().slice(0, 600),
+    mediaType: item.mediaType,
+    mediaUrl,
+    storagePath: safeStoragePath(item.storagePath),
+    createdAtMs: toIntMs(item.createdAt),
+    createdBy: auth.currentUser?.uid || '',
+    createdAt: serverTimestamp(),
+  });
+}
+
+export async function deleteAppGuideFromFirestore(
+  id: string,
+  storagePath?: string | null
+): Promise<void> {
+  if (!canWriteAsAdmin()) {
+    throw new Error('Admin sign-in with verified email is required.');
+  }
+  if (storagePath) await deleteStoragePath(storagePath);
+  await deleteDoc(doc(db, 'appGuides', id));
 }

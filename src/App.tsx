@@ -10,6 +10,7 @@ import {
   Moon,
   Plus,
   PlusCircle,
+  Settings,
   ShieldCheck,
   Sun,
 } from 'lucide-react';
@@ -18,6 +19,7 @@ import { BrandEmblem, UserAvatar, VerifiedBadge } from './components/BrandMark';
 import { MessagesView } from './components/MessagesView';
 import { FeedView } from './components/FeedView';
 import { StoryViewerModal } from './components/StoriesBar';
+import { StoryStudio, type StoryPublishPayload } from './components/StoryStudio';
 import { AdminDashboard } from './components/AdminDashboard';
 import {
   ExploreView,
@@ -27,13 +29,29 @@ import {
 import {
   CommentsModal,
   CreatePostModal,
-  CreateStoryModal,
   EditPostModal,
   EditProfileModal,
   LightboxModal,
   PostViewerModal,
 } from './components/Modals';
-import { compressImage } from './utils/media';
+import { ImageCropModal } from './components/ImageCropModal';
+import { SettingsModal, type SettingsTab } from './components/SettingsModal';
+import { WhatsAppNotifBanner, type BannerAlert } from './components/WhatsAppNotifBanner';
+import {
+  applyPersonalization,
+  loadPersonalization,
+  savePersonalization,
+  type PersonalizationPrefs,
+} from './utils/personalization';
+import {
+  loadNotificationPrefs,
+  loadNotifiedIds,
+  recordNotifiedId,
+  saveNotificationPrefs,
+  showSystemNotification,
+  type NotificationPrefs,
+} from './utils/notifications';
+import { MAX_STORY_VIDEO_BYTES } from './utils/storyAudio';
 import {
   auth,
   changeUserPassword,
@@ -47,9 +65,12 @@ import {
 import {
   cleanupDuplicateLyceeAccounts,
   createAnnouncementInFirestore,
+  createAppGuideInFirestore,
   decideVerificationInFirestore,
+  DEFAULT_APP_RULES,
   deleteAllNonAdminAccounts,
   deleteAnnouncementInFirestore,
+  deleteAppGuideFromFirestore,
   deleteMessageFromFirestore,
   deletePostFromFirestore,
   deleteStoryFromFirestore,
@@ -59,11 +80,14 @@ import {
   markMessageSeenInFirestore,
   prepareMediaForCloud,
   runFirestoreRetentionCleanup,
+  saveAppRulesInFirestore,
   saveNoteInFirestore,
   setVerifiedInFirestore,
   submitVerificationRequestToFirestore,
   subscribeAllMessagesForAdmin,
   subscribeAnnouncements,
+  subscribeAppGuides,
+  subscribeAppRules,
   subscribeNotes,
   subscribePosts,
   subscribePublicProfiles,
@@ -80,6 +104,7 @@ import {
   updatePostOwnerFieldsInFirestore,
   updateStoryCaptionInFirestore,
   updateStoryEngagementInFirestore,
+  uploadBlobToStorage,
 } from './lib/firebaseSync';
 import {
   buildUserProfileFromFirebase,
@@ -91,6 +116,7 @@ import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import type {
   AnnouncementItem,
+  AppGuideItem,
   AppNotification,
   AppTab,
   ChatMessage,
@@ -196,11 +222,26 @@ export default function App() {
   const [editProfileOpen, setEditProfileOpen] = useState(false);
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [blockedUserIds, setBlockedUserIds] = useState<string[]>([]);
+
+  // Personalization, Settings, Rules/Guides, Cover Cropper & WhatsApp Notifications
+  const [personalization, setPersonalization] = useState<PersonalizationPrefs>(() =>
+    loadPersonalization()
+  );
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('personalization');
+  const [notifPrefs, setNotifPrefs] = useState<NotificationPrefs>(() => loadNotificationPrefs());
+  const [appRulesText, setAppRulesText] = useState<string>(DEFAULT_APP_RULES);
+  const [appGuides, setAppGuides] = useState<AppGuideItem[]>([]);
+  const [coverCropSrc, setCoverCropSrc] = useState<string | null>(null);
+  const [bannerAlert, setBannerAlert] = useState<BannerAlert | null>(null);
 
   const activePeerRef = useRef<string | null>(null);
   const lastErrorShownRef = useRef<Record<string, number>>({});
   const currentUserRef = useRef<UserProfile | null>(null);
   const cleanedDupLyceeRef = useRef<boolean>(false);
+  const notifBaselineReadyRef = useRef<boolean>(false);
+  const bannerTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     activePeerRef.current = activePeerId;
@@ -242,6 +283,11 @@ export default function App() {
       // Ignore storage errors
     }
   }, [theme]);
+
+  useEffect(() => {
+    applyPersonalization(personalization);
+    savePersonalization(personalization);
+  }, [personalization]);
 
   const showToast = useCallback((text: string) => {
     const id = Date.now() + Math.random();
@@ -368,6 +414,12 @@ export default function App() {
     unsubs.push(subscribeNotes(setNotes, showListenerError));
     unsubs.push(subscribeAnnouncements(setAnnouncements, showListenerError));
     unsubs.push(
+      subscribeAppRules((cfg) => {
+        setAppRulesText(cfg.rulesText || DEFAULT_APP_RULES);
+      }, showListenerError)
+    );
+    unsubs.push(subscribeAppGuides(setAppGuides, showListenerError));
+    unsubs.push(
       subscribeVerificationRequests(
         authIsAdmin && emailVerified,
         authUid,
@@ -447,6 +499,66 @@ export default function App() {
     return Array.from(ids);
   }, [cloudUsers, currentUser, nowTick]);
 
+  // Load persisted blocked users per account
+  useEffect(() => {
+    if (!currentUser?.id) {
+      setBlockedUserIds([]);
+      return;
+    }
+    try {
+      const raw = localStorage.getItem(`ikirezi_blocked_${currentUser.id}`);
+      const parsed = raw ? (JSON.parse(raw) as unknown) : [];
+      setBlockedUserIds(Array.isArray(parsed) ? parsed.map(String) : []);
+    } catch {
+      setBlockedUserIds([]);
+    }
+  }, [currentUser?.id]);
+
+  const handleToggleBlockUser = useCallback(
+    (targetUid: string) => {
+      if (!currentUser?.id || targetUid === currentUser.id) return;
+      setBlockedUserIds((prev) => {
+        const exists = prev.includes(targetUid);
+        const next = exists ? prev.filter((id) => id !== targetUid) : [...prev, targetUid];
+        try {
+          localStorage.setItem(`ikirezi_blocked_${currentUser.id}`, JSON.stringify(next));
+        } catch {
+          // Ignore storage quota errors
+        }
+        const name = users[targetUid]?.name || 'User';
+        showToast(exists ? `Unblocked ${name}.` : `Blocked ${name}. Their stories are now hidden.`);
+        return next;
+      });
+    },
+    [currentUser?.id, users, showToast]
+  );
+
+  // Enforce story privacy audiences & blocked users filter, and group same user's stories together
+  const visibleStories = useMemo(() => {
+    if (!currentUser) return [];
+    const allowed = stories.filter((s) => {
+      if (s.userId === currentUser.id || currentUser.isAdmin) return true;
+      if (blockedUserIds.includes(s.userId)) return false;
+      if (s.excludedUserIds?.includes(currentUser.id)) return false;
+      if (s.privacy === 'only') {
+        return Boolean(s.allowedUserIds?.includes(currentUser.id));
+      }
+      return true;
+    });
+    // Sort so stories from the same user are contiguous and oldest->newest within a user
+    const userLatest = new Map<string, number>();
+    allowed.forEach((s) => {
+      const prev = userLatest.get(s.userId) || 0;
+      if (s.createdAt > prev) userLatest.set(s.userId, s.createdAt);
+    });
+    return [...allowed].sort((a, b) => {
+      if (a.userId === b.userId) return a.createdAt - b.createdAt;
+      if (a.userId === currentUser.id) return -1;
+      if (b.userId === currentUser.id) return 1;
+      return (userLatest.get(b.userId) || 0) - (userLatest.get(a.userId) || 0);
+    });
+  }, [stories, currentUser, blockedUserIds]);
+
   // Build real-time Mailbox for currentUser from Firestore messages + announcements + verification
   const mailbox = useMemo<Mailbox>(() => {
     if (!currentUser) return { chats: {}, notifications: [] };
@@ -517,9 +629,44 @@ export default function App() {
       });
     }
 
+    // Post likes & comments on MY posts
+    posts
+      .filter((p) => p.userId === currentUser.id)
+      .forEach((p) => {
+        p.likedBy
+          .filter((uid) => uid !== currentUser.id)
+          .forEach((uid) => {
+            const nid = `like_${p.id}_${uid}`;
+            notifications.push({
+              id: nid,
+              type: 'like',
+              actorId: uid,
+              text: `liked your post: "${(p.caption || 'photo').slice(0, 40)}"`,
+              refId: p.id,
+              createdAt: p.createdAt + 1,
+              read: readSet.has(nid),
+            });
+          });
+        p.comments
+          .filter((c) => c.userId !== currentUser.id)
+          .slice(-10)
+          .forEach((c) => {
+            const nid = `cmt_${p.id}_${c.id}`;
+            notifications.push({
+              id: nid,
+              type: 'comment',
+              actorId: c.userId,
+              text: `commented: "${(c.text || 'sticker').slice(0, 50)}"`,
+              refId: p.id,
+              createdAt: c.createdAt,
+              read: readSet.has(nid),
+            });
+          });
+      });
+
     notifications.sort((a, b) => b.createdAt - a.createdAt);
-    return { chats, notifications: notifications.slice(0, 50) };
-  }, [currentUser, userMessages, announcements, verificationRequests, activePeerId, readNotifIds, officialProfileId]);
+    return { chats, notifications: notifications.slice(0, 60) };
+  }, [currentUser, userMessages, posts, announcements, verificationRequests, activePeerId, readNotifIds, officialProfileId]);
 
   // Build mailboxes map for Admin Dashboard from real-time adminAllMessages
   const adminMailboxes = useMemo<Record<string, Mailbox>>(() => {
@@ -565,6 +712,75 @@ export default function App() {
       markMessageSeenInFirestore(m.id).catch(() => {});
     });
   }, [currentUser, activePeerId, activeTab, userMessages]);
+
+  // Trigger WhatsApp-style home/lock-screen + interactive heads-up banner for new alerts
+  useEffect(() => {
+    if (!currentUser) {
+      notifBaselineReadyRef.current = false;
+      return;
+    }
+    const items = mailbox.notifications;
+    if (!notifBaselineReadyRef.current) {
+      // Seed baseline after first load so old history never spams the user
+      if (items.length > 0 || userMessages.length > 0 || posts.length > 0) {
+        items.forEach((n) => recordNotifiedId(n.id));
+        notifBaselineReadyRef.current = true;
+      }
+      return;
+    }
+
+    const seenSet = loadNotifiedIds();
+    const fresh = items.find((n) => !n.read && !seenSet.has(n.id));
+    if (!fresh) return;
+    recordNotifiedId(fresh.id);
+
+    const isMsg = fresh.type === 'message' || fresh.type === 'story_reply';
+    const isLikeOrCmt = fresh.type === 'like' || fresh.type === 'comment';
+    const isAnn = fresh.type === 'announcement';
+
+    if (isMsg && !notifPrefs.messages) return;
+    if (isLikeOrCmt && !notifPrefs.likes) return;
+    if (isAnn && !notifPrefs.announcements) return;
+    if (!notifPrefs.osEnabled) return;
+
+    const actor = users[fresh.actorId];
+    const actorName = actor?.name || (isAnn ? 'Lycée de Ruhango' : 'Ikirezi Member');
+
+    // Don't pop banner for the exact chat currently open on screen
+    if (isMsg && activeTab === 'messages' && activePeerRef.current === fresh.actorId && !document.hidden) {
+      return;
+    }
+
+    const mappedType: BannerAlert['type'] = isMsg
+      ? 'message'
+      : fresh.type === 'like'
+        ? 'like'
+        : fresh.type === 'comment'
+          ? 'comment'
+          : 'announcement';
+
+    setBannerAlert({
+      id: fresh.id,
+      type: mappedType,
+      actorId: fresh.actorId,
+      actorName,
+      actorAvatar: actor?.avatar,
+      text: fresh.text,
+      postId: fresh.type === 'like' || fresh.type === 'comment' ? fresh.refId || undefined : undefined,
+    });
+    if (bannerTimerRef.current) window.clearTimeout(bannerTimerRef.current);
+    bannerTimerRef.current = window.setTimeout(() => setBannerAlert(null), 9000);
+
+    // Show OS / Home Screen / Lock Screen PWA Notification
+    showSystemNotification({
+      id: fresh.id,
+      title: actorName,
+      body: fresh.text,
+      icon: actor?.avatar || '/pwa-192x192.png',
+      tag: mappedType === 'message' ? `msg_${fresh.actorId}` : fresh.id,
+      type: mappedType,
+    }).catch(() => {});
+  }, [mailbox.notifications, currentUser, notifPrefs, users, activeTab, userMessages.length, posts.length]);
 
   function persistReadNotifs(nextIds: string[]) {
     const trimmed = nextIds.slice(-150);
@@ -802,46 +1018,111 @@ export default function App() {
     }
   }
 
-  async function handlePublishStory(payload: {
-    mediaType: 'image' | 'video';
-    src: string;
-    caption: string;
-  }) {
+  async function handlePublishStory(payload: StoryPublishPayload) {
     if (!currentUser) return;
     const storyId = makeId('s');
-    const prepared = await prepareMediaForCloud(
-      `stories/${currentUser.id}/${storyId}`,
-      payload.src,
-      payload.mediaType,
-      320_000
-    );
-    if (!prepared) {
-      showToast(
-        payload.mediaType === 'video'
-          ? 'Video upload needs Firebase Storage enabled. Try a smaller photo.'
-          : 'Image is too large for online sync. Try another photo.'
+
+    let finalMediaType: 'image' | 'video' = payload.mediaType;
+    let finalUrl = '';
+    let finalStoragePath = '';
+    let hasMixedAudio = Boolean(payload.hasMixedAudio);
+
+    // 1. Try uploading high-quality rendered video blob to Firebase Storage first
+    if (payload.renderedBlob && payload.renderedBlob.size > 0) {
+      const ext = payload.renderedBlob.type.includes('mp4') ? 'mp4' : 'webm';
+      const uploaded = await uploadBlobToStorage(
+        `stories/${currentUser.id}/${storyId}.${ext}`,
+        payload.renderedBlob
       );
-      return;
+      if (uploaded) {
+        finalMediaType = 'video';
+        finalUrl = uploaded.url;
+        finalStoragePath = uploaded.storagePath;
+      } else if (payload.src.startsWith('data:image/')) {
+        // Fallback to high-quality rendered JPEG when Storage is unavailable
+        finalMediaType = 'image';
+        hasMixedAudio = false;
+      }
+    }
+
+    // 2. Fallback to standard prepareMediaForCloud (Storage + compact Firestore sync)
+    if (!finalUrl) {
+      const prepared = await prepareMediaForCloud(
+        `stories/${currentUser.id}/${storyId}`,
+        payload.src,
+        finalMediaType,
+        320_000
+      );
+      if (!prepared) {
+        throw new Error(
+          finalMediaType === 'video'
+            ? 'Video upload needs Firebase Storage enabled. Try a photo story or smaller clip.'
+            : 'Image is too large for online sync. Try another photo.'
+        );
+      }
+      finalUrl = prepared.url;
+      finalStoragePath = prepared.storagePath || '';
+    }
+
+    // 3. Optional trimmed music upload (ONLY when user explicitly opted in!)
+    let musicUrl = '';
+    let musicStoragePath = '';
+    if (!hasMixedAudio && payload.musicBlob && payload.musicBlob.size > 0) {
+      const upAudio = await uploadBlobToStorage(
+        `stories/${currentUser.id}/${storyId}_audio.wav`,
+        payload.musicBlob
+      );
+      if (upAudio) {
+        musicUrl = upAudio.url;
+        musicStoragePath = upAudio.storagePath;
+      } else if (payload.musicDataUrl && payload.musicDataUrl.length <= 320_000) {
+        musicUrl = payload.musicDataUrl;
+      }
+    } else if (!hasMixedAudio && payload.musicDataUrl && payload.musicDataUrl.length <= 320_000) {
+      musicUrl = payload.musicDataUrl;
     }
 
     const story: StoryItem = {
       id: storyId,
       userId: currentUser.id,
-      mediaType: payload.mediaType,
-      src: prepared.url,
-      storagePath: prepared.storagePath || null,
+      mediaType: finalMediaType,
+      src: finalUrl,
+      storagePath: finalStoragePath || null,
       caption: (payload.caption || '').trim().slice(0, 240),
       createdAt: Date.now(),
       seenBy: [currentUser.id],
       likedBy: [],
+      durationSec: Math.max(3, Math.min(30, Math.round(payload.durationSec || 6))),
+      privacy: payload.privacy || 'contacts',
+      allowedUserIds: payload.allowedUserIds || [],
+      excludedUserIds: payload.excludedUserIds || [],
+      bgStyle: payload.bgStyle || '',
+      musicLabel: payload.musicLabel || '',
+      musicUrl: musicUrl || undefined,
+      musicStoragePath: musicStoragePath || null,
+      musicStartSec: payload.musicStartSec || 0,
+      musicDurationSec: payload.musicDurationSec || 0,
+      hasMixedAudio,
     };
+
     setStories((prev) => [story, ...prev]);
     try {
       await syncStoryToFirestore(story);
-      showToast('Story published online! Expires in 24 hours.');
+      const audienceCount =
+        story.privacy === 'only'
+          ? story.allowedUserIds?.length || 0
+          : Math.max(
+              0,
+              Object.keys(users).length - 1 - (story.excludedUserIds?.length || 0)
+            );
+      showToast(
+        story.mediaType === 'video'
+          ? `Video story published to ${audienceCount} contact${audienceCount === 1 ? '' : 's'}! Expires in 12 hours.`
+          : `Story published to ${audienceCount} contact${audienceCount === 1 ? '' : 's'}! Expires in 24 hours.`
+      );
     } catch (err) {
       setStories((prev) => prev.filter((s) => s.id !== storyId));
-      showToast(formatFirestoreWriteError(err));
+      throw err;
     }
   }
 
@@ -889,7 +1170,7 @@ export default function App() {
     if (!target || (target.userId !== currentUser.id && !currentUser.isAdmin)) return;
     setStories((prev) => prev.filter((s) => s.id !== storyId));
     try {
-      await deleteStoryFromFirestore(storyId, target.storagePath);
+      await deleteStoryFromFirestore(storyId, target.storagePath, target.musicStoragePath);
       showToast('Story deleted online.');
     } catch (err) {
       setStories((prev) => [target, ...prev]);
@@ -1223,18 +1504,24 @@ export default function App() {
         `users/${currentUser.id}/avatar`,
         avatar,
         'image',
-        180_000
+        320_000
       );
-      if (prepared) avatar = prepared.url;
+      if (!prepared) {
+        throw new Error('Ifoto ya profile ni nini cyane. Ongera uyikore crop cyangwa uhitemo indi.');
+      }
+      avatar = prepared.url;
     }
     if (coverPhoto && coverPhoto.startsWith('data:')) {
       const prepared = await prepareMediaForCloud(
         `users/${currentUser.id}/cover`,
         coverPhoto,
         'image',
-        260_000
+        320_000
       );
-      if (prepared) coverPhoto = prepared.url;
+      if (!prepared) {
+        throw new Error('Cover photo ni nini cyane. Ongera uyikore crop cyangwa uhitemo indi.');
+      }
+      coverPhoto = prepared.url;
     }
 
     const updated: UserProfile = {
@@ -1261,15 +1548,28 @@ export default function App() {
     }
   }
 
-  async function handleUploadCoverPhoto(file: File) {
+  function handlePickCoverForCrop(file: File) {
+    if (!currentUser || !file.type.startsWith('image/')) {
+      showToast('Hitamo ifoto (JPG, PNG cyangwa WebP).');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      const dataUrl = String(ev.target?.result || '');
+      if (dataUrl) setCoverCropSrc(dataUrl);
+    };
+    reader.readAsDataURL(file);
+  }
+
+  async function handleConfirmCroppedCover(croppedDataUrl: string) {
     if (!currentUser) return;
+    setCoverCropSrc(null);
     try {
-      const compressed = await compressImage(file, 1000, 0.72);
       const prepared = await prepareMediaForCloud(
         `users/${currentUser.id}/cover`,
-        compressed,
+        croppedDataUrl,
         'image',
-        260_000
+        320_000
       );
       if (!prepared) {
         showToast('Cover photo is too large. Try another image.');
@@ -1279,7 +1579,7 @@ export default function App() {
       setCurrentUser(updated);
       setCloudUsers((prev) => ({ ...prev, [updated.id]: updated }));
       await syncPublicProfileToFirestore(updated);
-      showToast('Cover photo updated online.');
+      showToast('Cover photo updated online!');
     } catch (err) {
       showToast(formatFirestoreWriteError(err));
     }
@@ -1416,6 +1716,103 @@ export default function App() {
     } catch (err) {
       showToast(formatFirestoreWriteError(err));
     }
+  }
+
+  async function handleSaveAppRules(text: string) {
+    if (!currentUser?.isAdmin) return;
+    try {
+      await saveAppRulesInFirestore(text);
+      showToast('Amategeko yabitswe kuri Firebase.');
+    } catch (err) {
+      showToast(formatFirestoreWriteError(err));
+    }
+  }
+
+  async function handleUploadAppGuide(payload: {
+    title: string;
+    description: string;
+    file: File;
+  }) {
+    if (!currentUser?.isAdmin) return;
+    const isVideo = payload.file.type.startsWith('video/');
+    if (isVideo && payload.file.size > MAX_STORY_VIDEO_BYTES) {
+      showToast('Video ntigomba kurenza 10 MB.');
+      return;
+    }
+    const id = makeId('guide');
+    const path = `appGuides/${id}`;
+    let mediaUrl = '';
+    let storagePath: string | null = null;
+
+    if (isVideo) {
+      const up = await uploadBlobToStorage(path, payload.file);
+      if (!up) {
+        showToast('Video upload needs Firebase Storage enabled.');
+        return;
+      }
+      mediaUrl = up.url;
+      storagePath = up.storagePath;
+    } else {
+      const dataUrl = await new Promise<string>((resolve) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => resolve('');
+        reader.readAsDataURL(payload.file);
+      });
+      const prepared = await prepareMediaForCloud(path, dataUrl, 'image', 320_000);
+      if (!prepared) {
+        showToast('Ifoto ni nini cyane. Hitamo indi.');
+        return;
+      }
+      mediaUrl = prepared.url;
+      storagePath = prepared.storagePath || null;
+    }
+
+    try {
+      await createAppGuideInFirestore({
+        id,
+        title: payload.title,
+        description: payload.description,
+        mediaType: isVideo ? 'video' : 'image',
+        mediaUrl,
+        storagePath,
+        createdAt: Date.now(),
+      });
+      showToast('Guide yabitswe kuri Firebase.');
+    } catch (err) {
+      showToast(formatFirestoreWriteError(err));
+    }
+  }
+
+  async function handleDeleteAppGuide(item: AppGuideItem) {
+    if (!currentUser?.isAdmin) return;
+    try {
+      await deleteAppGuideFromFirestore(item.id, item.storagePath);
+      showToast('Guide yasibwe.');
+    } catch (err) {
+      showToast(formatFirestoreWriteError(err));
+    }
+  }
+
+  async function handleTestNotification() {
+    if (!currentUser) return;
+    setBannerAlert({
+      id: `test_${Date.now()}`,
+      type: 'message',
+      actorId: currentUser.id,
+      actorName: 'Ikirezi App',
+      actorAvatar: currentUser.avatar,
+      text: 'Notifications zikora neza! Ubutumwa bwa WhatsApp-style na Likes bizaza hano.',
+    });
+    if (bannerTimerRef.current) window.clearTimeout(bannerTimerRef.current);
+    bannerTimerRef.current = window.setTimeout(() => setBannerAlert(null), 8000);
+    const ok = await showSystemNotification({
+      id: `test_${Date.now()}`,
+      title: 'Ikirezi App',
+      body: 'Notifications zikora neza kuri screen yawe!',
+      type: 'message',
+    });
+    showToast(ok ? 'System notification sent!' : 'Banner shown. Enable browser notification permission for lock-screen alerts.');
   }
 
   async function handleRunCleanup() {
@@ -1619,6 +2016,17 @@ export default function App() {
           <PWAInstallButton variant="sidebar" />
           <button
             type="button"
+            onClick={() => {
+              setSettingsTab('personalization');
+              setSettingsOpen(true);
+            }}
+            className="w-full flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 hover:bg-slate-200/70 dark:hover:bg-slate-800 text-sm font-medium text-slate-700 dark:text-slate-200 tap-bounce"
+          >
+            <Settings className="w-4 h-4 text-[#0066FF]" />
+            <span>Settings & Theme</span>
+          </button>
+          <button
+            type="button"
             onClick={toggleTheme}
             className="w-full flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 hover:bg-slate-200/70 dark:hover:bg-slate-800 text-sm font-medium text-slate-700 dark:text-slate-200 tap-bounce"
           >
@@ -1701,6 +2109,17 @@ export default function App() {
           </button>
           <button
             type="button"
+            onClick={() => {
+              setSettingsTab('personalization');
+              setSettingsOpen(true);
+            }}
+            className="w-9 h-9 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center text-slate-700 dark:text-slate-200 tap-bounce"
+            aria-label="Settings"
+          >
+            <Settings className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
             onClick={toggleTheme}
             className="w-9 h-9 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center tap-bounce"
             aria-label="Toggle theme"
@@ -1761,7 +2180,7 @@ export default function App() {
             isAdmin={Boolean(currentUser.isAdmin)}
             users={users}
             posts={posts}
-            stories={stories}
+            stories={visibleStories}
             notes={notes}
             announcements={announcements}
             dismissedAnnouncementIds={dismissedAnnIds}
@@ -1852,7 +2271,7 @@ export default function App() {
             onToggleFollow={handleToggleFollow}
             onOpenChat={handleOpenChat}
             onOpenEditProfile={() => setEditProfileOpen(true)}
-            onUploadCoverPhoto={handleUploadCoverPhoto}
+            onUploadCoverPhoto={handlePickCoverForCrop}
             onDeleteCoverPhoto={handleDeleteCoverPhoto}
             onOpenPostViewer={setViewerPostId}
             onOpenEditPost={setEditPostId}
@@ -1874,6 +2293,11 @@ export default function App() {
             onlineUserIds={onlineUserIds}
             announcements={announcements}
             verificationRequests={verificationRequests}
+            appRulesText={appRulesText}
+            appGuides={appGuides}
+            onSaveAppRules={handleSaveAppRules}
+            onUploadAppGuide={handleUploadAppGuide}
+            onDeleteAppGuide={handleDeleteAppGuide}
             onResendVerification={handleResendVerification}
             onRefreshVerification={handleRefreshVerification}
             onToggleUserVerified={handleToggleUserVerified}
@@ -1933,7 +2357,7 @@ export default function App() {
 
       {/* Modals & viewers */}
       <StoryViewerModal
-        stories={stories}
+        stories={visibleStories}
         activeIndex={storyViewerIdx}
         users={users}
         currentUserId={currentUser.id}
@@ -1943,6 +2367,7 @@ export default function App() {
         onToggleLike={handleToggleStoryLike}
         onEditCaption={handleEditStoryCaption}
         onDeleteStory={handleDeleteStory}
+        onBlockAuthor={handleToggleBlockUser}
         onOpenProfile={handleOpenProfile}
         onOpenChat={handleOpenChat}
         onReply={async (story, text) => {
@@ -1962,8 +2387,12 @@ export default function App() {
         onToast={showToast}
       />
 
-      <CreateStoryModal
+      <StoryStudio
         open={createStoryOpen}
+        currentUserId={currentUser.id}
+        users={users}
+        blockedUserIds={blockedUserIds}
+        onToggleBlockUser={handleToggleBlockUser}
         onClose={() => setCreateStoryOpen(false)}
         onPublish={handlePublishStory}
         onToast={showToast}
@@ -2001,13 +2430,67 @@ export default function App() {
       />
 
       <EditProfileModal
-        key={editProfileOpen ? `open-${currentUser.coverPhoto || 'none'}` : 'closed'}
+        key={editProfileOpen ? `open-${currentUser.id}` : 'closed'}
         open={editProfileOpen}
         user={currentUser}
         onClose={() => setEditProfileOpen(false)}
         onSaveProfile={handleSaveProfile}
         onChangePassword={handleChangePassword}
         onToast={showToast}
+      />
+
+      <ImageCropModal
+        open={Boolean(coverCropSrc)}
+        src={coverCropSrc}
+        mode="cover"
+        title="Crop Cover Photo"
+        onCancel={() => setCoverCropSrc(null)}
+        onConfirm={handleConfirmCroppedCover}
+      />
+
+      <SettingsModal
+        key={settingsOpen ? `settings-${settingsTab}` : 'settings-closed'}
+        open={settingsOpen}
+        initialTab={settingsTab}
+        user={currentUser}
+        darkMode={theme === 'dark'}
+        onToggleDarkMode={toggleTheme}
+        personalization={personalization}
+        onChangePersonalization={setPersonalization}
+        notifPrefs={notifPrefs}
+        onChangeNotifPrefs={(next) => {
+          setNotifPrefs(next);
+          saveNotificationPrefs(next);
+        }}
+        onTestNotification={handleTestNotification}
+        rulesText={appRulesText}
+        guides={appGuides}
+        onOpenEditProfile={() => setEditProfileOpen(true)}
+        onLogout={handleLogout}
+        onClose={() => setSettingsOpen(false)}
+      />
+
+      <WhatsAppNotifBanner
+        alert={bannerAlert}
+        onDismiss={() => setBannerAlert(null)}
+        onQuickReply={async (peerId, text) => {
+          await handleSendMessage({ receiverId: peerId, text });
+          showToast('Reply sent!');
+        }}
+        onQuickLike={async (peerId) => {
+          await handleSendMessage({ receiverId: peerId, text: '❤️' });
+          showToast('Liked!');
+        }}
+        onOpen={(alert) => {
+          if (alert.type === 'message') {
+            handleOpenChat(alert.actorId);
+          } else if (alert.postId) {
+            setActiveTab('feed');
+            setViewerPostId(alert.postId);
+          } else {
+            setActiveTab('feed');
+          }
+        }}
       />
 
       <LightboxModal src={lightboxSrc} onClose={() => setLightboxSrc(null)} />
