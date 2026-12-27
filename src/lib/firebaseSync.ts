@@ -29,6 +29,8 @@ import type {
   AppGuideItem,
   AppRulesConfig,
   ChatMessage,
+  MonetizationConfig,
+  PayoutRecord,
   PostAudio,
   PostComment,
   PostItem,
@@ -39,33 +41,42 @@ import type {
   VerificationRequestItem,
 } from '../types';
 
+export const DEFAULT_MONETIZATION_CONFIG: MonetizationConfig = {
+  ratePerView: 2,
+  ratePerLike: 10,
+  topPostBonus: 1000,
+  currency: 'RWF',
+  payoutNote: 'Payments are reviewed and sent by Lycée de Ruhango Admin via Mobile Money.',
+  updatedAtMs: 0,
+};
+
 export const MEDIA_POST_TTL_MS = 10 * 24 * 60 * 60 * 1000; // 10 days for user media & posts
 export const CHAT_TEXT_TTL_MS = 20 * 24 * 60 * 60 * 1000; // 20 days for text chat messages
-export const STORY_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours for photo + audio stories
+export const STORY_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours for photo stories
 export const STORY_VIDEO_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours for video stories (max 10 MB)
 export const MAX_STORY_VIDEO_BYTES = 10 * 1024 * 1024;
 export const FIRESTORE_MEDIA_CHAR_LIMIT = 330_000; // Safely below 350,000 rule limit
 
-export const DEFAULT_APP_RULES = `Amategeko n'Amabwiriza ya Ikirezi App (Lycée de Ruhango)
+export const DEFAULT_APP_RULES = `Ikirezi App Rules & Terms of Use (Lycée de Ruhango)
 
-1. Imyitwarire & Ikinyabupfura
-- Ikirezi App ni urubuga rw'abanyeshuri, abarimu n'abakozi ba Lycée de Ruhango.
-- Ubutumwa bwo gutukana, gusebanya, urugomo, cyangwa amakuru y'ibinyoma ntibwemewe.
-- Umuntu wese agomba kubaha bagenzi be n'uburenganzira bw'ubuzima bwite.
+1. Conduct & Respect
+- Ikirezi App is the official campus platform for Lycée de Ruhango students, teachers, and staff.
+- Harassment, hate speech, defamation, violence, and misinformation are strictly prohibited.
+- Everyone must respect fellow members and their privacy at all times.
 
-2. Story (Amakuru y'umunsi)
-- Story y'ifoto (ifite cyangwa itagira umuziki/audio): imara amasaha 24 (umunsi 1), nyuma yaho ifoto na audio bigahita bisibwa kuri Firebase.
-- Story ya video: ntigomba kurenza 10 MB kandi imara amasaha 12 gusa, nyuma yaho igasibwa kuri Firebase.
-- Umu user wese agaragara mu kaziga kamwe gusa kuri Story; iyo ashyizeho nyinshi ziba zibumbiye muri ako kaziga.
+2. Stories (24h & 12h Updates)
+- Photo stories expire automatically after 24 hours (1 day) and are deleted from Firebase.
+- Video stories must not exceed 10 MB and expire automatically after 12 hours, then are deleted from Firebase.
+- Each user appears in a single Story circle; multiple stories from the same user are grouped inside that circle.
 
-3. Posts, Amafoto & Ubutumwa
-- Amafoto, amavideo na posts bisanzwe (bitari pinned) bimara iminsi 10 kuri Firebase.
-- Ubutumwa bw'amagambo (Chat) bumara iminsi 20; amafoto yo muri chat amara iminsi 10.
-- Amakuru ya Profile (izina, username, bio, ifoto ya profile & cover) aguma abitswe gihoraho.
+3. Posts, Media & Messages
+- Regular posts, photos, and videos (unless pinned) are kept on Firebase for 10 days before automatic cleanup.
+- Text chat messages are kept for 20 days; chat photos are kept for 10 days.
+- Profile information (name, username, bio, profile picture, and cover photo) is stored permanently.
 
-4. Umuziki & Uburenganzira
-- Umukoresha agomba kuba afite uburenganzira ku muziki cyangwa amashusho ashyira kuri Story.
-- Ubuyobozi (Admin: kwitondaapacifique@gmail.com) bufite uburenganzira bwo gusiba post, story cyangwa konti irenze ku mategeko.`;
+4. Rights & Moderation
+- Users are responsible for having permission to share any photos or videos they upload.
+- Administration (Admin: kwitondaapacifique@gmail.com) reserves the right to remove any post, story, or account that violates these rules.`;
 
 function canWriteFirestore(): boolean {
   return Boolean(auth.currentUser);
@@ -276,6 +287,7 @@ function mapPublicProfile(id: string, data: Record<string, unknown>): UserProfil
       ? (data.following as unknown[]).map(String).slice(0, 500)
       : [],
     verified: Boolean(data.verified),
+    monetized: Boolean(data.monetized),
     lastActive: toIntMs(data.lastActiveMs),
     isAdmin: ['lycee_de_ruhango', 'ikirezi_admin'].includes(
       String(data.username || '').toLowerCase()
@@ -363,9 +375,11 @@ function mapPostDoc(id: string, data: Record<string, unknown>): PostItem {
     poll,
     reactions,
     reposts: Math.max(0, Math.round(Number(data.reposts || 0))),
+    repostedBy: Array.isArray(data.repostedBy) ? (data.repostedBy as unknown[]).map(String) : [],
     repostedFrom,
     pinned: Boolean(data.pinned),
     likedBy: Array.isArray(data.likedBy) ? (data.likedBy as unknown[]).map(String) : [],
+    viewedBy: Array.isArray(data.viewedBy) ? (data.viewedBy as unknown[]).map(String) : [],
     bookmarkedBy: Array.isArray(data.bookmarkedBy)
       ? (data.bookmarkedBy as unknown[]).map(String)
       : [],
@@ -872,8 +886,10 @@ export async function syncPostToFirestore(post: PostItem): Promise<void> {
     poll: post.poll || null,
     reactions: post.reactions || {},
     reposts: Math.max(0, Math.round(post.reposts || 0)),
+    repostedBy: (post.repostedBy || []).slice(0, 500),
     repostedFrom: post.repostedFrom || null,
     likedBy: (post.likedBy || []).slice(0, 500),
+    viewedBy: (post.viewedBy || []).slice(0, 500),
     bookmarkedBy: (post.bookmarkedBy || []).slice(0, 500),
     comments: (post.comments || []).slice(-200),
     pinned: Boolean(post.pinned),
@@ -916,6 +932,8 @@ export async function updatePostEngagementInFirestore(
   postId: string,
   patch: {
     likedBy?: string[];
+    viewedBy?: string[];
+    repostedBy?: string[];
     bookmarkedBy?: string[];
     reactions?: Record<string, string[]>;
     comments?: PostComment[];
@@ -930,12 +948,26 @@ export async function updatePostEngagementInFirestore(
     updatedAt: serverTimestamp(),
   };
   if (patch.likedBy !== undefined) data.likedBy = patch.likedBy.slice(0, 500);
+  if (patch.viewedBy !== undefined) data.viewedBy = patch.viewedBy.slice(0, 500);
+  if (patch.repostedBy !== undefined) data.repostedBy = patch.repostedBy.slice(0, 500);
   if (patch.bookmarkedBy !== undefined) data.bookmarkedBy = patch.bookmarkedBy.slice(0, 500);
   if (patch.reactions !== undefined) data.reactions = patch.reactions;
   if (patch.comments !== undefined) data.comments = patch.comments.slice(-200);
   if (patch.poll !== undefined) data.poll = patch.poll;
   if (patch.reposts !== undefined) data.reposts = Math.max(0, Math.round(patch.reposts));
   await updateDoc(doc(db, 'posts', postId), data);
+}
+
+export async function recordPostViewInFirestore(postId: string, userId: string): Promise<void> {
+  if (!canWriteFirestore() || !userId) return;
+  try {
+    await updateDoc(doc(db, 'posts', postId), {
+      viewedBy: arrayUnion(userId),
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Ignore transient viewer write errors
+  }
 }
 
 export async function deletePostFromFirestore(
@@ -1592,3 +1624,122 @@ export async function deleteAppGuideFromFirestore(
   if (storagePath) await deleteStoragePath(storagePath);
   await deleteDoc(doc(db, 'appGuides', id));
 }
+
+// ---------- Monetization & Payouts ----------
+
+export async function setMonetizedInFirestore(
+  userId: string,
+  monetized: boolean
+): Promise<void> {
+  if (!canWriteAsAdmin()) {
+    throw new Error('Admin sign-in with verified email is required.');
+  }
+  await updateDoc(doc(db, 'publicProfiles', userId), {
+    monetized: Boolean(monetized),
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export function subscribeMonetizationConfig(
+  onChange: (cfg: MonetizationConfig) => void,
+  onError?: (msg: string) => void
+): Unsubscribe {
+  return onSnapshot(
+    doc(db, 'appSettings', 'monetization'),
+    (snap) => {
+      if (!snap.exists()) {
+        onChange(DEFAULT_MONETIZATION_CONFIG);
+        return;
+      }
+      const d = snap.data();
+      onChange({
+        ratePerView: Math.max(0, Number(d.ratePerView ?? DEFAULT_MONETIZATION_CONFIG.ratePerView)),
+        ratePerLike: Math.max(0, Number(d.ratePerLike ?? DEFAULT_MONETIZATION_CONFIG.ratePerLike)),
+        topPostBonus: Math.max(0, Number(d.topPostBonus ?? DEFAULT_MONETIZATION_CONFIG.topPostBonus)),
+        currency: String(d.currency || 'RWF').slice(0, 12),
+        payoutNote: String(d.payoutNote || DEFAULT_MONETIZATION_CONFIG.payoutNote).slice(0, 300),
+        updatedAtMs: toIntMs(d.updatedAtMs || 0),
+      });
+    },
+    (err) => onError?.(formatFirestoreWriteError(err))
+  );
+}
+
+export async function saveMonetizationConfigInFirestore(
+  cfg: Omit<MonetizationConfig, 'updatedAtMs'>
+): Promise<void> {
+  if (!canWriteAsAdmin()) {
+    throw new Error('Admin sign-in with verified email is required.');
+  }
+  await setDoc(doc(db, 'appSettings', 'monetization'), {
+    ratePerView: Math.max(0, Math.round(Number(cfg.ratePerView || 0) * 100) / 100),
+    ratePerLike: Math.max(0, Math.round(Number(cfg.ratePerLike || 0) * 100) / 100),
+    topPostBonus: Math.max(0, Math.round(Number(cfg.topPostBonus || 0))),
+    currency: (cfg.currency || 'RWF').trim().slice(0, 12) || 'RWF',
+    payoutNote: (cfg.payoutNote || '').trim().slice(0, 300),
+    updatedBy: auth.currentUser?.uid || '',
+    updatedAtMs: Math.round(Date.now()),
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export function subscribePayoutRecords(
+  userId: string,
+  isAdmin: boolean,
+  onChange: (records: PayoutRecord[]) => void,
+  onError?: (msg: string) => void
+): Unsubscribe {
+  const q = isAdmin
+    ? query(collection(db, 'payoutRecords'), orderBy('createdAtMs', 'desc'), limit(200))
+    : query(
+        collection(db, 'payoutRecords'),
+        where('userId', '==', userId),
+        limit(100)
+      );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items: PayoutRecord[] = snap.docs
+        .map((docSnap) => {
+          const d = docSnap.data();
+          return {
+            id: String(d.id || docSnap.id),
+            userId: String(d.userId || ''),
+            amount: Math.max(0, Number(d.amount || 0)),
+            currency: String(d.currency || 'RWF'),
+            postId: d.postId ? String(d.postId) : '',
+            note: String(d.note || ''),
+            createdAt: toIntMs(d.createdAtMs),
+          };
+        })
+        .sort((a, b) => b.createdAt - a.createdAt);
+      onChange(items);
+    },
+    (err) => onError?.(formatFirestoreWriteError(err))
+  );
+}
+
+export async function createPayoutRecordInFirestore(record: PayoutRecord): Promise<void> {
+  if (!canWriteAsAdmin()) {
+    throw new Error('Admin sign-in with verified email is required.');
+  }
+  await setDoc(doc(db, 'payoutRecords', record.id), {
+    id: record.id,
+    userId: record.userId,
+    amount: Math.max(1, Math.round(record.amount)),
+    currency: (record.currency || 'RWF').trim().slice(0, 12) || 'RWF',
+    postId: (record.postId || '').slice(0, 128),
+    note: (record.note || '').trim().slice(0, 240),
+    createdAtMs: toIntMs(record.createdAt),
+    createdBy: auth.currentUser?.uid || '',
+    createdAt: serverTimestamp(),
+  });
+}
+
+export async function deletePayoutRecordInFirestore(payoutId: string): Promise<void> {
+  if (!canWriteAsAdmin()) {
+    throw new Error('Admin sign-in with verified email is required.');
+  }
+  await deleteDoc(doc(db, 'payoutRecords', payoutId));
+}
+

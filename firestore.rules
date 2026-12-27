@@ -71,6 +71,7 @@ service cloud.firestore {
         && (!('followers' in data) || isValidStringList(data.followers, 500))
         && (!('following' in data) || isValidStringList(data.following, 500))
         && data.verified is bool
+        && (!('monetized' in data) || data.monetized is bool)
         && (!('lastActiveMs' in data) || data.lastActiveMs is int)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -96,7 +97,9 @@ service cloud.firestore {
         && (!('reactions' in data) || data.reactions is map)
         && (!('reposts' in data) || (data.reposts is int && data.reposts >= 0))
         && (!('repostedFrom' in data) || data.repostedFrom == null || data.repostedFrom is map)
+        && (!('repostedBy' in data) || isValidStringList(data.repostedBy, 500))
         && (!('likedBy' in data) || isValidStringList(data.likedBy, 500))
+        && (!('viewedBy' in data) || isValidStringList(data.viewedBy, 500))
         && (!('bookmarkedBy' in data) || isValidStringList(data.bookmarkedBy, 500))
         && (!('comments' in data) || (data.comments is list && data.comments.size() <= 200))
         && data.pinned is bool
@@ -238,9 +241,10 @@ service cloud.firestore {
         && isValidId(userId)
         && isOwner(userId)
         && incoming().keys().hasAll(['uid', 'name', 'username', 'verified', 'createdAt', 'updatedAt'])
-        && incoming().keys().hasOnly(['uid', 'name', 'username', 'bio', 'age', 'combination', 'avatarUrl', 'coverPhotoUrl', 'followers', 'following', 'verified', 'lastActiveMs', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['uid', 'name', 'username', 'bio', 'age', 'combination', 'avatarUrl', 'coverPhotoUrl', 'followers', 'following', 'verified', 'monetized', 'lastActiveMs', 'createdAt', 'updatedAt'])
         && isValidPublicProfile(incoming(), userId)
         && (incoming().verified == false || isAdmin())
+        && (!('monetized' in incoming()) || incoming().monetized == false || isAdmin())
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
@@ -253,6 +257,7 @@ service cloud.firestore {
           (isOwner(userId)
             && isValidPublicProfile(incoming(), userId)
             && (incoming().verified == existing().verified || isAdmin())
+            && (!('monetized' in incoming()) || (('monetized' in existing()) ? incoming().monetized == existing().monetized : incoming().monetized == false) || isAdmin())
             && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'username', 'bio', 'age', 'combination', 'avatarUrl', 'coverPhotoUrl', 'following', 'lastActiveMs', 'verified', 'updatedAt']))
           || (incoming().verified == existing().verified
             && incoming().diff(existing()).affectedKeys().hasOnly(['followers', 'updatedAt'])
@@ -266,7 +271,8 @@ service cloud.firestore {
               )
             ))
           || (isAdmin()
-            && incoming().diff(existing()).affectedKeys().hasOnly(['verified', 'updatedAt']))
+            && isValidPublicProfile(incoming(), userId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['verified', 'monetized', 'updatedAt']))
         );
 
       allow delete: if isAdmin() && isValidId(userId);
@@ -280,7 +286,7 @@ service cloud.firestore {
       allow create: if isSignedIn()
         && isValidId(postId)
         && incoming().keys().hasAll(['id', 'userId', 'caption', 'mediaType', 'pinned', 'expiresAtMs', 'createdAtMs', 'createdAt', 'updatedAt'])
-        && incoming().keys().hasOnly(['id', 'userId', 'location', 'caption', 'mediaUrls', 'mediaTypes', 'storagePaths', 'mediaType', 'audioLabel', 'audioUrl', 'audioStartSec', 'audioDurationSec', 'poll', 'reactions', 'reposts', 'repostedFrom', 'likedBy', 'bookmarkedBy', 'comments', 'pinned', 'expiresAtMs', 'createdAtMs', 'createdAt', 'updatedAt'])
+        && incoming().keys().hasOnly(['id', 'userId', 'location', 'caption', 'mediaUrls', 'mediaTypes', 'storagePaths', 'mediaType', 'audioLabel', 'audioUrl', 'audioStartSec', 'audioDurationSec', 'poll', 'reactions', 'reposts', 'repostedBy', 'repostedFrom', 'likedBy', 'viewedBy', 'bookmarkedBy', 'comments', 'pinned', 'expiresAtMs', 'createdAtMs', 'createdAt', 'updatedAt'])
         && isValidPost(incoming(), postId)
         && incoming().userId == request.auth.uid
         && incoming().createdAt == request.time
@@ -297,7 +303,7 @@ service cloud.firestore {
         && (
           ((isOwner(existing().userId) || isAdmin())
             && incoming().diff(existing()).affectedKeys().hasOnly(['caption', 'location', 'pinned', 'mediaUrls', 'mediaTypes', 'storagePaths', 'audioLabel', 'audioUrl', 'audioStartSec', 'audioDurationSec', 'updatedAt']))
-          || incoming().diff(existing()).affectedKeys().hasOnly(['likedBy', 'bookmarkedBy', 'reactions', 'comments', 'poll', 'reposts', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['likedBy', 'viewedBy', 'repostedBy', 'bookmarkedBy', 'reactions', 'comments', 'poll', 'reposts', 'updatedAt'])
         );
 
       allow delete: if isSignedIn()
@@ -455,21 +461,32 @@ service cloud.firestore {
       allow delete: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
     }
 
-    // 9. App rules & usage terms (all signed-in read; admin only writes)
+    // 9. App settings (rules & monetization rates — all signed-in read; admin only writes)
     match /appSettings/{docId} {
       allow get: if isSignedIn() && isValidId(docId);
       allow list: if isSignedIn();
 
       allow create, update: if isAdmin()
         && isValidId(docId)
-        && incoming().keys().hasAll(['rulesText', 'updatedBy', 'updatedAtMs', 'updatedAt'])
-        && incoming().keys().hasOnly(['rulesText', 'updatedBy', 'updatedAtMs', 'updatedAt'])
-        && incoming().rulesText is string
-        && incoming().rulesText.size() <= 6000
         && incoming().updatedBy is string
         && incoming().updatedBy.size() <= 80
         && incoming().updatedAtMs is int
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && (
+          (docId == 'rules'
+            && incoming().keys().hasAll(['rulesText', 'updatedBy', 'updatedAtMs', 'updatedAt'])
+            && incoming().keys().hasOnly(['rulesText', 'updatedBy', 'updatedAtMs', 'updatedAt'])
+            && incoming().rulesText is string
+            && incoming().rulesText.size() <= 6000)
+          || (docId == 'monetization'
+            && incoming().keys().hasAll(['ratePerView', 'ratePerLike', 'topPostBonus', 'currency', 'payoutNote', 'updatedBy', 'updatedAtMs', 'updatedAt'])
+            && incoming().keys().hasOnly(['ratePerView', 'ratePerLike', 'topPostBonus', 'currency', 'payoutNote', 'updatedBy', 'updatedAtMs', 'updatedAt'])
+            && incoming().ratePerView is number && incoming().ratePerView >= 0 && incoming().ratePerView <= 100000
+            && incoming().ratePerLike is number && incoming().ratePerLike >= 0 && incoming().ratePerLike <= 100000
+            && incoming().topPostBonus is number && incoming().topPostBonus >= 0 && incoming().topPostBonus <= 10000000
+            && incoming().currency is string && incoming().currency.size() >= 1 && incoming().currency.size() <= 12
+            && incoming().payoutNote is string && incoming().payoutNote.size() <= 300)
+        );
 
       allow delete: if isAdmin() && isValidId(docId);
     }
@@ -498,6 +515,28 @@ service cloud.firestore {
         && incoming().createdAt == request.time;
 
       allow delete: if isAdmin() && isValidId(guideId);
+    }
+
+    // 11. Creator monetization payout records (admin writes; owner or admin reads)
+    match /payoutRecords/{payoutId} {
+      allow get: if isSignedIn() && isValidId(payoutId) && (isOwner(existing().userId) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+
+      allow create: if isAdmin()
+        && isValidId(payoutId)
+        && incoming().keys().hasAll(['id', 'userId', 'amount', 'currency', 'createdAtMs', 'createdAt'])
+        && incoming().keys().hasOnly(['id', 'userId', 'amount', 'currency', 'postId', 'note', 'createdAtMs', 'createdBy', 'createdAt'])
+        && incoming().id == payoutId
+        && incoming().userId is string && isValidId(incoming().userId)
+        && incoming().amount is number && incoming().amount > 0 && incoming().amount <= 100000000
+        && incoming().currency is string && incoming().currency.size() >= 1 && incoming().currency.size() <= 12
+        && (!('postId' in incoming()) || (incoming().postId is string && incoming().postId.size() <= 128))
+        && (!('note' in incoming()) || (incoming().note is string && incoming().note.size() <= 240))
+        && (!('createdBy' in incoming()) || (incoming().createdBy is string && incoming().createdBy.size() <= 80))
+        && incoming().createdAtMs is int
+        && incoming().createdAt == request.time;
+
+      allow delete: if isAdmin() && isValidId(payoutId);
     }
   }
 }

@@ -314,7 +314,7 @@ export function AuthView({
               Lycée de Ruhango Ikirezi
             </h1>
             <p className="text-sm text-blue-100/90 leading-relaxed">
-              Education For Development — connect with classmates, share 24-hour stories, audio posts, and official campus updates.
+              Education For Development — connect with classmates, share 24-hour stories, photo & video posts, and official campus updates.
             </p>
           </div>
         </div>

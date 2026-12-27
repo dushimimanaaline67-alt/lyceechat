@@ -37,6 +37,8 @@ import {
 import { ImageCropModal } from './components/ImageCropModal';
 import { SettingsModal, type SettingsTab } from './components/SettingsModal';
 import { WhatsAppNotifBanner, type BannerAlert } from './components/WhatsAppNotifBanner';
+import { NotificationPermissionPrompt } from './components/NotificationPermissionPrompt';
+import { MonetizationModal } from './components/MonetizationModal';
 import {
   applyPersonalization,
   loadPersonalization,
@@ -44,6 +46,7 @@ import {
   type PersonalizationPrefs,
 } from './utils/personalization';
 import {
+  getNotificationPermission,
   loadNotificationPrefs,
   loadNotifiedIds,
   recordNotifiedId,
@@ -66,12 +69,15 @@ import {
   cleanupDuplicateLyceeAccounts,
   createAnnouncementInFirestore,
   createAppGuideInFirestore,
+  createPayoutRecordInFirestore,
   decideVerificationInFirestore,
   DEFAULT_APP_RULES,
+  DEFAULT_MONETIZATION_CONFIG,
   deleteAllNonAdminAccounts,
   deleteAnnouncementInFirestore,
   deleteAppGuideFromFirestore,
   deleteMessageFromFirestore,
+  deletePayoutRecordInFirestore,
   deletePostFromFirestore,
   deleteStoryFromFirestore,
   deleteUserAccountFromFirestore,
@@ -79,16 +85,21 @@ import {
   formatFirestoreWriteError,
   markMessageSeenInFirestore,
   prepareMediaForCloud,
+  recordPostViewInFirestore,
   runFirestoreRetentionCleanup,
   saveAppRulesInFirestore,
+  saveMonetizationConfigInFirestore,
   saveNoteInFirestore,
+  setMonetizedInFirestore,
   setVerifiedInFirestore,
   submitVerificationRequestToFirestore,
   subscribeAllMessagesForAdmin,
   subscribeAnnouncements,
   subscribeAppGuides,
   subscribeAppRules,
+  subscribeMonetizationConfig,
   subscribeNotes,
+  subscribePayoutRecords,
   subscribePosts,
   subscribePublicProfiles,
   subscribeStories,
@@ -121,7 +132,8 @@ import type {
   AppTab,
   ChatMessage,
   Mailbox,
-  PostAudio,
+  MonetizationConfig,
+  PayoutRecord,
   PostComment,
   PostItem,
   PostMediaItem,
@@ -235,6 +247,12 @@ export default function App() {
   const [appGuides, setAppGuides] = useState<AppGuideItem[]>([]);
   const [coverCropSrc, setCoverCropSrc] = useState<string | null>(null);
   const [bannerAlert, setBannerAlert] = useState<BannerAlert | null>(null);
+  const [notifPromptOpen, setNotifPromptOpen] = useState(false);
+  const [monetizationConfig, setMonetizationConfig] = useState<MonetizationConfig>(
+    DEFAULT_MONETIZATION_CONFIG
+  );
+  const [payoutRecords, setPayoutRecords] = useState<PayoutRecord[]>([]);
+  const [monetizeOpen, setMonetizeOpen] = useState(false);
 
   const activePeerRef = useRef<string | null>(null);
   const lastErrorShownRef = useRef<Record<string, number>>({});
@@ -308,6 +326,26 @@ export default function App() {
     [showToast]
   );
 
+  // Prompt user to allow notifications when opening the app if not yet allowed
+  useEffect(() => {
+    if (!currentUser) {
+      setNotifPromptOpen(false);
+      return;
+    }
+    if (getNotificationPermission() !== 'default') return;
+    try {
+      if (sessionStorage.getItem('ikirezi_notif_prompt_dismissed') === '1') return;
+    } catch {
+      // Ignore
+    }
+    const timer = window.setTimeout(() => {
+      if (getNotificationPermission() === 'default') {
+        setNotifPromptOpen(true);
+      }
+    }, 900);
+    return () => window.clearTimeout(timer);
+  }, [currentUser?.id]);
+
   // Firebase Auth listener
   useEffect(() => {
     const unsub = subscribeToAuthState((fbUser) => {
@@ -322,6 +360,8 @@ export default function App() {
         setVerificationRequests([]);
         setUserMessages([]);
         setAdminAllMessages([]);
+        setPayoutRecords([]);
+        setMonetizeOpen(false);
         setActivePeerId(null);
         setBooting(false);
         return;
@@ -419,6 +459,15 @@ export default function App() {
       }, showListenerError)
     );
     unsubs.push(subscribeAppGuides(setAppGuides, showListenerError));
+    unsubs.push(subscribeMonetizationConfig(setMonetizationConfig, showListenerError));
+    unsubs.push(
+      subscribePayoutRecords(
+        authUid,
+        authIsAdmin && emailVerified,
+        setPayoutRecords,
+        showListenerError
+      )
+    );
     unsubs.push(
       subscribeVerificationRequests(
         authIsAdmin && emailVerified,
@@ -1025,7 +1074,6 @@ export default function App() {
     let finalMediaType: 'image' | 'video' = payload.mediaType;
     let finalUrl = '';
     let finalStoragePath = '';
-    let hasMixedAudio = Boolean(payload.hasMixedAudio);
 
     // 1. Try uploading high-quality rendered video blob to Firebase Storage first
     if (payload.renderedBlob && payload.renderedBlob.size > 0) {
@@ -1041,7 +1089,6 @@ export default function App() {
       } else if (payload.src.startsWith('data:image/')) {
         // Fallback to high-quality rendered JPEG when Storage is unavailable
         finalMediaType = 'image';
-        hasMixedAudio = false;
       }
     }
 
@@ -1064,24 +1111,6 @@ export default function App() {
       finalStoragePath = prepared.storagePath || '';
     }
 
-    // 3. Optional trimmed music upload (ONLY when user explicitly opted in!)
-    let musicUrl = '';
-    let musicStoragePath = '';
-    if (!hasMixedAudio && payload.musicBlob && payload.musicBlob.size > 0) {
-      const upAudio = await uploadBlobToStorage(
-        `stories/${currentUser.id}/${storyId}_audio.wav`,
-        payload.musicBlob
-      );
-      if (upAudio) {
-        musicUrl = upAudio.url;
-        musicStoragePath = upAudio.storagePath;
-      } else if (payload.musicDataUrl && payload.musicDataUrl.length <= 320_000) {
-        musicUrl = payload.musicDataUrl;
-      }
-    } else if (!hasMixedAudio && payload.musicDataUrl && payload.musicDataUrl.length <= 320_000) {
-      musicUrl = payload.musicDataUrl;
-    }
-
     const story: StoryItem = {
       id: storyId,
       userId: currentUser.id,
@@ -1097,12 +1126,6 @@ export default function App() {
       allowedUserIds: payload.allowedUserIds || [],
       excludedUserIds: payload.excludedUserIds || [],
       bgStyle: payload.bgStyle || '',
-      musicLabel: payload.musicLabel || '',
-      musicUrl: musicUrl || undefined,
-      musicStoragePath: musicStoragePath || null,
-      musicStartSec: payload.musicStartSec || 0,
-      musicDurationSec: payload.musicDurationSec || 0,
-      hasMixedAudio,
     };
 
     setStories((prev) => [story, ...prev]);
@@ -1182,7 +1205,6 @@ export default function App() {
     media: PostMediaItem[];
     caption: string;
     location: string;
-    audio: PostAudio | null;
     poll: { question: string; options: { text: string }[] } | null;
   }) {
     if (!currentUser) return;
@@ -1217,31 +1239,12 @@ export default function App() {
       });
     }
 
-    let preparedAudio: PostAudio | null = null;
-    if (payload.audio) {
-      const upAudio = await prepareMediaForCloud(
-        `posts/${currentUser.id}/${postId}_audio`,
-        payload.audio.src,
-        'audio',
-        220_000
-      );
-      if (upAudio) {
-        preparedAudio = {
-          ...payload.audio,
-          src: upAudio.url,
-          storagePath: upAudio.storagePath || null,
-        };
-      } else {
-        showToast('Audio clip is too large without Firebase Storage. Publishing post without audio.');
-      }
-    }
-
     const post: PostItem = {
       id: postId,
       userId: currentUser.id,
       location: (payload.location || 'Ruhango, Rwanda').trim().slice(0, 80),
       media: uploadedMedia,
-      audio: preparedAudio,
+      audio: null,
       poll: payload.poll
         ? {
             question: payload.poll.question,
@@ -1251,10 +1254,12 @@ export default function App() {
         : null,
       reactions: {},
       reposts: 0,
+      repostedBy: [],
       repostedFrom: null,
       pinned: false,
       caption: (payload.caption || '').trim().slice(0, 1200),
       likedBy: [],
+      viewedBy: [currentUser.id],
       bookmarkedBy: [],
       createdAt: Date.now(),
       comments: [],
@@ -1323,39 +1328,59 @@ export default function App() {
     }
   }
 
+  const handleRecordPostView = useCallback(
+    (postId: string) => {
+      if (!currentUserRef.current) return;
+      const uid = currentUserRef.current.id;
+      setPosts((prev) =>
+        prev.map((p) => {
+          if (p.id !== postId) return p;
+          const viewed = p.viewedBy || [];
+          if (viewed.includes(uid)) return p;
+          return { ...p, viewedBy: [...viewed, uid] };
+        })
+      );
+      recordPostViewInFirestore(postId, uid).catch(() => {});
+    },
+    []
+  );
+
   async function handleRepost(postId: string) {
     if (!currentUser) return;
     const target = posts.find((p) => p.id === postId);
     if (!target) return;
-    const origAuthor = users[target.userId];
-    const clone: PostItem = {
-      ...target,
-      id: makeId('p'),
-      userId: currentUser.id,
-      pinned: false,
-      reposts: 0,
-      repostedFrom: {
-        userId: target.userId,
-        username: origAuthor?.username || 'member',
-      },
-      likedBy: [],
-      bookmarkedBy: [],
-      reactions: {},
-      comments: [],
-      createdAt: Date.now(),
-    };
-    setPosts((prev) => [
-      clone,
-      ...prev.map((p) => (p.id === postId ? { ...p, reposts: p.reposts + 1 } : p)),
-    ]);
+    const currentList = target.repostedBy || [];
+    const already = currentList.includes(currentUser.id);
+    const nextList = already
+      ? currentList.filter((id) => id !== currentUser.id)
+      : [...currentList, currentUser.id];
+    const nextCount = already
+      ? Math.max(0, nextList.length, (target.reposts || 0) - 1)
+      : Math.max(nextList.length, (target.reposts || 0) + 1);
+
+    setPosts((prev) =>
+      prev.map((p) =>
+        p.id === postId ? { ...p, repostedBy: nextList, reposts: nextCount } : p
+      )
+    );
     try {
-      await Promise.all([
-        syncPostToFirestore(clone),
-        updatePostEngagementInFirestore(postId, { reposts: target.reposts + 1 }),
-      ]);
-      showToast('Reposted to HOME.');
+      await updatePostEngagementInFirestore(postId, {
+        repostedBy: nextList,
+        reposts: nextCount,
+      });
+      showToast(
+        already
+          ? 'Repost removed.'
+          : 'Reposted! Your followers can now see this post without copying it to your profile.'
+      );
     } catch (err) {
-      setPosts((prev) => prev.filter((p) => p.id !== clone.id));
+      setPosts((prev) =>
+        prev.map((p) =>
+          p.id === postId
+            ? { ...p, repostedBy: currentList, reposts: target.reposts }
+            : p
+        )
+      );
       showToast(formatFirestoreWriteError(err));
     }
   }
@@ -1403,21 +1428,11 @@ export default function App() {
 
   async function handleEditPost(
     postId: string,
-    payload: { caption: string; location: string; audio?: PostAudio | null }
+    payload: { caption: string; location: string }
   ) {
     if (!currentUser) return;
     const target = posts.find((p) => p.id === postId);
     if (!target || (target.userId !== currentUser.id && !currentUser.isAdmin)) return;
-    let nextAudio = payload.audio;
-    if (nextAudio && nextAudio.src.startsWith('data:')) {
-      const prepared = await prepareMediaForCloud(
-        `posts/${currentUser.id}/${postId}_audio`,
-        nextAudio.src,
-        'audio',
-        220_000
-      );
-      nextAudio = prepared ? { ...nextAudio, src: prepared.url } : null;
-    }
     setPosts((prev) =>
       prev.map((p) =>
         p.id === postId
@@ -1425,7 +1440,6 @@ export default function App() {
               ...p,
               caption: payload.caption,
               location: payload.location,
-              audio: nextAudio !== undefined ? nextAudio : p.audio,
             }
           : p
       )
@@ -1434,7 +1448,6 @@ export default function App() {
       await updatePostOwnerFieldsInFirestore(postId, {
         caption: payload.caption,
         location: payload.location,
-        audio: nextAudio,
       });
       showToast('Post updated online.');
     } catch (err) {
@@ -1644,6 +1657,71 @@ export default function App() {
     }
   }
 
+  async function handleToggleUserMonetized(userId: string) {
+    if (!currentUser?.isAdmin) return;
+    const target = users[userId];
+    if (!target) return;
+    const nextMonetized = !target.monetized;
+    try {
+      await setMonetizedInFirestore(userId, nextMonetized);
+      showToast(
+        nextMonetized
+          ? `Monetization enabled for ${target.name}.`
+          : `Monetization disabled for ${target.name}.`
+      );
+    } catch (err) {
+      showToast(formatFirestoreWriteError(err));
+    }
+  }
+
+  async function handleSaveMonetizationConfig(
+    cfg: Omit<MonetizationConfig, 'updatedAtMs'>
+  ) {
+    if (!currentUser?.isAdmin) return;
+    try {
+      await saveMonetizationConfigInFirestore(cfg);
+      showToast('Monetization rates saved.');
+    } catch (err) {
+      showToast(formatFirestoreWriteError(err));
+    }
+  }
+
+  async function handleCreatePayout(payload: {
+    userId: string;
+    amount: number;
+    postId?: string;
+    note: string;
+  }) {
+    if (!currentUser?.isAdmin) return;
+    const record: PayoutRecord = {
+      id: makeId('pay'),
+      userId: payload.userId,
+      amount: Math.max(1, Math.round(payload.amount)),
+      currency: monetizationConfig.currency || 'RWF',
+      postId: payload.postId || '',
+      note: payload.note,
+      createdAt: Date.now(),
+    };
+    try {
+      await createPayoutRecordInFirestore(record);
+      showToast(
+        `Recorded ${record.amount.toLocaleString()} ${record.currency} payout.`
+      );
+    } catch (err) {
+      showToast(formatFirestoreWriteError(err));
+    }
+  }
+
+  async function handleDeletePayout(payoutId: string) {
+    if (!currentUser?.isAdmin) return;
+    try {
+      await deletePayoutRecordInFirestore(payoutId);
+      showToast('Payout record deleted.');
+    } catch (err) {
+      showToast(formatFirestoreWriteError(err));
+    }
+  }
+
   async function handleDeleteUserAccount(userId: string) {
     if (!currentUser?.isAdmin) return;
     try {
@@ -1722,7 +1800,7 @@ export default function App() {
     if (!currentUser?.isAdmin) return;
     try {
       await saveAppRulesInFirestore(text);
-      showToast('Amategeko yabitswe kuri Firebase.');
+      showToast('App rules saved to Firebase.');
     } catch (err) {
       showToast(formatFirestoreWriteError(err));
     }
@@ -2144,7 +2222,11 @@ export default function App() {
       {/* Main view area */}
       <main
         className={`flex-1 lg:ml-64 xl:ml-[272px] ${
-          activeTab === 'messages' ? 'pb-16 lg:pb-0' : 'pb-20 lg:pb-8'
+          activeTab === 'messages'
+            ? activePeerId
+              ? 'pb-0 md:pb-16 lg:pb-0'
+              : 'pb-16 lg:pb-0'
+            : 'pb-20 lg:pb-8'
         }`}
       >
         {currentUser.isAdmin && !emailVerified && activeTab !== 'admin' && (
@@ -2201,6 +2283,7 @@ export default function App() {
             onToggleBookmark={handleToggleBookmark}
             onReact={handleReact}
             onRepost={handleRepost}
+            onRecordView={handleRecordPostView}
             onVotePoll={handleVotePoll}
             onOpenComments={setCommentPostId}
             onOpenPostViewer={setViewerPostId}
@@ -2279,6 +2362,7 @@ export default function App() {
             onTogglePinPost={handleTogglePinPost}
             verificationRequest={myVerifyReq}
             onRequestVerification={handleRequestVerification}
+            onOpenMonetize={() => setMonetizeOpen(true)}
           />
         )}
 
@@ -2295,6 +2379,12 @@ export default function App() {
             verificationRequests={verificationRequests}
             appRulesText={appRulesText}
             appGuides={appGuides}
+            monetizationConfig={monetizationConfig}
+            payoutRecords={payoutRecords}
+            onToggleUserMonetized={handleToggleUserMonetized}
+            onSaveMonetizationConfig={handleSaveMonetizationConfig}
+            onCreatePayout={handleCreatePayout}
+            onDeletePayout={handleDeletePayout}
             onSaveAppRules={handleSaveAppRules}
             onUploadAppGuide={handleUploadAppGuide}
             onDeleteAppGuide={handleDeleteAppGuide}
@@ -2314,8 +2404,12 @@ export default function App() {
         )}
       </main>
 
-      {/* Mobile bottom tab bar */}
-      <nav className="lg:hidden fixed bottom-0 inset-x-0 z-30 h-16 bg-white/95 dark:bg-[#111622]/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800/80 grid grid-cols-5 items-center px-1">
+      {/* Mobile bottom tab bar (hidden inside active chat thread on phones so composer has full room) */}
+      <nav
+        className={`lg:hidden fixed bottom-0 inset-x-0 z-30 h-16 bg-white/95 dark:bg-[#111622]/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800/80 grid grid-cols-5 items-center px-1 ${
+          activeTab === 'messages' && activePeerId ? 'hidden md:grid' : 'grid'
+        }`}
+      >
         <MobileNavBtn
           active={activeTab === 'feed'}
           label="HOME"
@@ -2491,6 +2585,34 @@ export default function App() {
             setActiveTab('feed');
           }
         }}
+      />
+
+      <NotificationPermissionPrompt
+        open={notifPromptOpen}
+        onAllowed={() => {
+          setNotifPromptOpen(false);
+          const next = { ...notifPrefs, osEnabled: true };
+          setNotifPrefs(next);
+          saveNotificationPrefs(next);
+          showToast('Notifications enabled!');
+        }}
+        onDismiss={() => {
+          setNotifPromptOpen(false);
+          try {
+            sessionStorage.setItem('ikirezi_notif_prompt_dismissed', '1');
+          } catch {
+            // Ignore
+          }
+        }}
+      />
+
+      <MonetizationModal
+        open={monetizeOpen}
+        user={currentUser}
+        posts={posts}
+        config={monetizationConfig}
+        payouts={payoutRecords}
+        onClose={() => setMonetizeOpen(false)}
       />
 
       <LightboxModal src={lightboxSrc} onClose={() => setLightboxSrc(null)} />
