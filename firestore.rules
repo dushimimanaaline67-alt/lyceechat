@@ -454,50 +454,5 @@ service cloud.firestore {
 
       allow delete: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
     }
-
-    // 9. App rules & usage terms (all signed-in read; admin only writes)
-    match /appSettings/{docId} {
-      allow get: if isSignedIn() && isValidId(docId);
-      allow list: if isSignedIn();
-
-      allow create, update: if isAdmin()
-        && isValidId(docId)
-        && incoming().keys().hasAll(['rulesText', 'updatedBy', 'updatedAtMs', 'updatedAt'])
-        && incoming().keys().hasOnly(['rulesText', 'updatedBy', 'updatedAtMs', 'updatedAt'])
-        && incoming().rulesText is string
-        && incoming().rulesText.size() <= 6000
-        && incoming().updatedBy is string
-        && incoming().updatedBy.size() <= 80
-        && incoming().updatedAtMs is int
-        && incoming().updatedAt == request.time;
-
-      allow delete: if isAdmin() && isValidId(docId);
-    }
-
-    // 10. Admin-uploaded guide photos & videos (all signed-in read; admin only writes)
-    match /appGuides/{guideId} {
-      allow get: if isSignedIn() && isValidId(guideId);
-      allow list: if isSignedIn();
-
-      allow create: if isAdmin()
-        && isValidId(guideId)
-        && incoming().keys().hasAll(['id', 'mediaType', 'title', 'mediaUrl', 'createdAtMs', 'createdAt'])
-        && incoming().keys().hasOnly(['id', 'mediaType', 'title', 'description', 'mediaUrl', 'storagePath', 'createdAtMs', 'createdBy', 'createdAt'])
-        && incoming().id == guideId
-        && incoming().mediaType in ['image', 'video']
-        && incoming().title is string
-        && incoming().title.size() >= 1
-        && incoming().title.size() <= 120
-        && (!('description' in incoming()) || (incoming().description is string && incoming().description.size() <= 600))
-        && incoming().mediaUrl is string
-        && incoming().mediaUrl.size() >= 1
-        && incoming().mediaUrl.size() <= 350000
-        && (!('storagePath' in incoming()) || (incoming().storagePath is string && incoming().storagePath.size() <= 400))
-        && (!('createdBy' in incoming()) || (incoming().createdBy is string && incoming().createdBy.size() <= 80))
-        && incoming().createdAtMs is int
-        && incoming().createdAt == request.time;
-
-      allow delete: if isAdmin() && isValidId(guideId);
-    }
   }
 }

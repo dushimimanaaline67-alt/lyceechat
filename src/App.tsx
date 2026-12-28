@@ -10,7 +10,6 @@ import {
   Moon,
   Plus,
   PlusCircle,
-  Settings,
   ShieldCheck,
   Sun,
 } from 'lucide-react';
@@ -34,24 +33,7 @@ import {
   LightboxModal,
   PostViewerModal,
 } from './components/Modals';
-import { ImageCropModal } from './components/ImageCropModal';
-import { SettingsModal, type SettingsTab } from './components/SettingsModal';
-import { WhatsAppNotifBanner, type BannerAlert } from './components/WhatsAppNotifBanner';
-import {
-  applyPersonalization,
-  loadPersonalization,
-  savePersonalization,
-  type PersonalizationPrefs,
-} from './utils/personalization';
-import {
-  loadNotificationPrefs,
-  loadNotifiedIds,
-  recordNotifiedId,
-  saveNotificationPrefs,
-  showSystemNotification,
-  type NotificationPrefs,
-} from './utils/notifications';
-import { MAX_STORY_VIDEO_BYTES } from './utils/storyAudio';
+import { compressImage } from './utils/media';
 import {
   auth,
   changeUserPassword,
@@ -65,12 +47,9 @@ import {
 import {
   cleanupDuplicateLyceeAccounts,
   createAnnouncementInFirestore,
-  createAppGuideInFirestore,
   decideVerificationInFirestore,
-  DEFAULT_APP_RULES,
   deleteAllNonAdminAccounts,
   deleteAnnouncementInFirestore,
-  deleteAppGuideFromFirestore,
   deleteMessageFromFirestore,
   deletePostFromFirestore,
   deleteStoryFromFirestore,
@@ -80,14 +59,11 @@ import {
   markMessageSeenInFirestore,
   prepareMediaForCloud,
   runFirestoreRetentionCleanup,
-  saveAppRulesInFirestore,
   saveNoteInFirestore,
   setVerifiedInFirestore,
   submitVerificationRequestToFirestore,
   subscribeAllMessagesForAdmin,
   subscribeAnnouncements,
-  subscribeAppGuides,
-  subscribeAppRules,
   subscribeNotes,
   subscribePosts,
   subscribePublicProfiles,
@@ -116,7 +92,6 @@ import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import type {
   AnnouncementItem,
-  AppGuideItem,
   AppNotification,
   AppTab,
   ChatMessage,
@@ -224,24 +199,10 @@ export default function App() {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [blockedUserIds, setBlockedUserIds] = useState<string[]>([]);
 
-  // Personalization, Settings, Rules/Guides, Cover Cropper & WhatsApp Notifications
-  const [personalization, setPersonalization] = useState<PersonalizationPrefs>(() =>
-    loadPersonalization()
-  );
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<SettingsTab>('personalization');
-  const [notifPrefs, setNotifPrefs] = useState<NotificationPrefs>(() => loadNotificationPrefs());
-  const [appRulesText, setAppRulesText] = useState<string>(DEFAULT_APP_RULES);
-  const [appGuides, setAppGuides] = useState<AppGuideItem[]>([]);
-  const [coverCropSrc, setCoverCropSrc] = useState<string | null>(null);
-  const [bannerAlert, setBannerAlert] = useState<BannerAlert | null>(null);
-
   const activePeerRef = useRef<string | null>(null);
   const lastErrorShownRef = useRef<Record<string, number>>({});
   const currentUserRef = useRef<UserProfile | null>(null);
   const cleanedDupLyceeRef = useRef<boolean>(false);
-  const notifBaselineReadyRef = useRef<boolean>(false);
-  const bannerTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     activePeerRef.current = activePeerId;
@@ -283,11 +244,6 @@ export default function App() {
       // Ignore storage errors
     }
   }, [theme]);
-
-  useEffect(() => {
-    applyPersonalization(personalization);
-    savePersonalization(personalization);
-  }, [personalization]);
 
   const showToast = useCallback((text: string) => {
     const id = Date.now() + Math.random();
@@ -414,12 +370,6 @@ export default function App() {
     unsubs.push(subscribeNotes(setNotes, showListenerError));
     unsubs.push(subscribeAnnouncements(setAnnouncements, showListenerError));
     unsubs.push(
-      subscribeAppRules((cfg) => {
-        setAppRulesText(cfg.rulesText || DEFAULT_APP_RULES);
-      }, showListenerError)
-    );
-    unsubs.push(subscribeAppGuides(setAppGuides, showListenerError));
-    unsubs.push(
       subscribeVerificationRequests(
         authIsAdmin && emailVerified,
         authUid,
@@ -533,10 +483,10 @@ export default function App() {
     [currentUser?.id, users, showToast]
   );
 
-  // Enforce story privacy audiences & blocked users filter, and group same user's stories together
+  // Enforce story privacy audiences & blocked users filter in real time
   const visibleStories = useMemo(() => {
     if (!currentUser) return [];
-    const allowed = stories.filter((s) => {
+    return stories.filter((s) => {
       if (s.userId === currentUser.id || currentUser.isAdmin) return true;
       if (blockedUserIds.includes(s.userId)) return false;
       if (s.excludedUserIds?.includes(currentUser.id)) return false;
@@ -544,18 +494,6 @@ export default function App() {
         return Boolean(s.allowedUserIds?.includes(currentUser.id));
       }
       return true;
-    });
-    // Sort so stories from the same user are contiguous and oldest->newest within a user
-    const userLatest = new Map<string, number>();
-    allowed.forEach((s) => {
-      const prev = userLatest.get(s.userId) || 0;
-      if (s.createdAt > prev) userLatest.set(s.userId, s.createdAt);
-    });
-    return [...allowed].sort((a, b) => {
-      if (a.userId === b.userId) return a.createdAt - b.createdAt;
-      if (a.userId === currentUser.id) return -1;
-      if (b.userId === currentUser.id) return 1;
-      return (userLatest.get(b.userId) || 0) - (userLatest.get(a.userId) || 0);
     });
   }, [stories, currentUser, blockedUserIds]);
 
@@ -629,44 +567,9 @@ export default function App() {
       });
     }
 
-    // Post likes & comments on MY posts
-    posts
-      .filter((p) => p.userId === currentUser.id)
-      .forEach((p) => {
-        p.likedBy
-          .filter((uid) => uid !== currentUser.id)
-          .forEach((uid) => {
-            const nid = `like_${p.id}_${uid}`;
-            notifications.push({
-              id: nid,
-              type: 'like',
-              actorId: uid,
-              text: `liked your post: "${(p.caption || 'photo').slice(0, 40)}"`,
-              refId: p.id,
-              createdAt: p.createdAt + 1,
-              read: readSet.has(nid),
-            });
-          });
-        p.comments
-          .filter((c) => c.userId !== currentUser.id)
-          .slice(-10)
-          .forEach((c) => {
-            const nid = `cmt_${p.id}_${c.id}`;
-            notifications.push({
-              id: nid,
-              type: 'comment',
-              actorId: c.userId,
-              text: `commented: "${(c.text || 'sticker').slice(0, 50)}"`,
-              refId: p.id,
-              createdAt: c.createdAt,
-              read: readSet.has(nid),
-            });
-          });
-      });
-
     notifications.sort((a, b) => b.createdAt - a.createdAt);
-    return { chats, notifications: notifications.slice(0, 60) };
-  }, [currentUser, userMessages, posts, announcements, verificationRequests, activePeerId, readNotifIds, officialProfileId]);
+    return { chats, notifications: notifications.slice(0, 50) };
+  }, [currentUser, userMessages, announcements, verificationRequests, activePeerId, readNotifIds, officialProfileId]);
 
   // Build mailboxes map for Admin Dashboard from real-time adminAllMessages
   const adminMailboxes = useMemo<Record<string, Mailbox>>(() => {
@@ -712,75 +615,6 @@ export default function App() {
       markMessageSeenInFirestore(m.id).catch(() => {});
     });
   }, [currentUser, activePeerId, activeTab, userMessages]);
-
-  // Trigger WhatsApp-style home/lock-screen + interactive heads-up banner for new alerts
-  useEffect(() => {
-    if (!currentUser) {
-      notifBaselineReadyRef.current = false;
-      return;
-    }
-    const items = mailbox.notifications;
-    if (!notifBaselineReadyRef.current) {
-      // Seed baseline after first load so old history never spams the user
-      if (items.length > 0 || userMessages.length > 0 || posts.length > 0) {
-        items.forEach((n) => recordNotifiedId(n.id));
-        notifBaselineReadyRef.current = true;
-      }
-      return;
-    }
-
-    const seenSet = loadNotifiedIds();
-    const fresh = items.find((n) => !n.read && !seenSet.has(n.id));
-    if (!fresh) return;
-    recordNotifiedId(fresh.id);
-
-    const isMsg = fresh.type === 'message' || fresh.type === 'story_reply';
-    const isLikeOrCmt = fresh.type === 'like' || fresh.type === 'comment';
-    const isAnn = fresh.type === 'announcement';
-
-    if (isMsg && !notifPrefs.messages) return;
-    if (isLikeOrCmt && !notifPrefs.likes) return;
-    if (isAnn && !notifPrefs.announcements) return;
-    if (!notifPrefs.osEnabled) return;
-
-    const actor = users[fresh.actorId];
-    const actorName = actor?.name || (isAnn ? 'Lycée de Ruhango' : 'Ikirezi Member');
-
-    // Don't pop banner for the exact chat currently open on screen
-    if (isMsg && activeTab === 'messages' && activePeerRef.current === fresh.actorId && !document.hidden) {
-      return;
-    }
-
-    const mappedType: BannerAlert['type'] = isMsg
-      ? 'message'
-      : fresh.type === 'like'
-        ? 'like'
-        : fresh.type === 'comment'
-          ? 'comment'
-          : 'announcement';
-
-    setBannerAlert({
-      id: fresh.id,
-      type: mappedType,
-      actorId: fresh.actorId,
-      actorName,
-      actorAvatar: actor?.avatar,
-      text: fresh.text,
-      postId: fresh.type === 'like' || fresh.type === 'comment' ? fresh.refId || undefined : undefined,
-    });
-    if (bannerTimerRef.current) window.clearTimeout(bannerTimerRef.current);
-    bannerTimerRef.current = window.setTimeout(() => setBannerAlert(null), 9000);
-
-    // Show OS / Home Screen / Lock Screen PWA Notification
-    showSystemNotification({
-      id: fresh.id,
-      title: actorName,
-      body: fresh.text,
-      icon: actor?.avatar || '/pwa-192x192.png',
-      tag: mappedType === 'message' ? `msg_${fresh.actorId}` : fresh.id,
-      type: mappedType,
-    }).catch(() => {});
-  }, [mailbox.notifications, currentUser, notifPrefs, users, activeTab, userMessages.length, posts.length]);
 
   function persistReadNotifs(nextIds: string[]) {
     const trimmed = nextIds.slice(-150);
@@ -1116,9 +950,7 @@ export default function App() {
               Object.keys(users).length - 1 - (story.excludedUserIds?.length || 0)
             );
       showToast(
-        story.mediaType === 'video'
-          ? `Video story published to ${audienceCount} contact${audienceCount === 1 ? '' : 's'}! Expires in 12 hours.`
-          : `Story published to ${audienceCount} contact${audienceCount === 1 ? '' : 's'}! Expires in 24 hours.`
+        `Story published to ${audienceCount} contact${audienceCount === 1 ? '' : 's'}! Expires in 24 hours.`
       );
     } catch (err) {
       setStories((prev) => prev.filter((s) => s.id !== storyId));
@@ -1504,24 +1336,18 @@ export default function App() {
         `users/${currentUser.id}/avatar`,
         avatar,
         'image',
-        320_000
+        180_000
       );
-      if (!prepared) {
-        throw new Error('Ifoto ya profile ni nini cyane. Ongera uyikore crop cyangwa uhitemo indi.');
-      }
-      avatar = prepared.url;
+      if (prepared) avatar = prepared.url;
     }
     if (coverPhoto && coverPhoto.startsWith('data:')) {
       const prepared = await prepareMediaForCloud(
         `users/${currentUser.id}/cover`,
         coverPhoto,
         'image',
-        320_000
+        260_000
       );
-      if (!prepared) {
-        throw new Error('Cover photo ni nini cyane. Ongera uyikore crop cyangwa uhitemo indi.');
-      }
-      coverPhoto = prepared.url;
+      if (prepared) coverPhoto = prepared.url;
     }
 
     const updated: UserProfile = {
@@ -1548,28 +1374,15 @@ export default function App() {
     }
   }
 
-  function handlePickCoverForCrop(file: File) {
-    if (!currentUser || !file.type.startsWith('image/')) {
-      showToast('Hitamo ifoto (JPG, PNG cyangwa WebP).');
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = (ev) => {
-      const dataUrl = String(ev.target?.result || '');
-      if (dataUrl) setCoverCropSrc(dataUrl);
-    };
-    reader.readAsDataURL(file);
-  }
-
-  async function handleConfirmCroppedCover(croppedDataUrl: string) {
+  async function handleUploadCoverPhoto(file: File) {
     if (!currentUser) return;
-    setCoverCropSrc(null);
     try {
+      const compressed = await compressImage(file, 1000, 0.72);
       const prepared = await prepareMediaForCloud(
         `users/${currentUser.id}/cover`,
-        croppedDataUrl,
+        compressed,
         'image',
-        320_000
+        260_000
       );
       if (!prepared) {
         showToast('Cover photo is too large. Try another image.');
@@ -1579,7 +1392,7 @@ export default function App() {
       setCurrentUser(updated);
       setCloudUsers((prev) => ({ ...prev, [updated.id]: updated }));
       await syncPublicProfileToFirestore(updated);
-      showToast('Cover photo updated online!');
+      showToast('Cover photo updated online.');
     } catch (err) {
       showToast(formatFirestoreWriteError(err));
     }
@@ -1716,103 +1529,6 @@ export default function App() {
     } catch (err) {
       showToast(formatFirestoreWriteError(err));
     }
-  }
-
-  async function handleSaveAppRules(text: string) {
-    if (!currentUser?.isAdmin) return;
-    try {
-      await saveAppRulesInFirestore(text);
-      showToast('Amategeko yabitswe kuri Firebase.');
-    } catch (err) {
-      showToast(formatFirestoreWriteError(err));
-    }
-  }
-
-  async function handleUploadAppGuide(payload: {
-    title: string;
-    description: string;
-    file: File;
-  }) {
-    if (!currentUser?.isAdmin) return;
-    const isVideo = payload.file.type.startsWith('video/');
-    if (isVideo && payload.file.size > MAX_STORY_VIDEO_BYTES) {
-      showToast('Video ntigomba kurenza 10 MB.');
-      return;
-    }
-    const id = makeId('guide');
-    const path = `appGuides/${id}`;
-    let mediaUrl = '';
-    let storagePath: string | null = null;
-
-    if (isVideo) {
-      const up = await uploadBlobToStorage(path, payload.file);
-      if (!up) {
-        showToast('Video upload needs Firebase Storage enabled.');
-        return;
-      }
-      mediaUrl = up.url;
-      storagePath = up.storagePath;
-    } else {
-      const dataUrl = await new Promise<string>((resolve) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result || ''));
-        reader.onerror = () => resolve('');
-        reader.readAsDataURL(payload.file);
-      });
-      const prepared = await prepareMediaForCloud(path, dataUrl, 'image', 320_000);
-      if (!prepared) {
-        showToast('Ifoto ni nini cyane. Hitamo indi.');
-        return;
-      }
-      mediaUrl = prepared.url;
-      storagePath = prepared.storagePath || null;
-    }
-
-    try {
-      await createAppGuideInFirestore({
-        id,
-        title: payload.title,
-        description: payload.description,
-        mediaType: isVideo ? 'video' : 'image',
-        mediaUrl,
-        storagePath,
-        createdAt: Date.now(),
-      });
-      showToast('Guide yabitswe kuri Firebase.');
-    } catch (err) {
-      showToast(formatFirestoreWriteError(err));
-    }
-  }
-
-  async function handleDeleteAppGuide(item: AppGuideItem) {
-    if (!currentUser?.isAdmin) return;
-    try {
-      await deleteAppGuideFromFirestore(item.id, item.storagePath);
-      showToast('Guide yasibwe.');
-    } catch (err) {
-      showToast(formatFirestoreWriteError(err));
-    }
-  }
-
-  async function handleTestNotification() {
-    if (!currentUser) return;
-    setBannerAlert({
-      id: `test_${Date.now()}`,
-      type: 'message',
-      actorId: currentUser.id,
-      actorName: 'Ikirezi App',
-      actorAvatar: currentUser.avatar,
-      text: 'Notifications zikora neza! Ubutumwa bwa WhatsApp-style na Likes bizaza hano.',
-    });
-    if (bannerTimerRef.current) window.clearTimeout(bannerTimerRef.current);
-    bannerTimerRef.current = window.setTimeout(() => setBannerAlert(null), 8000);
-    const ok = await showSystemNotification({
-      id: `test_${Date.now()}`,
-      title: 'Ikirezi App',
-      body: 'Notifications zikora neza kuri screen yawe!',
-      type: 'message',
-    });
-    showToast(ok ? 'System notification sent!' : 'Banner shown. Enable browser notification permission for lock-screen alerts.');
   }
 
   async function handleRunCleanup() {
@@ -2016,17 +1732,6 @@ export default function App() {
           <PWAInstallButton variant="sidebar" />
           <button
             type="button"
-            onClick={() => {
-              setSettingsTab('personalization');
-              setSettingsOpen(true);
-            }}
-            className="w-full flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 hover:bg-slate-200/70 dark:hover:bg-slate-800 text-sm font-medium text-slate-700 dark:text-slate-200 tap-bounce"
-          >
-            <Settings className="w-4 h-4 text-[#0066FF]" />
-            <span>Settings & Theme</span>
-          </button>
-          <button
-            type="button"
             onClick={toggleTheme}
             className="w-full flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 hover:bg-slate-200/70 dark:hover:bg-slate-800 text-sm font-medium text-slate-700 dark:text-slate-200 tap-bounce"
           >
@@ -2106,17 +1811,6 @@ export default function App() {
             aria-label="Create post"
           >
             <Plus className="w-5 h-5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setSettingsTab('personalization');
-              setSettingsOpen(true);
-            }}
-            className="w-9 h-9 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center text-slate-700 dark:text-slate-200 tap-bounce"
-            aria-label="Settings"
-          >
-            <Settings className="w-4 h-4" />
           </button>
           <button
             type="button"
@@ -2271,7 +1965,7 @@ export default function App() {
             onToggleFollow={handleToggleFollow}
             onOpenChat={handleOpenChat}
             onOpenEditProfile={() => setEditProfileOpen(true)}
-            onUploadCoverPhoto={handlePickCoverForCrop}
+            onUploadCoverPhoto={handleUploadCoverPhoto}
             onDeleteCoverPhoto={handleDeleteCoverPhoto}
             onOpenPostViewer={setViewerPostId}
             onOpenEditPost={setEditPostId}
@@ -2293,11 +1987,6 @@ export default function App() {
             onlineUserIds={onlineUserIds}
             announcements={announcements}
             verificationRequests={verificationRequests}
-            appRulesText={appRulesText}
-            appGuides={appGuides}
-            onSaveAppRules={handleSaveAppRules}
-            onUploadAppGuide={handleUploadAppGuide}
-            onDeleteAppGuide={handleDeleteAppGuide}
             onResendVerification={handleResendVerification}
             onRefreshVerification={handleRefreshVerification}
             onToggleUserVerified={handleToggleUserVerified}
@@ -2430,67 +2119,13 @@ export default function App() {
       />
 
       <EditProfileModal
-        key={editProfileOpen ? `open-${currentUser.id}` : 'closed'}
+        key={editProfileOpen ? `open-${currentUser.coverPhoto || 'none'}` : 'closed'}
         open={editProfileOpen}
         user={currentUser}
         onClose={() => setEditProfileOpen(false)}
         onSaveProfile={handleSaveProfile}
         onChangePassword={handleChangePassword}
         onToast={showToast}
-      />
-
-      <ImageCropModal
-        open={Boolean(coverCropSrc)}
-        src={coverCropSrc}
-        mode="cover"
-        title="Crop Cover Photo"
-        onCancel={() => setCoverCropSrc(null)}
-        onConfirm={handleConfirmCroppedCover}
-      />
-
-      <SettingsModal
-        key={settingsOpen ? `settings-${settingsTab}` : 'settings-closed'}
-        open={settingsOpen}
-        initialTab={settingsTab}
-        user={currentUser}
-        darkMode={theme === 'dark'}
-        onToggleDarkMode={toggleTheme}
-        personalization={personalization}
-        onChangePersonalization={setPersonalization}
-        notifPrefs={notifPrefs}
-        onChangeNotifPrefs={(next) => {
-          setNotifPrefs(next);
-          saveNotificationPrefs(next);
-        }}
-        onTestNotification={handleTestNotification}
-        rulesText={appRulesText}
-        guides={appGuides}
-        onOpenEditProfile={() => setEditProfileOpen(true)}
-        onLogout={handleLogout}
-        onClose={() => setSettingsOpen(false)}
-      />
-
-      <WhatsAppNotifBanner
-        alert={bannerAlert}
-        onDismiss={() => setBannerAlert(null)}
-        onQuickReply={async (peerId, text) => {
-          await handleSendMessage({ receiverId: peerId, text });
-          showToast('Reply sent!');
-        }}
-        onQuickLike={async (peerId) => {
-          await handleSendMessage({ receiverId: peerId, text: '❤️' });
-          showToast('Liked!');
-        }}
-        onOpen={(alert) => {
-          if (alert.type === 'message') {
-            handleOpenChat(alert.actorId);
-          } else if (alert.postId) {
-            setActiveTab('feed');
-            setViewerPostId(alert.postId);
-          } else {
-            setActiveTab('feed');
-          }
-        }}
       />
 
       <LightboxModal src={lightboxSrc} onClose={() => setLightboxSrc(null)} />

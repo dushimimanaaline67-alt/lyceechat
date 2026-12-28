@@ -163,46 +163,16 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["userId", "userName", "username", "reason", "status", "createdAtMs", "createdAt", "updatedAt"]
-    },
-    "AppRulesSettings": {
-      "title": "AppRulesSettings",
-      "description": "Official app usage rules edited by admin and visible to all signed-in users.",
-      "type": "object",
-      "properties": {
-        "content": { "type": "string", "maxLength": 6000 },
-        "updatedBy": { "type": "string", "maxLength": 80 },
-        "updatedAtMs": { "type": "integer" },
-        "updatedAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["content", "updatedBy", "updatedAtMs", "updatedAt"]
-    },
-    "AppGuideMedia": {
-      "title": "AppGuideMedia",
-      "description": "Admin-uploaded guide photos and videos explaining how to use Ikirezi App.",
-      "type": "object",
-      "properties": {
-        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "mediaType": { "type": "string", "enum": ["image", "video"] },
-        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
-        "description": { "type": "string", "maxLength": 600 },
-        "mediaUrl": { "type": "string", "maxLength": 350000 },
-        "storagePath": { "type": "string", "maxLength": 400 },
-        "createdAtMs": { "type": "integer" },
-        "createdAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["id", "mediaType", "title", "mediaUrl", "createdAtMs", "createdAt"]
     }
   },
   "firestore": {
     "/users/{userId}": { "schema": { "$ref": "#/entities/UserProfileMeta" }, "description": "Private user metadata readable/deletable by owner or admin." },
     "/publicProfiles/{userId}": { "schema": { "$ref": "#/entities/PublicProfile" }, "description": "Permanent public profiles synced live; admin can verify or delete accounts." },
     "/posts/{postId}": { "schema": { "$ref": "#/entities/PostDocument" }, "description": "Real-time campus posts (10-day TTL); owner or admin edits/deletes; verified users engage." },
-    "/stories/{storyId}": { "schema": { "$ref": "#/entities/StoryDocument" }, "description": "Real-time stories (24h photo+audio, 12h video max 10 MB); owner or admin edits/deletes." },
+    "/stories/{storyId}": { "schema": { "$ref": "#/entities/StoryDocument" }, "description": "Real-time 24h stories; owner or admin edits/deletes; verified users view/like." },
     "/messages/{messageId}": { "schema": { "$ref": "#/entities/ChatMessageDocument" }, "description": "Real-time direct messages (20d text, 10d media); sender/receiver/admin read & delete." },
     "/notes/{userId}": { "schema": { "$ref": "#/entities/CampusNote" }, "description": "Real-time campus status notes." },
     "/announcements/{announcementId}": { "schema": { "$ref": "#/entities/Announcement" }, "description": "Real-time broadcast announcements; admin writes." },
-    "/verificationRequests/{userId}": { "schema": { "$ref": "#/entities/VerificationRequest" }, "description": "Real-time verification requests; owner creates, admin approves/rejects." },
-    "/appSettings/{docId}": { "schema": { "$ref": "#/entities/AppRulesSettings" }, "description": "Official app rules; signed-in read, admin writes." },
-    "/appGuides/{guideId}": { "schema": { "$ref": "#/entities/AppGuideMedia" }, "description": "Admin-uploaded guide photos & videos; signed-in read, admin writes." }
+    "/verificationRequests/{userId}": { "schema": { "$ref": "#/entities/VerificationRequest" }, "description": "Real-time verification requests; owner creates, admin approves/rejects." }
   }
 }

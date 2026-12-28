@@ -1,21 +1,18 @@
-import { ChangeEvent, FormEvent, useEffect, useMemo, useState } from 'react';
+import { FormEvent, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   BarChart3,
-  BookOpen,
   CheckCircle2,
   Clock,
   Image as ImageIcon,
   Megaphone,
   MessageSquareText,
   RefreshCw,
-  Save,
   Search,
   Send,
   ShieldCheck,
   Sparkles,
   Trash2,
-  Upload,
   Users,
   XCircle,
 } from 'lucide-react';
@@ -29,7 +26,6 @@ import {
 import {
   LYCEE_COMBINATIONS,
   type AnnouncementItem,
-  type AppGuideItem,
   type ChatMessage,
   type Mailbox,
   type PostItem,
@@ -38,7 +34,7 @@ import {
   type VerificationRequestItem,
 } from '../types';
 
-type AdminSection = 'overview' | 'users' | 'content' | 'chats' | 'announcements' | 'rules';
+type AdminSection = 'overview' | 'users' | 'content' | 'chats' | 'announcements';
 
 export function AdminDashboard({
   currentUser,
@@ -50,11 +46,6 @@ export function AdminDashboard({
   onlineUserIds,
   announcements,
   verificationRequests,
-  appRulesText,
-  appGuides,
-  onSaveAppRules,
-  onUploadAppGuide,
-  onDeleteAppGuide,
   onResendVerification,
   onRefreshVerification,
   onToggleUserVerified,
@@ -77,15 +68,6 @@ export function AdminDashboard({
   onlineUserIds: string[];
   announcements: AnnouncementItem[];
   verificationRequests: VerificationRequestItem[];
-  appRulesText: string;
-  appGuides: AppGuideItem[];
-  onSaveAppRules: (text: string) => Promise<void>;
-  onUploadAppGuide: (payload: {
-    title: string;
-    description: string;
-    file: File;
-  }) => Promise<void>;
-  onDeleteAppGuide: (item: AppGuideItem) => Promise<void>;
   onResendVerification: () => Promise<void>;
   onRefreshVerification: () => Promise<void>;
   onToggleUserVerified: (userId: string) => void;
@@ -121,50 +103,6 @@ export function AdminDashboard({
   const [deletingUserId, setDeletingUserId] = useState<string | null>(null);
   const [confirmResetAll, setConfirmResetAll] = useState(false);
   const [resetAllBusy, setResetAllBusy] = useState(false);
-  const [rulesDraft, setRulesDraft] = useState(appRulesText);
-  const [rulesBusy, setRulesBusy] = useState(false);
-  const [guideTitle, setGuideTitle] = useState('');
-  const [guideDesc, setGuideDesc] = useState('');
-  const [guideFile, setGuideFile] = useState<File | null>(null);
-  const [guideBusy, setGuideBusy] = useState(false);
-
-  useEffect(() => {
-    setRulesDraft(appRulesText);
-  }, [appRulesText]);
-
-  async function handleSaveRules(e: FormEvent) {
-    e.preventDefault();
-    if (!rulesDraft.trim()) return;
-    setRulesBusy(true);
-    try {
-      await onSaveAppRules(rulesDraft.trim());
-    } finally {
-      setRulesBusy(false);
-    }
-  }
-
-  function handleGuideFilePick(e: ChangeEvent<HTMLInputElement>) {
-    const f = e.target.files?.[0] || null;
-    setGuideFile(f);
-  }
-
-  async function handleSubmitGuide(e: FormEvent) {
-    e.preventDefault();
-    if (!guideTitle.trim() || !guideFile) return;
-    setGuideBusy(true);
-    try {
-      await onUploadAppGuide({
-        title: guideTitle.trim(),
-        description: guideDesc.trim(),
-        file: guideFile,
-      });
-      setGuideTitle('');
-      setGuideDesc('');
-      setGuideFile(null);
-    } finally {
-      setGuideBusy(false);
-    }
-  }
 
   async function handleConfirmDeleteUser(userId: string) {
     setDeletingUserId(userId);
@@ -352,7 +290,6 @@ export function AdminDashboard({
     { id: 'content', label: 'Posts & Media', icon: ImageIcon },
     { id: 'chats', label: 'Chats', icon: MessageSquareText, badge: totalMessages },
     { id: 'announcements', label: 'Announcements', icon: Megaphone, badge: announcements.length },
-    { id: 'rules', label: 'Rules & Guide', icon: BookOpen, badge: appGuides.length },
   ];
 
   return (
@@ -487,16 +424,10 @@ export function AdminDashboard({
                   badgeColor="bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-400"
                 />
                 <PolicyRow
-                  label="Photo & Audio Stories"
+                  label="Stories"
                   rule="24 Hours"
-                  note="Image + audio deleted after 24h"
-                  badgeColor="bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-400"
-                />
-                <PolicyRow
-                  label="Video Stories (max 10 MB)"
-                  rule="12 Hours"
                   note={`${retentionStats.expiredStories} expired`}
-                  badgeColor="bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-400"
+                  badgeColor="bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-400"
                 />
               </div>
             </div>
@@ -1073,134 +1004,6 @@ export function AdminDashboard({
                 ))}
               </div>
             )}
-          </div>
-        </div>
-      )}
-
-      {/* RULES & GUIDE MEDIA */}
-      {section === 'rules' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          <form
-            onSubmit={handleSaveRules}
-            className="lg:col-span-6 bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-3"
-          >
-            <h2 className="font-display font-bold text-sm text-slate-900 dark:text-white flex items-center gap-2">
-              <BookOpen className="w-4 h-4 text-[#0066FF]" />
-              <span>Amategeko & Amabwiriza ya Ikirezi App</span>
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              Aya mategeko abonekera aba user bose muri Settings → Amategeko.
-            </p>
-            <textarea
-              rows={12}
-              value={rulesDraft}
-              onChange={(e) => setRulesDraft(e.target.value)}
-              maxLength={6000}
-              className="w-full px-3.5 py-3 rounded-xl bg-slate-100 dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100 leading-relaxed focus:outline-none focus:ring-2 focus:ring-[#0066FF]"
-              required
-            />
-            <button
-              type="submit"
-              disabled={rulesBusy}
-              className="w-full py-2.5 rounded-xl bg-[#0066FF] hover:bg-[#1D4ED8] disabled:opacity-60 text-white text-xs font-semibold flex items-center justify-center gap-2"
-            >
-              <Save className="w-4 h-4" />
-              <span>{rulesBusy ? 'Saving...' : 'Save App Rules'}</span>
-            </button>
-          </form>
-
-          <div className="lg:col-span-6 space-y-4">
-            <form
-              onSubmit={handleSubmitGuide}
-              className="bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-3"
-            >
-              <h2 className="font-display font-bold text-sm text-slate-900 dark:text-white flex items-center gap-2">
-                <Upload className="w-4 h-4 text-[#0066FF]" />
-                <span>Add Guide Photo or Video</span>
-              </h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Shyiraho amafoto cyangwa amavideo (max 10 MB) asobanura imikoreshereze ya app.
-              </p>
-              <input
-                type="text"
-                value={guideTitle}
-                onChange={(e) => setGuideTitle(e.target.value)}
-                maxLength={120}
-                placeholder="Guide title (e.g. Uko bashyiraho Story)"
-                className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100"
-                required
-              />
-              <textarea
-                rows={2}
-                value={guideDesc}
-                onChange={(e) => setGuideDesc(e.target.value)}
-                maxLength={600}
-                placeholder="Short explanation (optional)"
-                className="w-full px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100"
-              />
-              <label className="block border-2 border-dashed border-slate-300 dark:border-slate-700 rounded-xl p-3 text-center text-xs font-medium text-slate-600 dark:text-slate-300 cursor-pointer hover:border-[#0066FF]">
-                {guideFile ? `Selected: ${guideFile.name}` : 'Choose photo or video (max 10 MB)'}
-                <input
-                  type="file"
-                  accept="image/*,video/*"
-                  onChange={handleGuideFilePick}
-                  className="hidden"
-                />
-              </label>
-              <button
-                type="submit"
-                disabled={guideBusy || !guideFile || !guideTitle.trim()}
-                className="w-full py-2.5 rounded-xl bg-[#0066FF] hover:bg-[#1D4ED8] disabled:opacity-50 text-white text-xs font-semibold flex items-center justify-center gap-2"
-              >
-                <Upload className="w-4 h-4" />
-                <span>{guideBusy ? 'Uploading...' : 'Upload Guide Media'}</span>
-              </button>
-            </form>
-
-            <div className="bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-3">
-              <h3 className="font-display font-bold text-sm text-slate-900 dark:text-white">
-                Published Guides ({appGuides.length})
-              </h3>
-              {appGuides.length === 0 ? (
-                <p className="text-xs text-slate-400 py-4 text-center">No guide photos/videos uploaded yet.</p>
-              ) : (
-                <div className="space-y-3 max-h-[380px] overflow-y-auto pr-1">
-                  {appGuides.map((g) => (
-                    <div
-                      key={g.id}
-                      className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden flex items-start gap-3 p-2.5"
-                    >
-                      <div className="w-20 h-20 rounded-lg overflow-hidden bg-slate-950 shrink-0">
-                        {g.mediaType === 'video' ? (
-                          <video src={g.mediaUrl} className="w-full h-full object-cover" />
-                        ) : (
-                          <img src={g.mediaUrl} alt={g.title} className="w-full h-full object-cover" />
-                        )}
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <div className="text-xs font-bold text-slate-900 dark:text-white truncate">
-                          {g.title}
-                        </div>
-                        {g.description && (
-                          <p className="text-[11px] text-slate-500 dark:text-slate-400 line-clamp-2 mt-0.5">
-                            {g.description}
-                          </p>
-                        )}
-                        <div className="text-[10px] text-slate-400 mt-1 uppercase">{g.mediaType}</div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => onDeleteAppGuide(g)}
-                        className="w-8 h-8 rounded-lg hover:bg-red-50 dark:hover:bg-red-950/40 text-red-500 flex items-center justify-center shrink-0"
-                        aria-label="Delete guide"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
           </div>
         </div>
       )}
