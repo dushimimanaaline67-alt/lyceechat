@@ -97,17 +97,26 @@ function drawFaviconBadge(count: number) {
   if (count === lastFaviconBadgeCount) return;
   lastFaviconBadgeCount = count;
 
-  let link = document.querySelector<HTMLLinkElement>('link[rel="icon"][data-ikirezi-badge="true"]');
-  if (!link) {
-    link = document.createElement('link');
-    link.rel = 'icon';
-    link.type = 'image/png';
-    link.dataset.ikireziBadge = 'true';
-    document.head.appendChild(link);
+  const links = Array.from(document.querySelectorAll<HTMLLinkElement>('link[rel~="icon"]'));
+  if (links.length === 0) {
+    const created = document.createElement('link');
+    created.rel = 'icon';
+    created.type = 'image/png';
+    created.href = '/pwa-192x192.png';
+    document.head.appendChild(created);
+    links.push(created);
   }
 
+  links.forEach((link) => {
+    if (!link.dataset.originalHref) {
+      link.dataset.originalHref = link.getAttribute('href') || '/pwa-192x192.png';
+    }
+  });
+
   if (count <= 0) {
-    link.href = '/pwa-192x192.png';
+    links.forEach((link) => {
+      link.href = link.dataset.originalHref || '/pwa-192x192.png';
+    });
     return;
   }
 
@@ -150,7 +159,10 @@ function drawFaviconBadge(count: number) {
       ctx.textBaseline = 'middle';
       ctx.fillText(label, cx, cy + 1);
 
-      link!.href = canvas.toDataURL('image/png');
+      const dataUrl = canvas.toDataURL('image/png');
+      links.forEach((link) => {
+        link.href = dataUrl;
+      });
     } catch {
       // Ignore canvas errors
     }

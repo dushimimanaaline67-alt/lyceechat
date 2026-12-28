@@ -52,15 +52,16 @@ self.addEventListener('push', (event) => {
       tag: payload.tag || 'ikirezi_push',
       renotify: true,
       data: payload.data || {},
-    }),
+    }).catch(() => {}),
   ];
 
-  if (self.navigator && 'setAppBadge' in self.navigator) {
-    if (count > 0) {
-      tasks.push(self.navigator.setAppBadge(count).catch(() => {}));
-    } else {
-      tasks.push(self.navigator.setAppBadge().catch(() => {}));
+  try {
+    if (self.navigator && typeof self.navigator.setAppBadge === 'function') {
+      const p = count > 0 ? self.navigator.setAppBadge(count) : self.navigator.setAppBadge();
+      if (p && typeof p.catch === 'function') tasks.push(p.catch(() => {}));
     }
+  } catch {
+    // Ignore unsupported badging API
   }
 
   event.waitUntil(Promise.all(tasks));

@@ -375,6 +375,11 @@ export default function App() {
         setPayoutRecords([]);
         setMonetizeOpen(false);
         setActivePeerId(null);
+        pendingMessagesRef.current.clear();
+        confirmedSentIdsRef.current.clear();
+        pendingFollowRef.current.clear();
+        deliveredInFlightRef.current.clear();
+        seenInFlightRef.current.clear();
         setBooting(false);
         return;
       }
@@ -442,9 +447,15 @@ export default function App() {
       if (raw) {
         const parsed = JSON.parse(raw) as ChatMessage[];
         if (Array.isArray(parsed) && parsed.length > 0) {
+          const cleaned = parsed
+            .map((m) => ({
+              ...m,
+              deliveryPending: false,
+            }))
+            .sort((a, b) => a.createdAt - b.createdAt);
           setUserMessages((prev) => {
             if (prev.length > 0) return prev;
-            return parsed.sort((a, b) => a.createdAt - b.createdAt);
+            return cleaned;
           });
         }
       }
@@ -520,6 +531,9 @@ export default function App() {
             if (serverMatch && !serverMatch.deliveryPending) {
               pendingMessagesRef.current.delete(id);
               confirmedSentIdsRef.current.add(id);
+            } else if (serverMatch && pendingMsg.deliveryFailed) {
+              const idx = merged.findIndex((m) => m.id === id);
+              if (idx >= 0) merged[idx] = { ...merged[idx], deliveryPending: false, deliveryFailed: true };
             } else if (!serverMatch) {
               merged.push(pendingMsg);
             }
@@ -546,10 +560,14 @@ export default function App() {
   useEffect(() => {
     if (!authUid || userMessages.length === 0) return;
     try {
-      const compact = userMessages.slice(-250).map((m) => ({
-        ...m,
-        image: m.image && m.image.startsWith('data:') && m.image.length > 80_000 ? null : m.image,
-      }));
+      const compact = userMessages
+        .filter((m) => !m.deliveryPending)
+        .slice(-250)
+        .map((m) => ({
+          ...m,
+          deliveryPending: false,
+          image: m.image && m.image.startsWith('data:') && m.image.length > 80_000 ? null : m.image,
+        }));
       localStorage.setItem(`ikirezi_msg_cache_v2_${authUid}`, JSON.stringify(compact));
     } catch {
       // Ignore storage quota errors

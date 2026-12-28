@@ -1293,6 +1293,9 @@ export async function syncMessageToFirestore(msg: ChatMessage): Promise<void> {
   if (!msg.receiver || !/^[a-zA-Z0-9_-]{1,128}$/.test(msg.receiver)) {
     throw new Error('Invalid recipient account.');
   }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error('No internet connection. Check your network and tap Retry.');
+  }
   const mediaUrl = safeMediaField(msg.image);
   const createdAtMs = toIntMs(msg.createdAt);
   const payload = {
@@ -1317,7 +1320,7 @@ export async function syncMessageToFirestore(msg: ChatMessage): Promise<void> {
 
   const msgRef = doc(db, 'messages', msg.id);
   try {
-    await withTimeout(setDoc(msgRef, payload), 15_000);
+    await withTimeout(setDoc(msgRef, payload), 10_000);
   } catch (err) {
     const code = (err as { code?: string })?.code || '';
     const message = err instanceof Error ? err.message : '';
@@ -1328,7 +1331,7 @@ export async function syncMessageToFirestore(msg: ChatMessage): Promise<void> {
       message.includes('timeout')
     ) {
       await new Promise((r) => window.setTimeout(r, 450));
-      await withTimeout(setDoc(msgRef, payload), 15_000);
+      await withTimeout(setDoc(msgRef, payload), 10_000);
       return;
     }
     console.error('Message write failed:', code, err);
