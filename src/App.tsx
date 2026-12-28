@@ -37,8 +37,6 @@ import {
 import { ImageCropModal } from './components/ImageCropModal';
 import { SettingsModal, type SettingsTab } from './components/SettingsModal';
 import { WhatsAppNotifBanner, type BannerAlert } from './components/WhatsAppNotifBanner';
-import { NotificationPermissionPrompt } from './components/NotificationPermissionPrompt';
-import { MonetizationModal } from './components/MonetizationModal';
 import {
   applyPersonalization,
   loadPersonalization,
@@ -46,13 +44,11 @@ import {
   type PersonalizationPrefs,
 } from './utils/personalization';
 import {
-  getNotificationPermission,
   loadNotificationPrefs,
   loadNotifiedIds,
   recordNotifiedId,
   saveNotificationPrefs,
   showSystemNotification,
-  updateAppIconBadge,
   type NotificationPrefs,
 } from './utils/notifications';
 import { MAX_STORY_VIDEO_BYTES } from './utils/storyAudio';
@@ -70,41 +66,29 @@ import {
   cleanupDuplicateLyceeAccounts,
   createAnnouncementInFirestore,
   createAppGuideInFirestore,
-  createPayoutRecordInFirestore,
   decideVerificationInFirestore,
   DEFAULT_APP_RULES,
-  DEFAULT_MONETIZATION_CONFIG,
   deleteAllNonAdminAccounts,
   deleteAnnouncementInFirestore,
   deleteAppGuideFromFirestore,
   deleteMessageFromFirestore,
-  deletePayoutRecordInFirestore,
   deletePostFromFirestore,
   deleteStoryFromFirestore,
   deleteUserAccountFromFirestore,
   ensurePublicProfileExists,
   formatFirestoreWriteError,
-  markMessageDeliveredInFirestore,
   markMessageSeenInFirestore,
   prepareMediaForCloud,
-  recordPostViewInFirestore,
   runFirestoreRetentionCleanup,
   saveAppRulesInFirestore,
-  saveMonetizationConfigInFirestore,
   saveNoteInFirestore,
-  setFollowRelationInFirestore,
-  setMonetizedInFirestore,
   setVerifiedInFirestore,
   submitVerificationRequestToFirestore,
   subscribeAllMessagesForAdmin,
   subscribeAnnouncements,
   subscribeAppGuides,
   subscribeAppRules,
-  subscribeDirectConversation,
-  subscribeFollows,
-  subscribeMonetizationConfig,
   subscribeNotes,
-  subscribePayoutRecords,
   subscribePosts,
   subscribePublicProfiles,
   subscribeStories,
@@ -115,7 +99,7 @@ import {
   syncPublicProfileToFirestore,
   syncStoryToFirestore,
   touchUserLastActive,
-  type FollowEdge,
+  updateFollowRelationInFirestore,
   updatePostEngagementInFirestore,
   updatePostOwnerFieldsInFirestore,
   updateStoryCaptionInFirestore,
@@ -137,8 +121,7 @@ import type {
   AppTab,
   ChatMessage,
   Mailbox,
-  MonetizationConfig,
-  PayoutRecord,
+  PostAudio,
   PostComment,
   PostItem,
   PostMediaItem,
@@ -185,7 +168,6 @@ export default function App() {
 
   // Real-time online state synced strictly via Firebase Firestore onSnapshot
   const [cloudUsers, setCloudUsers] = useState<Record<string, UserProfile>>({});
-  const [followEdges, setFollowEdges] = useState<FollowEdge[]>([]);
   const [stories, setStories] = useState<StoryItem[]>([]);
   const [posts, setPosts] = useState<PostItem[]>([]);
   const [notes, setNotes] = useState<Record<string, string>>({});
@@ -253,22 +235,11 @@ export default function App() {
   const [appGuides, setAppGuides] = useState<AppGuideItem[]>([]);
   const [coverCropSrc, setCoverCropSrc] = useState<string | null>(null);
   const [bannerAlert, setBannerAlert] = useState<BannerAlert | null>(null);
-  const [notifPromptOpen, setNotifPromptOpen] = useState(false);
-  const [monetizationConfig, setMonetizationConfig] = useState<MonetizationConfig>(
-    DEFAULT_MONETIZATION_CONFIG
-  );
-  const [payoutRecords, setPayoutRecords] = useState<PayoutRecord[]>([]);
-  const [monetizeOpen, setMonetizeOpen] = useState(false);
 
   const activePeerRef = useRef<string | null>(null);
   const lastErrorShownRef = useRef<Record<string, number>>({});
   const currentUserRef = useRef<UserProfile | null>(null);
   const cleanedDupLyceeRef = useRef<boolean>(false);
-  const pendingMessagesRef = useRef<Map<string, ChatMessage>>(new Map());
-  const confirmedSentIdsRef = useRef<Set<string>>(new Set());
-  const pendingFollowRef = useRef<Set<string>>(new Set());
-  const deliveredInFlightRef = useRef<Set<string>>(new Set());
-  const seenInFlightRef = useRef<Set<string>>(new Set());
   const notifBaselineReadyRef = useRef<boolean>(false);
   const bannerTimerRef = useRef<number | null>(null);
 
@@ -337,26 +308,6 @@ export default function App() {
     [showToast]
   );
 
-  // Prompt user to allow notifications when opening the app if not yet allowed
-  useEffect(() => {
-    if (!currentUser) {
-      setNotifPromptOpen(false);
-      return;
-    }
-    if (getNotificationPermission() !== 'default') return;
-    try {
-      if (sessionStorage.getItem('ikirezi_notif_prompt_dismissed') === '1') return;
-    } catch {
-      // Ignore
-    }
-    const timer = window.setTimeout(() => {
-      if (getNotificationPermission() === 'default') {
-        setNotifPromptOpen(true);
-      }
-    }, 900);
-    return () => window.clearTimeout(timer);
-  }, [currentUser?.id]);
-
   // Firebase Auth listener
   useEffect(() => {
     const unsub = subscribeToAuthState((fbUser) => {
@@ -364,7 +315,6 @@ export default function App() {
         setCurrentUser(null);
         setEmailVerified(false);
         setCloudUsers({});
-        setFollowEdges([]);
         setStories([]);
         setPosts([]);
         setNotes({});
@@ -372,8 +322,6 @@ export default function App() {
         setVerificationRequests([]);
         setUserMessages([]);
         setAdminAllMessages([]);
-        setPayoutRecords([]);
-        setMonetizeOpen(false);
         setActivePeerId(null);
         setBooting(false);
         return;
@@ -436,22 +384,6 @@ export default function App() {
   useEffect(() => {
     if (!authUid) return;
 
-    // Immediately hydrate cached messages so updates/reloads never show an empty chat screen
-    try {
-      const raw = localStorage.getItem(`ikirezi_msg_cache_v2_${authUid}`);
-      if (raw) {
-        const parsed = JSON.parse(raw) as ChatMessage[];
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          setUserMessages((prev) => {
-            if (prev.length > 0) return prev;
-            return parsed.sort((a, b) => a.createdAt - b.createdAt);
-          });
-        }
-      }
-    } catch {
-      // Ignore corrupt cache
-    }
-
     const unsubs: (() => void)[] = [];
     unsubs.push(
       subscribePublicProfiles((profiles) => {
@@ -477,7 +409,6 @@ export default function App() {
       }, showListenerError)
     );
 
-    unsubs.push(subscribeFollows(setFollowEdges, showListenerError));
     unsubs.push(subscribePosts(setPosts, showListenerError));
     unsubs.push(subscribeStories(setStories, showListenerError));
     unsubs.push(subscribeNotes(setNotes, showListenerError));
@@ -488,15 +419,6 @@ export default function App() {
       }, showListenerError)
     );
     unsubs.push(subscribeAppGuides(setAppGuides, showListenerError));
-    unsubs.push(subscribeMonetizationConfig(setMonetizationConfig, showListenerError));
-    unsubs.push(
-      subscribePayoutRecords(
-        authUid,
-        authIsAdmin && emailVerified,
-        setPayoutRecords,
-        showListenerError
-      )
-    );
     unsubs.push(
       subscribeVerificationRequests(
         authIsAdmin && emailVerified,
@@ -509,23 +431,7 @@ export default function App() {
       subscribeUserMessages(
         authUid,
         (msgs) => {
-          const normalized = msgs.map((m) =>
-            confirmedSentIdsRef.current.has(m.id) ? { ...m, deliveryPending: false, deliveryFailed: false } : m
-          );
-          const serverMap = new Map<string, ChatMessage>();
-          normalized.forEach((m) => serverMap.set(m.id, m));
-          const merged = [...normalized];
-          pendingMessagesRef.current.forEach((pendingMsg, id) => {
-            const serverMatch = serverMap.get(id);
-            if (serverMatch && !serverMatch.deliveryPending) {
-              pendingMessagesRef.current.delete(id);
-              confirmedSentIdsRef.current.add(id);
-            } else if (!serverMatch) {
-              merged.push(pendingMsg);
-            }
-          });
-          merged.sort((a, b) => a.createdAt - b.createdAt);
-          setUserMessages(merged);
+          setUserMessages(msgs);
         },
         showListenerError
       )
@@ -542,49 +448,6 @@ export default function App() {
     };
   }, [authUid, authIsAdmin, emailVerified, showListenerError]);
 
-  // Persist a safe read-through message cache so updates/reloads never lose visible history
-  useEffect(() => {
-    if (!authUid || userMessages.length === 0) return;
-    try {
-      const compact = userMessages.slice(-250).map((m) => ({
-        ...m,
-        image: m.image && m.image.startsWith('data:') && m.image.length > 80_000 ? null : m.image,
-      }));
-      localStorage.setItem(`ikirezi_msg_cache_v2_${authUid}`, JSON.stringify(compact));
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, [authUid, userMessages]);
-
-  // Direct real-time two-way listener for the currently open conversation
-  useEffect(() => {
-    if (!authUid || activeTab !== 'messages' || !activePeerId || activePeerId === authUid) {
-      return;
-    }
-    return subscribeDirectConversation(
-      authUid,
-      activePeerId,
-      (directMsgs) => {
-        setUserMessages((prev) => {
-          const map = new Map<string, ChatMessage>();
-          prev.forEach((m) => map.set(m.id, m));
-          directMsgs.forEach((raw) => {
-            const m = confirmedSentIdsRef.current.has(raw.id)
-              ? { ...raw, deliveryPending: false, deliveryFailed: false }
-              : raw;
-            map.set(m.id, m);
-            if (!m.deliveryPending) {
-              pendingMessagesRef.current.delete(m.id);
-              confirmedSentIdsRef.current.add(m.id);
-            }
-          });
-          return Array.from(map.values()).sort((a, b) => a.createdAt - b.createdAt);
-        });
-      },
-      showListenerError
-    );
-  }, [authUid, activeTab, activePeerId, showListenerError]);
-
   // Keep presence timestamp updated every 2 minutes (quota efficient)
   useEffect(() => {
     if (!authUid) return;
@@ -596,41 +459,11 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [authUid]);
 
-  // Combined user directory (strictly real online Firestore profiles + live /follows graph)
+  // Combined user directory (strictly real online Firestore profiles — no fake fallback accounts)
   const users = useMemo<Record<string, UserProfile>>(() => {
-    const followersMap = new Map<string, string[]>();
-    const followingMap = new Map<string, string[]>();
-    for (const edge of followEdges) {
-      if (!edge.followerId || !edge.targetId || edge.followerId === edge.targetId) continue;
-      let fList = followersMap.get(edge.targetId);
-      if (!fList) {
-        fList = [];
-        followersMap.set(edge.targetId, fList);
-      }
-      if (!fList.includes(edge.followerId)) fList.push(edge.followerId);
-
-      let gList = followingMap.get(edge.followerId);
-      if (!gList) {
-        gList = [];
-        followingMap.set(edge.followerId, gList);
-      }
-      if (!gList.includes(edge.targetId)) gList.push(edge.targetId);
-    }
-
-    const map: Record<string, UserProfile> = {};
-    Object.entries(cloudUsers).forEach(([id, profile]) => {
-      map[id] = {
-        ...profile,
-        followers: followersMap.get(id) || [],
-        following: followingMap.get(id) || [],
-      };
-    });
+    const map: Record<string, UserProfile> = { ...cloudUsers };
     if (currentUser && !map[currentUser.id]) {
-      map[currentUser.id] = {
-        ...currentUser,
-        followers: followersMap.get(currentUser.id) || [],
-        following: followingMap.get(currentUser.id) || [],
-      };
+      map[currentUser.id] = currentUser;
     } else if (currentUser && map[currentUser.id]) {
       const adminFlag = Boolean(currentUser.isAdmin || isAdminEmail(currentUser.email));
       map[currentUser.id] = {
@@ -641,7 +474,7 @@ export default function App() {
       };
     }
     return map;
-  }, [cloudUsers, currentUser, followEdges]);
+  }, [cloudUsers, currentUser]);
 
   // Single official Lycée de Ruhango account (Kwitonda's admin account)
   const officialProfileId = useMemo<string | null>(() => {
@@ -867,92 +700,17 @@ export default function App() {
   useEffect(() => {
     const total = unreadMsgCount + unreadNotifCount;
     document.title = total > 0 ? `(${total}) Ikirezi App` : 'Ikirezi App';
-    updateAppIconBadge(total).catch(() => {});
   }, [unreadMsgCount, unreadNotifCount]);
 
-  // Handle taps on home-screen/desktop notifications (both SW postMessage and launch query params)
-  useEffect(() => {
-    if (!currentUser) return;
-    try {
-      const params = new URLSearchParams(window.location.search);
-      const chatParam = params.get('chat');
-      const tabParam = params.get('tab');
-      if (chatParam) {
-        setActiveTab('messages');
-        setActivePeerId(chatParam);
-        window.history.replaceState({}, '', window.location.pathname);
-      } else if (tabParam === 'notifications') {
-        setActiveTab('notifications');
-        window.history.replaceState({}, '', window.location.pathname);
-      }
-    } catch {
-      // Ignore URL errors
-    }
-
-    if (!('serviceWorker' in navigator)) return;
-    const onSwMessage = (event: MessageEvent) => {
-      const payload = event.data as {
-        type?: string;
-        action?: string;
-        data?: { type?: string; actorId?: string; postId?: string };
-      };
-      if (!payload || payload.type !== 'IKIREZI_NOTIFICATION_CLICK') return;
-      const d = payload.data || {};
-      if (d.type === 'message' && d.actorId) {
-        setActiveTab('messages');
-        setActivePeerId(d.actorId);
-      } else if (d.type === 'like' || d.type === 'comment') {
-        setActiveTab('feed');
-      } else if (d.type === 'announcement') {
-        setActiveTab('notifications');
-      }
-    };
-    navigator.serviceWorker.addEventListener('message', onSwMessage);
-    return () => navigator.serviceWorker.removeEventListener('message', onSwMessage);
-  }, [currentUser?.id]);
-
-  // Automatically mark any incoming message as DELIVERED (double white ticks) once recipient has internet open
-  useEffect(() => {
-    if (!currentUser) return;
-    const undelivered = userMessages.filter(
-      (m) =>
-        m.receiver === currentUser.id &&
-        !m.delivered &&
-        !m.seen &&
-        !m.deliveryPending &&
-        !deliveredInFlightRef.current.has(m.id)
-    );
-    undelivered.forEach((m) => {
-      deliveredInFlightRef.current.add(m.id);
-      markMessageDeliveredInFirestore(m.id).catch(() => {
-        deliveredInFlightRef.current.delete(m.id);
-      });
-    });
-  }, [currentUser, userMessages]);
-
-  // Mark unseen incoming messages as SEEN (double green ticks) only when recipient opens that chat visibly
+  // Mark unseen incoming messages as seen when viewing a peer's chat thread
   useEffect(() => {
     if (!currentUser || !activePeerId || activeTab !== 'messages') return;
-    const markVisibleUnseen = () => {
-      if (document.hidden) return;
-      const unseen = userMessages.filter(
-        (m) =>
-          m.sender === activePeerId &&
-          m.receiver === currentUser.id &&
-          !m.seen &&
-          !m.deliveryPending &&
-          !seenInFlightRef.current.has(m.id)
-      );
-      unseen.forEach((m) => {
-        seenInFlightRef.current.add(m.id);
-        markMessageSeenInFirestore(m.id).catch(() => {
-          seenInFlightRef.current.delete(m.id);
-        });
-      });
-    };
-    markVisibleUnseen();
-    document.addEventListener('visibilitychange', markVisibleUnseen);
-    return () => document.removeEventListener('visibilitychange', markVisibleUnseen);
+    const unseen = userMessages.filter(
+      (m) => m.sender === activePeerId && m.receiver === currentUser.id && !m.seen
+    );
+    unseen.forEach((m) => {
+      markMessageSeenInFirestore(m.id).catch(() => {});
+    });
   }, [currentUser, activePeerId, activeTab, userMessages]);
 
   // Trigger WhatsApp-style home/lock-screen + interactive heads-up banner for new alerts
@@ -1013,20 +771,16 @@ export default function App() {
     if (bannerTimerRef.current) window.clearTimeout(bannerTimerRef.current);
     bannerTimerRef.current = window.setTimeout(() => setBannerAlert(null), 9000);
 
-    // Show OS / Home Screen / Lock Screen PWA Notification with live icon badge count
-    const badgeTotal = unreadMsgCount + unreadNotifCount;
+    // Show OS / Home Screen / Lock Screen PWA Notification
     showSystemNotification({
       id: fresh.id,
       title: actorName,
       body: fresh.text,
       icon: actor?.avatar || '/pwa-192x192.png',
       tag: mappedType === 'message' ? `msg_${fresh.actorId}` : fresh.id,
-      actorId: fresh.actorId,
-      postId: fresh.type === 'like' || fresh.type === 'comment' ? fresh.refId || undefined : undefined,
-      badgeCount: Math.max(1, badgeTotal),
       type: mappedType,
     }).catch(() => {});
-  }, [mailbox.notifications, currentUser, notifPrefs, users, activeTab, userMessages.length, posts.length, unreadMsgCount, unreadNotifCount]);
+  }, [mailbox.notifications, currentUser, notifPrefs, users, activeTab, userMessages.length, posts.length]);
 
   function persistReadNotifs(nextIds: string[]) {
     const trimmed = nextIds.slice(-150);
@@ -1141,9 +895,8 @@ export default function App() {
         320_000
       );
       if (!prepared) {
-        const msg = 'Image is too large to send. Please pick a smaller photo.';
-        showToast(msg);
-        throw new Error(msg);
+        showToast('Image is too large to send. Please pick a smaller photo.');
+        return;
       }
       imageUrl = prepared.url;
       storagePath = prepared.storagePath || null;
@@ -1160,59 +913,15 @@ export default function App() {
       replyTo: payload.replyTo || null,
       time: formatClock(now),
       createdAt: now,
-      delivered: false,
       seen: false,
-      deliveryPending: true,
     };
 
-    // Optimistic append + pending map so rapid back-to-back messages never flicker or get overwritten
-    pendingMessagesRef.current.set(msgId, msg);
-    setUserMessages((prev) =>
-      prev.some((m) => m.id === msgId) ? prev : [...prev, msg].sort((a, b) => a.createdAt - b.createdAt)
-    );
+    // Optimistic append so sender feels instant feedback
+    setUserMessages((prev) => [...prev, msg]);
     try {
       await syncMessageToFirestore(msg);
-      confirmedSentIdsRef.current.add(msgId);
-      const sentMsg: ChatMessage = { ...msg, deliveryPending: false, deliveryFailed: false };
-      if (pendingMessagesRef.current.has(msgId)) {
-        pendingMessagesRef.current.set(msgId, sentMsg);
-      }
-      setUserMessages((prev) =>
-        prev.map((m) =>
-          m.id === msgId ? { ...m, deliveryPending: false, deliveryFailed: false } : m
-        )
-      );
     } catch (err) {
-      const failedMsg: ChatMessage = { ...msg, deliveryPending: false, deliveryFailed: true };
-      pendingMessagesRef.current.set(msgId, failedMsg);
-      setUserMessages((prev) =>
-        prev.map((m) => (m.id === msgId ? failedMsg : m))
-      );
-      const friendly = formatFirestoreWriteError(err);
-      showToast(friendly);
-    }
-  }
-
-  async function handleRetryMessage(messageId: string) {
-    if (!currentUser) return;
-    const target =
-      pendingMessagesRef.current.get(messageId) ||
-      userMessages.find((m) => m.id === messageId);
-    if (!target || target.sender !== currentUser.id) return;
-    const retrying: ChatMessage = { ...target, deliveryPending: true, deliveryFailed: false };
-    pendingMessagesRef.current.set(messageId, retrying);
-    setUserMessages((prev) => prev.map((m) => (m.id === messageId ? retrying : m)));
-    try {
-      await syncMessageToFirestore(retrying);
-      confirmedSentIdsRef.current.add(messageId);
-      const sentMsg: ChatMessage = { ...retrying, deliveryPending: false, deliveryFailed: false };
-      pendingMessagesRef.current.set(messageId, sentMsg);
-      setUserMessages((prev) => prev.map((m) => (m.id === messageId ? sentMsg : m)));
-      showToast('Message sent!');
-    } catch (err) {
-      const failedMsg: ChatMessage = { ...retrying, deliveryPending: false, deliveryFailed: true };
-      pendingMessagesRef.current.set(messageId, failedMsg);
-      setUserMessages((prev) => prev.map((m) => (m.id === messageId ? failedMsg : m)));
+      setUserMessages((prev) => prev.filter((m) => m.id !== msgId));
       showToast(formatFirestoreWriteError(err));
     }
   }
@@ -1220,15 +929,9 @@ export default function App() {
   async function handleDeleteMessage(peerId: string, messageId: string) {
     if (!currentUser) return;
     const found =
-      pendingMessagesRef.current.get(messageId) ||
       userMessages.find((m) => m.id === messageId) ||
       mailbox.chats[peerId]?.messages.find((m) => m.id === messageId);
-    pendingMessagesRef.current.delete(messageId);
-    confirmedSentIdsRef.current.delete(messageId);
     setUserMessages((prev) => prev.filter((m) => m.id !== messageId));
-    if (found?.deliveryFailed) {
-      return;
-    }
     try {
       await deleteMessageFromFirestore(messageId, found?.storagePath);
       showToast('Message deleted for both users.');
@@ -1257,39 +960,38 @@ export default function App() {
   }
 
   async function handleToggleFollow(targetId: string) {
-    if (!currentUser || !targetId || targetId === currentUser.id) return;
-    if (pendingFollowRef.current.has(targetId)) return;
+    if (!currentUser || targetId === currentUser.id) return;
+    const me = users[currentUser.id];
     const target = users[targetId];
-    if (!target) {
-      showToast('This account is still loading. Try again in a moment.');
-      return;
-    }
-    pendingFollowRef.current.add(targetId);
-    const followId = `${currentUser.id}__${targetId}`;
-    const isFollowing = followEdges.some(
-      (e) => e.id === followId || (e.followerId === currentUser.id && e.targetId === targetId)
-    );
+    if (!me || !target) return;
+    const isFollowing = target.followers.includes(currentUser.id);
     const willFollow = !isFollowing;
-    const prevEdges = followEdges;
+    const prevMeFollowing = me.following;
+    const prevTargetFollowers = target.followers;
 
-    setFollowEdges((prev) => {
-      if (willFollow) {
-        if (prev.some((e) => e.id === followId)) return prev;
-        return [...prev, { id: followId, followerId: currentUser.id, targetId }];
-      }
-      return prev.filter(
-        (e) => !(e.id === followId || (e.followerId === currentUser.id && e.targetId === targetId))
-      );
-    });
+    const myFollowing = willFollow
+      ? [...new Set([...me.following, targetId])]
+      : me.following.filter((id) => id !== targetId);
+    const targetFollowers = willFollow
+      ? [...new Set([...target.followers, currentUser.id])]
+      : target.followers.filter((id) => id !== currentUser.id);
 
+    setCloudUsers((prev) => ({
+      ...prev,
+      [currentUser.id]: { ...me, following: myFollowing },
+      [targetId]: { ...target, followers: targetFollowers },
+    }));
     try {
-      await setFollowRelationInFirestore(currentUser.id, targetId, willFollow);
+      await updateFollowRelationInFirestore(currentUser.id, targetId, willFollow, me);
       showToast(willFollow ? `Following ${target.name}.` : `Unfollowed ${target.name}.`);
     } catch (err) {
-      setFollowEdges(prevEdges);
+      // Roll back optimistic state on error
+      setCloudUsers((prev) => ({
+        ...prev,
+        [currentUser.id]: { ...me, following: prevMeFollowing },
+        [targetId]: { ...target, followers: prevTargetFollowers },
+      }));
       showToast(formatFirestoreWriteError(err));
-    } finally {
-      pendingFollowRef.current.delete(targetId);
     }
   }
 
@@ -1323,6 +1025,7 @@ export default function App() {
     let finalMediaType: 'image' | 'video' = payload.mediaType;
     let finalUrl = '';
     let finalStoragePath = '';
+    let hasMixedAudio = Boolean(payload.hasMixedAudio);
 
     // 1. Try uploading high-quality rendered video blob to Firebase Storage first
     if (payload.renderedBlob && payload.renderedBlob.size > 0) {
@@ -1338,6 +1041,7 @@ export default function App() {
       } else if (payload.src.startsWith('data:image/')) {
         // Fallback to high-quality rendered JPEG when Storage is unavailable
         finalMediaType = 'image';
+        hasMixedAudio = false;
       }
     }
 
@@ -1360,6 +1064,24 @@ export default function App() {
       finalStoragePath = prepared.storagePath || '';
     }
 
+    // 3. Optional trimmed music upload (ONLY when user explicitly opted in!)
+    let musicUrl = '';
+    let musicStoragePath = '';
+    if (!hasMixedAudio && payload.musicBlob && payload.musicBlob.size > 0) {
+      const upAudio = await uploadBlobToStorage(
+        `stories/${currentUser.id}/${storyId}_audio.wav`,
+        payload.musicBlob
+      );
+      if (upAudio) {
+        musicUrl = upAudio.url;
+        musicStoragePath = upAudio.storagePath;
+      } else if (payload.musicDataUrl && payload.musicDataUrl.length <= 320_000) {
+        musicUrl = payload.musicDataUrl;
+      }
+    } else if (!hasMixedAudio && payload.musicDataUrl && payload.musicDataUrl.length <= 320_000) {
+      musicUrl = payload.musicDataUrl;
+    }
+
     const story: StoryItem = {
       id: storyId,
       userId: currentUser.id,
@@ -1375,6 +1097,12 @@ export default function App() {
       allowedUserIds: payload.allowedUserIds || [],
       excludedUserIds: payload.excludedUserIds || [],
       bgStyle: payload.bgStyle || '',
+      musicLabel: payload.musicLabel || '',
+      musicUrl: musicUrl || undefined,
+      musicStoragePath: musicStoragePath || null,
+      musicStartSec: payload.musicStartSec || 0,
+      musicDurationSec: payload.musicDurationSec || 0,
+      hasMixedAudio,
     };
 
     setStories((prev) => [story, ...prev]);
@@ -1454,6 +1182,7 @@ export default function App() {
     media: PostMediaItem[];
     caption: string;
     location: string;
+    audio: PostAudio | null;
     poll: { question: string; options: { text: string }[] } | null;
   }) {
     if (!currentUser) return;
@@ -1488,12 +1217,31 @@ export default function App() {
       });
     }
 
+    let preparedAudio: PostAudio | null = null;
+    if (payload.audio) {
+      const upAudio = await prepareMediaForCloud(
+        `posts/${currentUser.id}/${postId}_audio`,
+        payload.audio.src,
+        'audio',
+        220_000
+      );
+      if (upAudio) {
+        preparedAudio = {
+          ...payload.audio,
+          src: upAudio.url,
+          storagePath: upAudio.storagePath || null,
+        };
+      } else {
+        showToast('Audio clip is too large without Firebase Storage. Publishing post without audio.');
+      }
+    }
+
     const post: PostItem = {
       id: postId,
       userId: currentUser.id,
       location: (payload.location || 'Ruhango, Rwanda').trim().slice(0, 80),
       media: uploadedMedia,
-      audio: null,
+      audio: preparedAudio,
       poll: payload.poll
         ? {
             question: payload.poll.question,
@@ -1503,12 +1251,10 @@ export default function App() {
         : null,
       reactions: {},
       reposts: 0,
-      repostedBy: [],
       repostedFrom: null,
       pinned: false,
       caption: (payload.caption || '').trim().slice(0, 1200),
       likedBy: [],
-      viewedBy: [currentUser.id],
       bookmarkedBy: [],
       createdAt: Date.now(),
       comments: [],
@@ -1577,59 +1323,39 @@ export default function App() {
     }
   }
 
-  const handleRecordPostView = useCallback(
-    (postId: string) => {
-      if (!currentUserRef.current) return;
-      const uid = currentUserRef.current.id;
-      setPosts((prev) =>
-        prev.map((p) => {
-          if (p.id !== postId) return p;
-          const viewed = p.viewedBy || [];
-          if (viewed.includes(uid)) return p;
-          return { ...p, viewedBy: [...viewed, uid] };
-        })
-      );
-      recordPostViewInFirestore(postId, uid).catch(() => {});
-    },
-    []
-  );
-
   async function handleRepost(postId: string) {
     if (!currentUser) return;
     const target = posts.find((p) => p.id === postId);
     if (!target) return;
-    const currentList = target.repostedBy || [];
-    const already = currentList.includes(currentUser.id);
-    const nextList = already
-      ? currentList.filter((id) => id !== currentUser.id)
-      : [...currentList, currentUser.id];
-    const nextCount = already
-      ? Math.max(0, nextList.length, (target.reposts || 0) - 1)
-      : Math.max(nextList.length, (target.reposts || 0) + 1);
-
-    setPosts((prev) =>
-      prev.map((p) =>
-        p.id === postId ? { ...p, repostedBy: nextList, reposts: nextCount } : p
-      )
-    );
+    const origAuthor = users[target.userId];
+    const clone: PostItem = {
+      ...target,
+      id: makeId('p'),
+      userId: currentUser.id,
+      pinned: false,
+      reposts: 0,
+      repostedFrom: {
+        userId: target.userId,
+        username: origAuthor?.username || 'member',
+      },
+      likedBy: [],
+      bookmarkedBy: [],
+      reactions: {},
+      comments: [],
+      createdAt: Date.now(),
+    };
+    setPosts((prev) => [
+      clone,
+      ...prev.map((p) => (p.id === postId ? { ...p, reposts: p.reposts + 1 } : p)),
+    ]);
     try {
-      await updatePostEngagementInFirestore(postId, {
-        repostedBy: nextList,
-        reposts: nextCount,
-      });
-      showToast(
-        already
-          ? 'Repost removed.'
-          : 'Reposted! Your followers can now see this post without copying it to your profile.'
-      );
+      await Promise.all([
+        syncPostToFirestore(clone),
+        updatePostEngagementInFirestore(postId, { reposts: target.reposts + 1 }),
+      ]);
+      showToast('Reposted to HOME.');
     } catch (err) {
-      setPosts((prev) =>
-        prev.map((p) =>
-          p.id === postId
-            ? { ...p, repostedBy: currentList, reposts: target.reposts }
-            : p
-        )
-      );
+      setPosts((prev) => prev.filter((p) => p.id !== clone.id));
       showToast(formatFirestoreWriteError(err));
     }
   }
@@ -1677,11 +1403,21 @@ export default function App() {
 
   async function handleEditPost(
     postId: string,
-    payload: { caption: string; location: string }
+    payload: { caption: string; location: string; audio?: PostAudio | null }
   ) {
     if (!currentUser) return;
     const target = posts.find((p) => p.id === postId);
     if (!target || (target.userId !== currentUser.id && !currentUser.isAdmin)) return;
+    let nextAudio = payload.audio;
+    if (nextAudio && nextAudio.src.startsWith('data:')) {
+      const prepared = await prepareMediaForCloud(
+        `posts/${currentUser.id}/${postId}_audio`,
+        nextAudio.src,
+        'audio',
+        220_000
+      );
+      nextAudio = prepared ? { ...nextAudio, src: prepared.url } : null;
+    }
     setPosts((prev) =>
       prev.map((p) =>
         p.id === postId
@@ -1689,6 +1425,7 @@ export default function App() {
               ...p,
               caption: payload.caption,
               location: payload.location,
+              audio: nextAudio !== undefined ? nextAudio : p.audio,
             }
           : p
       )
@@ -1697,6 +1434,7 @@ export default function App() {
       await updatePostOwnerFieldsInFirestore(postId, {
         caption: payload.caption,
         location: payload.location,
+        audio: nextAudio,
       });
       showToast('Post updated online.');
     } catch (err) {
@@ -1906,71 +1644,6 @@ export default function App() {
     }
   }
 
-  async function handleToggleUserMonetized(userId: string) {
-    if (!currentUser?.isAdmin) return;
-    const target = users[userId];
-    if (!target) return;
-    const nextMonetized = !target.monetized;
-    try {
-      await setMonetizedInFirestore(userId, nextMonetized);
-      showToast(
-        nextMonetized
-          ? `Monetization enabled for ${target.name}.`
-          : `Monetization disabled for ${target.name}.`
-      );
-    } catch (err) {
-      showToast(formatFirestoreWriteError(err));
-    }
-  }
-
-  async function handleSaveMonetizationConfig(
-    cfg: Omit<MonetizationConfig, 'updatedAtMs'>
-  ) {
-    if (!currentUser?.isAdmin) return;
-    try {
-      await saveMonetizationConfigInFirestore(cfg);
-      showToast('Monetization rates saved.');
-    } catch (err) {
-      showToast(formatFirestoreWriteError(err));
-    }
-  }
-
-  async function handleCreatePayout(payload: {
-    userId: string;
-    amount: number;
-    postId?: string;
-    note: string;
-  }) {
-    if (!currentUser?.isAdmin) return;
-    const record: PayoutRecord = {
-      id: makeId('pay'),
-      userId: payload.userId,
-      amount: Math.max(1, Math.round(payload.amount)),
-      currency: monetizationConfig.currency || 'RWF',
-      postId: payload.postId || '',
-      note: payload.note,
-      createdAt: Date.now(),
-    };
-    try {
-      await createPayoutRecordInFirestore(record);
-      showToast(
-        `Recorded ${record.amount.toLocaleString()} ${record.currency} payout.`
-      );
-    } catch (err) {
-      showToast(formatFirestoreWriteError(err));
-    }
-  }
-
-  async function handleDeletePayout(payoutId: string) {
-    if (!currentUser?.isAdmin) return;
-    try {
-      await deletePayoutRecordInFirestore(payoutId);
-      showToast('Payout record deleted.');
-    } catch (err) {
-      showToast(formatFirestoreWriteError(err));
-    }
-  }
-
   async function handleDeleteUserAccount(userId: string) {
     if (!currentUser?.isAdmin) return;
     try {
@@ -2049,7 +1722,7 @@ export default function App() {
     if (!currentUser?.isAdmin) return;
     try {
       await saveAppRulesInFirestore(text);
-      showToast('App rules saved to Firebase.');
+      showToast('Amategeko yabitswe kuri Firebase.');
     } catch (err) {
       showToast(formatFirestoreWriteError(err));
     }
@@ -2471,11 +2144,7 @@ export default function App() {
       {/* Main view area */}
       <main
         className={`flex-1 lg:ml-64 xl:ml-[272px] ${
-          activeTab === 'messages'
-            ? activePeerId
-              ? 'pb-0 md:pb-16 lg:pb-0'
-              : 'pb-16 lg:pb-0'
-            : 'pb-20 lg:pb-8'
+          activeTab === 'messages' ? 'pb-16 lg:pb-0' : 'pb-20 lg:pb-8'
         }`}
       >
         {currentUser.isAdmin && !emailVerified && activeTab !== 'admin' && (
@@ -2532,7 +2201,6 @@ export default function App() {
             onToggleBookmark={handleToggleBookmark}
             onReact={handleReact}
             onRepost={handleRepost}
-            onRecordView={handleRecordPostView}
             onVotePoll={handleVotePoll}
             onOpenComments={setCommentPostId}
             onOpenPostViewer={setViewerPostId}
@@ -2559,7 +2227,6 @@ export default function App() {
             activePeerId={activePeerId}
             onSelectPeer={handleSelectPeer}
             onSendMessage={handleSendMessage}
-            onRetryMessage={handleRetryMessage}
             onDeleteMessage={handleDeleteMessage}
             onTyping={handleTyping}
             onToggleFollow={handleToggleFollow}
@@ -2612,7 +2279,6 @@ export default function App() {
             onTogglePinPost={handleTogglePinPost}
             verificationRequest={myVerifyReq}
             onRequestVerification={handleRequestVerification}
-            onOpenMonetize={() => setMonetizeOpen(true)}
           />
         )}
 
@@ -2629,12 +2295,6 @@ export default function App() {
             verificationRequests={verificationRequests}
             appRulesText={appRulesText}
             appGuides={appGuides}
-            monetizationConfig={monetizationConfig}
-            payoutRecords={payoutRecords}
-            onToggleUserMonetized={handleToggleUserMonetized}
-            onSaveMonetizationConfig={handleSaveMonetizationConfig}
-            onCreatePayout={handleCreatePayout}
-            onDeletePayout={handleDeletePayout}
             onSaveAppRules={handleSaveAppRules}
             onUploadAppGuide={handleUploadAppGuide}
             onDeleteAppGuide={handleDeleteAppGuide}
@@ -2654,12 +2314,8 @@ export default function App() {
         )}
       </main>
 
-      {/* Mobile bottom tab bar (hidden inside active chat thread on phones so composer has full room) */}
-      <nav
-        className={`lg:hidden fixed bottom-0 inset-x-0 z-30 h-16 bg-white/95 dark:bg-[#111622]/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800/80 grid grid-cols-5 items-center px-1 ${
-          activeTab === 'messages' && activePeerId ? 'hidden md:grid' : 'grid'
-        }`}
-      >
+      {/* Mobile bottom tab bar */}
+      <nav className="lg:hidden fixed bottom-0 inset-x-0 z-30 h-16 bg-white/95 dark:bg-[#111622]/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800/80 grid grid-cols-5 items-center px-1">
         <MobileNavBtn
           active={activeTab === 'feed'}
           label="HOME"
@@ -2835,34 +2491,6 @@ export default function App() {
             setActiveTab('feed');
           }
         }}
-      />
-
-      <NotificationPermissionPrompt
-        open={notifPromptOpen}
-        onAllowed={() => {
-          setNotifPromptOpen(false);
-          const next = { ...notifPrefs, osEnabled: true };
-          setNotifPrefs(next);
-          saveNotificationPrefs(next);
-          showToast('Notifications enabled!');
-        }}
-        onDismiss={() => {
-          setNotifPromptOpen(false);
-          try {
-            sessionStorage.setItem('ikirezi_notif_prompt_dismissed', '1');
-          } catch {
-            // Ignore
-          }
-        }}
-      />
-
-      <MonetizationModal
-        open={monetizeOpen}
-        user={currentUser}
-        posts={posts}
-        config={monetizationConfig}
-        payouts={payoutRecords}
-        onClose={() => setMonetizeOpen(false)}
       />
 
       <LightboxModal src={lightboxSrc} onClose={() => setLightboxSrc(null)} />

@@ -67,7 +67,7 @@ export function SettingsModal({
   const tabs: { id: SettingsTab; label: string; icon: typeof Palette }[] = [
     { id: 'personalization', label: 'Personalization', icon: Palette },
     { id: 'notifications', label: 'Notifications', icon: Bell },
-    { id: 'rules', label: 'Rules & Terms', icon: BookOpen },
+    { id: 'rules', label: 'Amategeko', icon: BookOpen },
     { id: 'account', label: 'Account', icon: User },
   ];
 
@@ -351,7 +351,7 @@ export function SettingsModal({
             <div className="space-y-4">
               <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800">
                 <h3 className="text-sm font-bold text-slate-900 dark:text-white mb-2">
-                  Rules & Terms of Use
+                  Amategeko & Amabwiriza
                 </h3>
                 <div className="text-xs text-slate-700 dark:text-slate-300 whitespace-pre-wrap leading-relaxed">
                   {rulesText}
@@ -361,7 +361,7 @@ export function SettingsModal({
               {guides.length > 0 && (
                 <div className="space-y-3">
                   <h4 className="text-xs font-bold text-slate-600 dark:text-slate-400">
-                    Photos & Video Guides (Admin)
+                    Amashusho & Video y'ubufasha (Admin Guides)
                   </h4>
                   {guides.map((g) => (
                     <div

@@ -66,6 +66,7 @@ export const STICKER_CATEGORIES: { id: StoryStickerCategory; label: string }[] =
   { id: 'love', label: 'Love' },
   { id: 'funny', label: 'Funny' },
   { id: 'celebration', label: 'Celebrate' },
+  { id: 'music', label: 'Music' },
   { id: 'location', label: 'Location' },
   { id: 'datetime', label: 'Time & Date' },
 ];

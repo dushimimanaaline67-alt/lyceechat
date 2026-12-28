@@ -17,7 +17,6 @@ export interface UserProfile {
   name: string;
   username: string;
   verified: boolean;
-  monetized?: boolean;
   avatar: string;
   coverPhoto?: string | null;
   bio: string;
@@ -43,12 +42,7 @@ export interface ChatMessage {
   replyTo?: string | null;
   time: string;
   createdAt: number;
-  delivered?: boolean;
-  deliveredAtMs?: number;
   seen?: boolean;
-  seenAtMs?: number;
-  deliveryPending?: boolean;
-  deliveryFailed?: boolean;
 }
 
 export interface ChatThread {
@@ -203,12 +197,10 @@ export interface PostItem {
   poll?: PostPoll | null;
   reactions: Record<string, string[]>;
   reposts: number;
-  repostedBy?: string[];
   repostedFrom?: { userId: string; username: string } | null;
   pinned: boolean;
   caption: string;
   likedBy: string[];
-  viewedBy?: string[];
   bookmarkedBy: string[];
   createdAt: number;
   comments: PostComment[];
@@ -247,25 +239,6 @@ export interface AppGuideItem {
 export interface AppRulesConfig {
   rulesText: string;
   updatedAtMs: number;
-}
-
-export interface MonetizationConfig {
-  ratePerView: number;
-  ratePerLike: number;
-  topPostBonus: number;
-  currency: string;
-  payoutNote: string;
-  updatedAtMs: number;
-}
-
-export interface PayoutRecord {
-  id: string;
-  userId: string;
-  amount: number;
-  currency: string;
-  postId?: string;
-  note: string;
-  createdAt: number;
 }
 
 export interface AppStatePayload {

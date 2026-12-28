@@ -6,7 +6,6 @@ import {
   ChevronRight,
   Copy,
   ExternalLink,
-  Eye,
   Heart,
   MessageCircle,
   MessageSquareText,
@@ -17,6 +16,8 @@ import {
   Send,
   Trash2,
   User,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import { UserAvatar, VerifiedBadge } from './BrandMark';
 import { CaptionText } from './CaptionText';
@@ -55,7 +56,6 @@ export function FeedView({
   onOpenEditPost,
   onDeletePost,
   onTogglePinPost,
-  onRecordView,
   onOpenProfile,
   onOpenChat,
   onSearchTag,
@@ -85,7 +85,6 @@ export function FeedView({
   onOpenEditPost: (postId: string) => void;
   onDeletePost: (postId: string) => void;
   onTogglePinPost: (postId: string) => void;
-  onRecordView?: (postId: string) => void;
   onOpenProfile: (userId: string) => void;
   onOpenChat: (userId: string) => void;
   onSearchTag: (tag: string) => void;
@@ -97,99 +96,34 @@ export function FeedView({
   const [openMenuPostId, setOpenMenuPostId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [activePostId, setActivePostId] = useState<string | null>(null);
-  const [nowTick, setNowTick] = useState<number>(() => Date.now());
-  const [showSeenPosts, setShowSeenPosts] = useState(false);
+  const [playingPostId, setPlayingPostId] = useState<string | null>(null);
+  const [isMuted, setIsMuted] = useState(false);
+  const [autoplayBlockedId, setAutoplayBlockedId] = useState<string | null>(null);
 
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioPostIdRef = useRef<string | null>(null);
+  const audioCleanupRef = useRef<(() => void) | null>(null);
   const cardRefs = useRef<Record<string, HTMLElement | null>>({});
   const videoRefs = useRef<Record<string, HTMLVideoElement | null>>({});
   const ratiosRef = useRef<Record<string, number>>({});
   const tabHiddenRef = useRef(false);
-  const viewedOnceRef = useRef<Set<string>>(new Set());
-  const initialViewedRef = useRef<{ userId: string; ids: Set<string> } | null>(null);
 
   const me = users[currentUserId];
 
-  // Live tick so relative timestamps (Just now -> 23m ago -> 2h ago) stay accurate
-  useEffect(() => {
-    const timer = window.setInterval(() => {
-      setNowTick(Date.now());
-    }, 30_000);
-    return () => window.clearInterval(timer);
-  }, []);
-
-  // Snapshot already-viewed post IDs once per user session so posts never disappear mid-scroll
-  if (
-    posts.length > 0 &&
-    (!initialViewedRef.current || initialViewedRef.current.userId !== currentUserId)
-  ) {
-    const ids = new Set<string>();
-    for (const p of posts) {
-      if ((p.viewedBy || []).includes(currentUserId)) {
-        ids.add(p.id);
-      }
-    }
-    initialViewedRef.current = { userId: currentUserId, ids };
-  }
-
-  // Smart feed ranking: Following authors, reposts by followed, liked-author affinity, likes, classmate, pinned, and newest->oldest recency
+  // Algorithm: boost posts from classmates in the same combination (still keeping recent posts visible)
   const rankedPosts = useMemo(() => {
     const myCombo = me?.combination || '';
-    const myFollowing = new Set(me?.following || []);
-    const likedAuthors = new Set<string>();
-    for (const p of posts) {
-      if (p.userId !== currentUserId && (p.likedBy || []).includes(currentUserId)) {
-        likedAuthors.add(p.userId);
-      }
-    }
-
-    const scoreOf = (p: PostItem) => {
-      const author = users[p.userId];
-      const isFollowingAuthor = myFollowing.has(p.userId) ? 1 : 0;
-      const isLikedAuthor = likedAuthors.has(p.userId) ? 1 : 0;
-      const isClassmate = myCombo && author?.combination === myCombo && p.userId !== currentUserId ? 1 : 0;
-      const repostBoost = (p.repostedBy || []).some((uid) => myFollowing.has(uid) || uid === currentUserId) ? 1 : 0;
-      const likeEngagementMs = Math.min((p.likedBy || []).length, 40) * 20 * 60_000;
-      return (
-        p.createdAt +
-        isFollowingAuthor * 18 * 3600_000 +
-        repostBoost * 12 * 3600_000 +
-        isLikedAuthor * 8 * 3600_000 +
-        likeEngagementMs +
-        isClassmate * 4 * 3600_000 +
-        (p.pinned ? 6 * 3600_000 : 0)
-      );
-    };
-
+    if (!myCombo) return posts;
     return [...posts].sort((a, b) => {
-      const diff = scoreOf(b) - scoreOf(a);
-      return diff !== 0 ? diff : b.createdAt - a.createdAt;
+      const aAuthor = users[a.userId];
+      const bAuthor = users[b.userId];
+      const aMatch = aAuthor?.combination === myCombo && a.userId !== currentUserId ? 1 : 0;
+      const bMatch = bAuthor?.combination === myCombo && b.userId !== currentUserId ? 1 : 0;
+      const aScore = a.createdAt + aMatch * 6 * 3600_000 + (a.pinned ? 2 * 3600_000 : 0);
+      const bScore = b.createdAt + bMatch * 6 * 3600_000 + (b.pinned ? 2 * 3600_000 : 0);
+      return bScore - aScore;
     });
-  }, [posts, users, me?.combination, me?.following, currentUserId]);
-
-  // When there are many posts (10+), avoid re-showing already viewed posts unless the user asks
-  const { visiblePosts, hiddenSeenCount } = useMemo(() => {
-    const MANY_POSTS_THRESHOLD = 10;
-    const seenSnap =
-      initialViewedRef.current?.userId === currentUserId
-        ? initialViewedRef.current.ids
-        : new Set<string>();
-    if (rankedPosts.length < MANY_POSTS_THRESHOLD || showSeenPosts || seenSnap.size === 0) {
-      return { visiblePosts: rankedPosts, hiddenSeenCount: 0 };
-    }
-    const unseen: PostItem[] = [];
-    let hidden = 0;
-    for (const p of rankedPosts) {
-      if (p.userId === currentUserId || p.pinned || !seenSnap.has(p.id)) {
-        unseen.push(p);
-      } else {
-        hidden += 1;
-      }
-    }
-    if (unseen.length === 0) {
-      return { visiblePosts: rankedPosts, hiddenSeenCount: 0 };
-    }
-    return { visiblePosts: unseen, hiddenSeenCount: hidden };
-  }, [rankedPosts, currentUserId, showSeenPosts]);
+  }, [posts, users, me?.combination, currentUserId]);
 
   useEffect(() => {
     function closeOnOutside() {
@@ -201,12 +135,98 @@ export function FeedView({
     }
   }, [openMenuPostId]);
 
+  function stopAllAudio() {
+    if (audioCleanupRef.current) {
+      audioCleanupRef.current();
+      audioCleanupRef.current = null;
+    }
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current.src = '';
+      audioRef.current = null;
+    }
+    audioPostIdRef.current = null;
+    setPlayingPostId(null);
+  }
+
   function stopAllVideos(exceptPostId?: string | null) {
     Object.entries(videoRefs.current).forEach(([id, vid]) => {
       if (vid && id !== exceptPostId) {
         vid.pause();
       }
     });
+  }
+
+  function playPostAudio(post: PostItem, mutedState: boolean) {
+    if (!post.audio) return;
+    if (audioPostIdRef.current === post.id && audioRef.current) {
+      audioRef.current.muted = mutedState;
+      audioRef.current
+        .play()
+        .then(() => {
+          setPlayingPostId(post.id);
+          setAutoplayBlockedId(null);
+        })
+        .catch(() => {
+          setAutoplayBlockedId(post.id);
+        });
+      return;
+    }
+
+    stopAllAudio();
+    const aud = new Audio(post.audio.src);
+    const startSec = Math.max(0, Number(post.audio.startSec || 0));
+    const durSec = Math.min(20, Math.max(5, Number(post.audio.durationSec || 20)));
+    const endSec = startSec + durSec;
+    aud.preload = 'auto';
+    aud.muted = mutedState;
+
+    const handleTimeUpdate = () => {
+      if (aud.currentTime >= endSec) {
+        aud.currentTime = startSec;
+      }
+    };
+    const handleEnded = () => {
+      aud.currentTime = startSec;
+      aud.play().catch(() => {});
+    };
+    const startPlayback = () => {
+      if (audioPostIdRef.current !== post.id) return;
+      try {
+        if (aud.currentTime < startSec || aud.currentTime >= endSec) {
+          aud.currentTime = startSec;
+        }
+      } catch {
+        // Seek after metadata
+      }
+      aud
+        .play()
+        .then(() => {
+          if (audioPostIdRef.current === post.id) {
+            setPlayingPostId(post.id);
+            setAutoplayBlockedId(null);
+          }
+        })
+        .catch(() => {
+          if (audioPostIdRef.current === post.id) {
+            setPlayingPostId(null);
+            setAutoplayBlockedId(post.id);
+          }
+        });
+    };
+
+    aud.addEventListener('loadedmetadata', startPlayback);
+    aud.addEventListener('timeupdate', handleTimeUpdate);
+    aud.addEventListener('ended', handleEnded);
+
+    audioRef.current = aud;
+    audioPostIdRef.current = post.id;
+    audioCleanupRef.current = () => {
+      aud.removeEventListener('loadedmetadata', startPlayback);
+      aud.removeEventListener('timeupdate', handleTimeUpdate);
+      aud.removeEventListener('ended', handleEnded);
+    };
+    startPlayback();
   }
 
   // Track which single post card is most visible in viewport
@@ -216,12 +236,7 @@ export function FeedView({
         entries.forEach((entry) => {
           const id = (entry.target as HTMLElement).dataset.postId;
           if (!id) return;
-          const ratio = entry.isIntersecting ? entry.intersectionRatio : 0;
-          ratiosRef.current[id] = ratio;
-          if (ratio >= 0.45 && onRecordView && !viewedOnceRef.current.has(id)) {
-            viewedOnceRef.current.add(id);
-            onRecordView(id);
-          }
+          ratiosRef.current[id] = entry.isIntersecting ? entry.intersectionRatio : 0;
         });
         let bestId: string | null = null;
         let bestRatio = 0;
@@ -236,7 +251,7 @@ export function FeedView({
       { threshold: [0, 0.25, 0.45, 0.6, 0.75, 0.9, 1] }
     );
 
-    visiblePosts.forEach((p) => {
+    rankedPosts.forEach((p) => {
       const el = cardRefs.current[p.id];
       if (el) observer.observe(el);
     });
@@ -244,32 +259,36 @@ export function FeedView({
     return () => {
       observer.disconnect();
     };
-  }, [visiblePosts]);
+  }, [rankedPosts]);
 
   // Pause everything when browser tab becomes hidden
   useEffect(() => {
     function onVisChange() {
       tabHiddenRef.current = document.hidden;
       if (document.hidden) {
+        stopAllAudio();
         stopAllVideos(null);
       }
     }
     document.addEventListener('visibilitychange', onVisChange);
     return () => {
       document.removeEventListener('visibilitychange', onVisChange);
+      stopAllAudio();
       stopAllVideos(null);
     };
   }, []);
 
-  // Auto-play active post's video muted and pause previous posts
+  // Exclusively auto-play active post's audio or video and immediately stop previous post
   useEffect(() => {
     if (paused || tabHiddenRef.current || !activePostId) {
+      stopAllAudio();
       stopAllVideos(null);
       return;
     }
 
     const activePost = rankedPosts.find((p) => p.id === activePostId);
     if (!activePost) {
+      stopAllAudio();
       stopAllVideos(null);
       return;
     }
@@ -280,15 +299,58 @@ export function FeedView({
     const idx = Math.max(0, Math.min(carouselIdx[activePost.id] || 0, media.length - 1));
     const currentMedia = media[idx];
 
+    if (activePost.audio) {
+      playPostAudio(activePost, isMuted);
+    } else {
+      stopAllAudio();
+    }
+
     if (currentMedia?.type === 'video') {
       const vid = videoRefs.current[activePost.id];
       if (vid) {
-        vid.muted = true;
+        vid.muted = isMuted || Boolean(activePost.audio);
         vid.loop = true;
-        vid.play().catch(() => {});
+        vid.play().catch(() => {
+          vid.muted = true;
+          vid.play().catch(() => {});
+        });
       }
     }
-  }, [activePostId, paused, rankedPosts, carouselIdx]);
+  }, [activePostId, paused, isMuted, rankedPosts, carouselIdx]);
+
+  // Unlock autoplay on the first user interaction if browser blocked initial sound
+  useEffect(() => {
+    if (!autoplayBlockedId) return;
+    function unlock() {
+      const post = rankedPosts.find((p) => p.id === autoplayBlockedId);
+      if (post?.audio && !paused && activePostId === post.id) {
+        playPostAudio(post, isMuted);
+      }
+    }
+    window.addEventListener('pointerdown', unlock, { once: true });
+    return () => window.removeEventListener('pointerdown', unlock);
+  }, [autoplayBlockedId, rankedPosts, paused, activePostId, isMuted]);
+
+  function toggleAudioMute(post: PostItem) {
+    if (!post.audio) return;
+    if (playingPostId === post.id && !isMuted) {
+      setIsMuted(true);
+      if (audioRef.current) audioRef.current.muted = true;
+    } else {
+      setIsMuted(false);
+      playPostAudio(post, false);
+    }
+  }
+
+  function toggleVideoMute(postId: string) {
+    const nextMuted = !isMuted;
+    setIsMuted(nextMuted);
+    const vid = videoRefs.current[postId];
+    if (vid) {
+      vid.muted = nextMuted;
+      if (!nextMuted) vid.play().catch(() => {});
+    }
+  }
 
   function handleLikeClick(postId: string) {
     onToggleLike(postId);
@@ -337,7 +399,7 @@ export function FeedView({
         onOpenChat={onOpenChat}
       />
 
-      {visiblePosts.length === 0 ? (
+      {rankedPosts.length === 0 ? (
         <div className="bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 rounded-2xl p-10 text-center feed-card-in">
           <div className="w-12 h-12 rounded-2xl bg-blue-50 dark:bg-blue-950/50 text-[#0066FF] flex items-center justify-center mx-auto mb-3">
             <Camera className="w-6 h-6" />
@@ -358,7 +420,7 @@ export function FeedView({
         </div>
       ) : (
         <div className="space-y-5">
-          {visiblePosts.map((post, postIdx) => {
+          {rankedPosts.map((post, postIdx) => {
             const author = users[post.userId];
             if (!author) return null;
             const media = post.media || [];
@@ -371,12 +433,7 @@ export function FeedView({
               !isOwner;
             const liked = post.likedBy.includes(currentUserId);
             const saved = post.bookmarkedBy.includes(currentUserId);
-            const repostedByList = post.repostedBy || [];
-            const iReposted = repostedByList.includes(currentUserId);
-            const repostCount = Math.max(post.reposts || 0, repostedByList.length);
-            const viewCount = (post.viewedBy || []).length;
-            const reposterId = repostedByList.find((uid) => uid === currentUserId || (me?.following || []).includes(uid)) || repostedByList[0];
-            const reposterUser = reposterId ? users[reposterId] : undefined;
+            const isPlaying = playingPostId === post.id;
             const menuOpen = openMenuPostId === post.id;
 
             return (
@@ -390,19 +447,6 @@ export function FeedView({
                 style={{ animationDelay: `${Math.min(postIdx * 40, 240)}ms` }}
                 className="bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800/80 rounded-2xl overflow-hidden feed-card-in"
               >
-                {/* Repost indicator banner (original post stays under original author) */}
-                {reposterUser && (
-                  <div className="px-4 pt-2.5 pb-0 flex items-center gap-1.5 text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">
-                    <Repeat2 className="w-3.5 h-3.5 shrink-0" />
-                    <span className="truncate">
-                      {reposterUser.id === currentUserId
-                        ? 'You reposted'
-                        : `${reposterUser.name} reposted`}
-                      {repostedByList.length > 1 ? ` · +${repostedByList.length - 1} more` : ''}
-                    </span>
-                  </div>
-                )}
-
                 {/* Header */}
                 <div className="px-4 py-3 flex items-center justify-between gap-3">
                   <button
@@ -416,148 +460,140 @@ export function FeedView({
                         {author.name}
                         {author.verified && <VerifiedBadge className="w-3.5 h-3.5" />}
                       </div>
-                      <div className="text-xs text-slate-500 dark:text-slate-400 truncate tabular-nums">
-                        {post.location ? `${post.location} · ` : ''}
-                        {timeAgo(post.createdAt, nowTick)} · {daysLeftLabel(post.createdAt, nowTick)}
+                      <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                        {post.location} · {daysLeftLabel(post.createdAt)}
                         {isClassmate && ` · ${author.combination}`}
                         {post.repostedFrom && ` · Reposted @${post.repostedFrom.username}`}
                       </div>
                     </div>
                   </button>
 
-                  {/* Three-dot menu (bottom sheet on phone, popover on tablet/desktop) */}
+                  {/* Three-dot menu (Instagram style) */}
                   <div className="relative shrink-0" onClick={(e) => e.stopPropagation()}>
                     <button
                       type="button"
                       onClick={() => setOpenMenuPostId(menuOpen ? null : post.id)}
-                      className="w-11 h-11 -mr-2 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 flex items-center justify-center tap-bounce"
+                      className="w-9 h-9 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 flex items-center justify-center tap-bounce"
                       aria-label="Post options"
                     >
                       <MoreHorizontal className="w-5 h-5" />
                     </button>
 
                     {menuOpen && (
-                      <>
-                        <div
-                          className="fixed inset-0 z-40 bg-black/45 sm:hidden"
-                          onClick={() => setOpenMenuPostId(null)}
-                        />
-                        <div className="fixed inset-x-0 bottom-0 z-50 sm:absolute sm:inset-auto sm:right-0 sm:top-11 sm:z-30 sm:w-52 bg-white dark:bg-[#171E2E] border-t sm:border border-slate-200 dark:border-slate-700 rounded-t-3xl sm:rounded-2xl shadow-2xl py-2 sm:py-1.5 pb-[max(1rem,env(safe-area-inset-bottom))] sm:pb-1.5 menu-pop">
-                          <div className="w-10 h-1 rounded-full bg-slate-300 dark:bg-slate-700 mx-auto mb-2 sm:hidden" />
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setOpenMenuPostId(null);
-                              onOpenPostViewer(post.id);
-                            }}
-                            className="w-full min-h-[46px] sm:min-h-[40px] px-5 sm:px-3.5 py-2.5 text-left text-sm sm:text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-3 sm:gap-2.5"
-                          >
-                            <ExternalLink className="w-4 h-4 text-slate-400" />
-                            <span>Open Post</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setOpenMenuPostId(null);
-                              onToggleBookmark(post.id);
-                            }}
-                            className="w-full min-h-[46px] sm:min-h-[40px] px-5 sm:px-3.5 py-2.5 text-left text-sm sm:text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-3 sm:gap-2.5"
-                          >
-                            <Bookmark className="w-4 h-4 text-slate-400" />
-                            <span>{saved ? 'Remove Saved' : 'Save Post'}</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setOpenMenuPostId(null);
-                              handleShare(post.id);
-                            }}
-                            className="w-full min-h-[46px] sm:min-h-[40px] px-5 sm:px-3.5 py-2.5 text-left text-sm sm:text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-3 sm:gap-2.5"
-                          >
-                            <Copy className="w-4 h-4 text-slate-400" />
-                            <span>Copy Link</span>
-                          </button>
-                          {!isOwner ? (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setOpenMenuPostId(null);
-                                  onOpenChat(author.id);
-                                }}
-                                className="w-full min-h-[46px] sm:min-h-[40px] px-5 sm:px-3.5 py-2.5 text-left text-sm sm:text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-3 sm:gap-2.5"
-                              >
-                                <MessageSquareText className="w-4 h-4 text-slate-400" />
-                                <span>Message Author</span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setOpenMenuPostId(null);
-                                  onOpenProfile(author.id);
-                                }}
-                                className="w-full min-h-[46px] sm:min-h-[40px] px-5 sm:px-3.5 py-2.5 text-left text-sm sm:text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-3 sm:gap-2.5"
-                              >
-                                <User className="w-4 h-4 text-slate-400" />
-                                <span>View Profile</span>
-                              </button>
-                              {isAdmin && (
-                                <>
-                                  <div className="my-1 h-px bg-slate-100 dark:bg-slate-800" />
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setOpenMenuPostId(null);
-                                      setConfirmDeleteId(post.id);
-                                    }}
-                                    className="w-full min-h-[46px] sm:min-h-[40px] px-5 sm:px-3.5 py-2.5 text-left text-sm sm:text-xs font-semibold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 flex items-center gap-3 sm:gap-2.5"
-                                  >
-                                    <Trash2 className="w-4 h-4" />
-                                    <span>Admin Delete Post</span>
-                                  </button>
-                                </>
-                              )}
-                            </>
-                          ) : (
-                            <>
-                              <div className="my-1 h-px bg-slate-100 dark:bg-slate-800" />
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setOpenMenuPostId(null);
-                                  onTogglePinPost(post.id);
-                                }}
-                                className="w-full min-h-[46px] sm:min-h-[40px] px-5 sm:px-3.5 py-2.5 text-left text-sm sm:text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-3 sm:gap-2.5"
-                              >
-                                <Pin className="w-4 h-4 text-[#0066FF]" />
-                                <span>{post.pinned ? 'Unpin Post' : 'Pin to Profile'}</span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setOpenMenuPostId(null);
-                                  onOpenEditPost(post.id);
-                                }}
-                                className="w-full min-h-[46px] sm:min-h-[40px] px-5 sm:px-3.5 py-2.5 text-left text-sm sm:text-xs font-medium text-[#0066FF] dark:text-[#60A5FA] hover:bg-blue-50 dark:hover:bg-blue-950/30 flex items-center gap-3 sm:gap-2.5"
-                              >
-                                <Pencil className="w-4 h-4" />
-                                <span>Edit Post</span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setOpenMenuPostId(null);
-                                  setConfirmDeleteId(post.id);
-                                }}
-                                className="w-full min-h-[46px] sm:min-h-[40px] px-5 sm:px-3.5 py-2.5 text-left text-sm sm:text-xs font-semibold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 flex items-center gap-3 sm:gap-2.5"
-                              >
-                                <Trash2 className="w-4 h-4" />
-                                <span>Delete Post</span>
-                              </button>
-                            </>
-                          )}
-                        </div>
-                      </>
+                      <div className="absolute right-0 top-10 z-30 w-48 bg-white dark:bg-[#171E2E] border border-slate-200 dark:border-slate-700 rounded-2xl shadow-xl py-1.5 menu-pop">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOpenMenuPostId(null);
+                            onOpenPostViewer(post.id);
+                          }}
+                          className="w-full px-3.5 py-2.5 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2.5"
+                        >
+                          <ExternalLink className="w-4 h-4 text-slate-400" />
+                          <span>Open Post</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOpenMenuPostId(null);
+                            onToggleBookmark(post.id);
+                          }}
+                          className="w-full px-3.5 py-2.5 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2.5"
+                        >
+                          <Bookmark className="w-4 h-4 text-slate-400" />
+                          <span>{saved ? 'Remove Saved' : 'Save Post'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOpenMenuPostId(null);
+                            handleShare(post.id);
+                          }}
+                          className="w-full px-3.5 py-2.5 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2.5"
+                        >
+                          <Copy className="w-4 h-4 text-slate-400" />
+                          <span>Copy Link</span>
+                        </button>
+                        {!isOwner ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setOpenMenuPostId(null);
+                                onOpenChat(author.id);
+                              }}
+                              className="w-full px-3.5 py-2.5 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2.5"
+                            >
+                              <MessageSquareText className="w-4 h-4 text-slate-400" />
+                              <span>Message Author</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setOpenMenuPostId(null);
+                                onOpenProfile(author.id);
+                              }}
+                              className="w-full px-3.5 py-2.5 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2.5"
+                            >
+                              <User className="w-4 h-4 text-slate-400" />
+                              <span>View Profile</span>
+                            </button>
+                            {isAdmin && (
+                              <>
+                                <div className="my-1 h-px bg-slate-100 dark:bg-slate-800" />
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setOpenMenuPostId(null);
+                                    setConfirmDeleteId(post.id);
+                                  }}
+                                  className="w-full px-3.5 py-2.5 text-left text-xs font-semibold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 flex items-center gap-2.5"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                  <span>Admin Delete Post</span>
+                                </button>
+                              </>
+                            )}
+                          </>
+                        ) : (
+                          <>
+                            <div className="my-1 h-px bg-slate-100 dark:bg-slate-800" />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setOpenMenuPostId(null);
+                                onTogglePinPost(post.id);
+                              }}
+                              className="w-full px-3.5 py-2.5 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2.5"
+                            >
+                              <Pin className="w-4 h-4 text-[#0066FF]" />
+                              <span>{post.pinned ? 'Unpin Post' : 'Pin to Profile'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setOpenMenuPostId(null);
+                                onOpenEditPost(post.id);
+                              }}
+                              className="w-full px-3.5 py-2.5 text-left text-xs font-medium text-[#0066FF] dark:text-[#60A5FA] hover:bg-blue-50 dark:hover:bg-blue-950/30 flex items-center gap-2.5"
+                            >
+                              <Pencil className="w-4 h-4" />
+                              <span>Edit Post</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setOpenMenuPostId(null);
+                                setConfirmDeleteId(post.id);
+                              }}
+                              className="w-full px-3.5 py-2.5 text-left text-xs font-semibold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 flex items-center gap-2.5"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                              <span>Delete Post</span>
+                            </button>
+                          </>
+                        )}
+                      </div>
                     )}
                   </div>
                 </div>
@@ -577,10 +613,26 @@ export function FeedView({
                           src={currentMedia.src}
                           controls
                           playsInline
-                          muted
                           loop
                           className="w-full max-h-[540px] bg-black"
                         />
+                        {!post.audio && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleVideoMute(post.id);
+                            }}
+                            className="absolute bottom-14 right-3 z-10 w-9 h-9 rounded-full bg-black/65 backdrop-blur-md text-white border border-white/15 flex items-center justify-center tap-bounce"
+                            aria-label={isMuted ? 'Unmute video' : 'Mute video'}
+                          >
+                            {isMuted ? (
+                              <VolumeX className="w-4 h-4" />
+                            ) : (
+                              <Volume2 className="w-4 h-4" />
+                            )}
+                          </button>
+                        )}
                       </div>
                     ) : (
                       <img
@@ -589,6 +641,45 @@ export function FeedView({
                         referrerPolicy="no-referrer"
                         className="w-full max-h-[540px] object-cover"
                       />
+                    )}
+
+                    {/* Audio clip overlay button */}
+                    {post.audio && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleAudioMute(post);
+                        }}
+                        className="absolute top-3 left-3 z-10 inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-black/65 backdrop-blur-md text-white text-[11px] font-medium border border-white/15 max-w-[76%] tap-bounce"
+                      >
+                        <span className="inline-flex items-end gap-[2px] h-3 shrink-0" aria-hidden="true">
+                          <span
+                            className={`w-[2.5px] h-full bg-white rounded-full eq-bar ${
+                              isPlaying && !isMuted ? '' : 'eq-paused'
+                            }`}
+                          />
+                          <span
+                            className={`w-[2.5px] h-full bg-white rounded-full eq-bar eq-bar-2 ${
+                              isPlaying && !isMuted ? '' : 'eq-paused'
+                            }`}
+                          />
+                          <span
+                            className={`w-[2.5px] h-full bg-white rounded-full eq-bar eq-bar-3 ${
+                              isPlaying && !isMuted ? '' : 'eq-paused'
+                            }`}
+                          />
+                        </span>
+                        <span className="truncate">{post.audio.label}</span>
+                        <span className="text-[10px] text-white/75 tabular-nums shrink-0">
+                          {post.audio.startSec}s–{post.audio.startSec + post.audio.durationSec}s
+                        </span>
+                        {isPlaying && !isMuted ? (
+                          <Volume2 className="w-3.5 h-3.5 shrink-0" />
+                        ) : (
+                          <VolumeX className="w-3.5 h-3.5 shrink-0" />
+                        )}
+                      </button>
                     )}
 
                     {/* Carousel controls */}
@@ -663,17 +754,12 @@ export function FeedView({
                     <button
                       type="button"
                       onClick={() => onRepost(post.id)}
-                      className={`p-1 inline-flex items-center gap-1 tap-bounce ${
-                        iReposted
-                          ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
-                          : 'text-slate-700 dark:text-slate-200 hover:text-emerald-600'
-                      }`}
-                      aria-label={iReposted ? 'Undo repost' : 'Repost'}
-                      title={iReposted ? 'Remove repost' : 'Repost to your followers'}
+                      className="p-1 inline-flex items-center gap-1 text-slate-700 dark:text-slate-200 hover:text-[#0066FF] tap-bounce"
+                      aria-label="Repost"
                     >
                       <Repeat2 className="w-6 h-6" />
-                      {repostCount > 0 && (
-                        <span className="text-xs font-semibold tabular-nums">{repostCount}</span>
+                      {post.reposts > 0 && (
+                        <span className="text-xs font-semibold tabular-nums">{post.reposts}</span>
                       )}
                     </button>
                     <button
@@ -701,14 +787,8 @@ export function FeedView({
 
                 {/* Body */}
                 <div className="px-4 pb-4 space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="text-sm font-semibold text-slate-900 dark:text-white tabular-nums">
-                      {post.likedBy.length} {post.likedBy.length === 1 ? 'like' : 'likes'}
-                    </div>
-                    <div className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 dark:text-slate-400 tabular-nums">
-                      <Eye className="w-3.5 h-3.5" />
-                      <span>{viewCount} {viewCount === 1 ? 'view' : 'views'}</span>
-                    </div>
+                  <div className="text-sm font-semibold text-slate-900 dark:text-white tabular-nums">
+                    {post.likedBy.length} {post.likedBy.length === 1 ? 'like' : 'likes'}
                   </div>
 
                   <p className="text-sm text-slate-800 dark:text-slate-200 leading-relaxed">
@@ -810,24 +890,12 @@ export function FeedView({
                             post.comments.length === 1 ? 'comment' : 'comments'
                           }`}
                     </button>
-                    <span className="tabular-nums">{timeAgo(post.createdAt, nowTick)}</span>
+                    <span className="tabular-nums">{timeAgo(post.createdAt)}</span>
                   </div>
                 </div>
               </article>
             );
           })}
-
-          {hiddenSeenCount > 0 && !showSeenPosts && (
-            <div className="pt-2 flex justify-center">
-              <button
-                type="button"
-                onClick={() => setShowSeenPosts(true)}
-                className="px-4 py-2.5 rounded-full bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:border-[#0066FF] hover:text-[#0066FF] transition-colors tap-bounce"
-              >
-                Show {hiddenSeenCount} already viewed {hiddenSeenCount === 1 ? 'post' : 'posts'}
-              </button>
-            </div>
-          )}
         </div>
       )}
 

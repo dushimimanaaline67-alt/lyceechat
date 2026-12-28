@@ -24,7 +24,6 @@ import {
   signInWithGooglePopup,
   syncUserMetaToFirestore,
 } from '../lib/firebase';
-import { ensurePublicProfileExists } from '../lib/firebaseSync';
 import {
   buildUserProfileFromFirebase,
   loadLocalStore,
@@ -159,10 +158,7 @@ export function AuthView({
         store.mailboxes[profile.id] = { chats: {}, notifications: [] };
       }
       saveLocalStore(store);
-      await Promise.allSettled([
-        syncUserMetaToFirestore(fbUser, profile.combination || ''),
-        ensurePublicProfileExists(profile),
-      ]);
+      syncUserMetaToFirestore(fbUser, profile.combination || '').catch(() => {});
       onAuthenticated(profile, 'Account created! Check your email to verify.');
     } catch (err) {
       const msg = formatFirebaseAuthError(err);
@@ -196,10 +192,7 @@ export function AuthView({
         store.mailboxes[profile.id] = { chats: {}, notifications: [] };
       }
       saveLocalStore(store);
-      await Promise.allSettled([
-        syncUserMetaToFirestore(fbUser, profile.combination || ''),
-        ensurePublicProfileExists(profile),
-      ]);
+      syncUserMetaToFirestore(fbUser, profile.combination || '').catch(() => {});
       onAuthenticated(profile, `Welcome back, ${profile.name}`);
     } catch (err) {
       const msg = formatFirebaseAuthError(err);
@@ -234,10 +227,7 @@ export function AuthView({
         store.mailboxes[profile.id] = { chats: {}, notifications: [] };
       }
       saveLocalStore(store);
-      await Promise.allSettled([
-        syncUserMetaToFirestore(fbUser, profile.combination || ''),
-        ensurePublicProfileExists(profile),
-      ]);
+      syncUserMetaToFirestore(fbUser, profile.combination || '').catch(() => {});
       setAdminOpen(false);
       onAuthenticated(
         profile,
@@ -269,10 +259,7 @@ export function AuthView({
         store.mailboxes[profile.id] = { chats: {}, notifications: [] };
       }
       saveLocalStore(store);
-      await Promise.allSettled([
-        syncUserMetaToFirestore(fbUser, profile.combination || ''),
-        ensurePublicProfileExists(profile),
-      ]);
+      syncUserMetaToFirestore(fbUser, profile.combination || '').catch(() => {});
       onAuthenticated(profile, `Welcome, ${profile.name}`);
     } catch (err) {
       const msg = formatFirebaseAuthError(err);
@@ -327,7 +314,7 @@ export function AuthView({
               Lycée de Ruhango Ikirezi
             </h1>
             <p className="text-sm text-blue-100/90 leading-relaxed">
-              Education For Development — connect with classmates, share 24-hour stories, photo & video posts, and official campus updates.
+              Education For Development — connect with classmates, share 24-hour stories, audio posts, and official campus updates.
             </p>
           </div>
         </div>
