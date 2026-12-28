@@ -226,6 +226,21 @@ export interface VerificationRequestItem {
   createdAt: number;
 }
 
+export interface AppGuideItem {
+  id: string;
+  mediaType: 'image' | 'video';
+  title: string;
+  description: string;
+  mediaUrl: string;
+  storagePath?: string | null;
+  createdAt: number;
+}
+
+export interface AppRulesConfig {
+  rulesText: string;
+  updatedAtMs: number;
+}
+
 export interface AppStatePayload {
   users: Record<string, UserProfile>;
   stories: StoryItem[];

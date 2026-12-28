@@ -1,4 +1,6 @@
 export const MAX_LOCAL_AUDIO_BYTES = 35 * 1024 * 1024; // 35 MB graceful cap
+export const MAX_STORY_VIDEO_BYTES = 10 * 1024 * 1024; // 10 MB strict cap for video stories
+export const STORY_VIDEO_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours for video stories
 export const MAX_STORY_DURATION_SEC = 30;
 export const MIN_STORY_DURATION_SEC = 3;
 
@@ -236,6 +238,58 @@ export function blobToDataUrl(blob: Blob): Promise<string> {
     reader.onerror = () => reject(new Error('Could not encode media.'));
     reader.readAsDataURL(blob);
   });
+}
+
+export async function smartSliceAudioForCloud(
+  buffer: AudioBuffer,
+  startSec: number,
+  endSec: number,
+  maxInlineChars = 320_000
+): Promise<{ storageBlob: Blob; inlineDataUrl: string | null }> {
+  // High quality WAV for Firebase Storage
+  const storageBlob = sliceAudioBufferToWavBlob(buffer, startSec, endSec, {
+    sampleRate: 16000,
+    mono: true,
+    fadeSec: 0.35,
+  });
+
+  // Check if storageBlob already fits inline
+  if (storageBlob.size * 1.37 <= maxInlineChars) {
+    const inlineDataUrl = await blobToDataUrl(storageBlob).catch(() => null);
+    if (inlineDataUrl && inlineDataUrl.length <= maxInlineChars) {
+      return { storageBlob, inlineDataUrl };
+    }
+  }
+
+  // Dynamically lower sample rate so audio still plays reliably via Firestore fallback
+  const fallbackRates = [11025, 8000, 6000, 5000, 4000];
+  for (const rate of fallbackRates) {
+    const candidate = sliceAudioBufferToWavBlob(buffer, startSec, endSec, {
+      sampleRate: rate,
+      mono: true,
+      fadeSec: 0.3,
+    });
+    if (candidate.size * 1.37 <= maxInlineChars) {
+      const dataUrl = await blobToDataUrl(candidate).catch(() => null);
+      if (dataUrl && dataUrl.length <= maxInlineChars) {
+        return { storageBlob, inlineDataUrl: dataUrl };
+      }
+    }
+  }
+
+  // Last resort: cap duration to fit ~22s at 4kHz mono WAV
+  const maxFitSec = Math.max(3, Math.floor((maxInlineChars * 0.72) / (4000 * 2)));
+  const clampedEnd = Math.min(endSec, startSec + maxFitSec);
+  const compact = sliceAudioBufferToWavBlob(buffer, startSec, clampedEnd, {
+    sampleRate: 4000,
+    mono: true,
+    fadeSec: 0.25,
+  });
+  const compactUrl = await blobToDataUrl(compact).catch(() => null);
+  return {
+    storageBlob,
+    inlineDataUrl: compactUrl && compactUrl.length <= maxInlineChars ? compactUrl : null,
+  };
 }
 
 export function supportsMediaRecorderMux(): boolean {

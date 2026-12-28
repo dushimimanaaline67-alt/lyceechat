@@ -17,6 +17,7 @@ import {
 import { UserAvatar, VerifiedBadge } from './BrandMark';
 import { CaptionText } from './CaptionText';
 import { AudioTrimmer } from './AudioTrimmer';
+import { ImageCropModal, type CropMode } from './ImageCropModal';
 import { getStickerById, StickerGraphic, StickerPicker, type StickerDef } from './StickerPicker';
 import {
   compressImage,
@@ -962,30 +963,49 @@ export function EditProfileModal({
   const [combination, setCombination] = useState(user.combination || '');
   const [currentPw, setCurrentPw] = useState('');
   const [newPw, setNewPw] = useState('');
+  const [cropDraft, setCropDraft] = useState<{ src: string; mode: CropMode } | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setName(user.name);
+    setUsername(user.username);
+    setBio(user.bio || '');
+    setAvatar(user.avatar || '');
+    setCoverPhoto(user.coverPhoto || null);
+    setAge(user.age ? String(user.age) : '');
+    setCombination(user.combination || '');
+    setCropDraft(null);
+  }, [open, user.id]);
 
   if (!open) return null;
 
-  async function handleAvatarChange(e: ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    try {
-      const compressed = await compressImage(file, 320, 0.78);
-      setAvatar(compressed);
-    } catch {
-      onToast('Could not read avatar photo.');
+  function readFileForCrop(file: File, mode: CropMode) {
+    if (!file.type.startsWith('image/')) {
+      onToast('Hitamo ifoto (JPG, PNG cyangwa WebP).');
+      return;
     }
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      const dataUrl = String(ev.target?.result || '');
+      if (!dataUrl) {
+        onToast('Could not read photo.');
+        return;
+      }
+      setCropDraft({ src: dataUrl, mode });
+    };
+    reader.onerror = () => onToast('Could not read photo.');
+    reader.readAsDataURL(file);
+  }
+
+  function handleAvatarChange(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (file) readFileForCrop(file, 'avatar');
     e.target.value = '';
   }
 
-  async function handleCoverChange(e: ChangeEvent<HTMLInputElement>) {
+  function handleCoverChange(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
-    if (!file) return;
-    try {
-      const compressed = await compressImage(file, 1280, 0.78);
-      setCoverPhoto(compressed);
-    } catch {
-      onToast('Could not read cover photo.');
-    }
+    if (file) readFileForCrop(file, 'cover');
     e.target.value = '';
   }
 
@@ -1164,6 +1184,19 @@ export function EditProfileModal({
           )}
         </div>
       </div>
+
+      <ImageCropModal
+        open={Boolean(cropDraft)}
+        src={cropDraft?.src || null}
+        mode={cropDraft?.mode || 'avatar'}
+        onCancel={() => setCropDraft(null)}
+        onConfirm={(croppedDataUrl) => {
+          if (cropDraft?.mode === 'avatar') setAvatar(croppedDataUrl);
+          else setCoverPhoto(croppedDataUrl);
+          setCropDraft(null);
+          onToast('Ifoto yatunganyijwe! Kanda Save Profile kugira ngo ibikwe.');
+        }}
+      />
     </div>
   );
 }

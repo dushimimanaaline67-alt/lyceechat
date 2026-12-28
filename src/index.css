@@ -15,6 +15,14 @@
 }
 
 @layer base {
+  :root {
+    --app-accent: #0066FF;
+    --app-accent-hover: #1D4ED8;
+    --app-accent-soft: #EFF6FF;
+    --app-accent-soft-dark: rgba(23, 37, 84, 0.55);
+    --app-accent-text-dark: #60A5FA;
+    --app-accent-grad: linear-gradient(135deg, #0066FF 0%, #38BDF8 55%, #1D4ED8 100%);
+  }
   html {
     font-family: var(--font-sans);
     scroll-behavior: smooth;
@@ -22,6 +30,37 @@
   h1, h2, h3, h4, .font-display {
     font-family: var(--font-display);
   }
+}
+
+/* Personalization accent bindings (independent of Light / Dark mode) */
+html[data-accent]:not([data-accent="blue"]) .bg-\[\#0066FF\] {
+  background-color: var(--app-accent) !important;
+}
+html[data-accent]:not([data-accent="blue"]) .hover\:bg-\[\#1D4ED8\]:hover {
+  background-color: var(--app-accent-hover) !important;
+}
+html[data-accent]:not([data-accent="blue"]) .text-\[\#0066FF\] {
+  color: var(--app-accent) !important;
+}
+html[data-accent="instagram"] .bg-\[\#0066FF\] {
+  background-image: var(--app-accent-grad) !important;
+}
+html[data-accent]:not([data-accent="blue"]).dark .dark\:text-\[\#60A5FA\] {
+  color: var(--app-accent-text-dark) !important;
+}
+html[data-accent]:not([data-accent="blue"]) .border-\[\#0066FF\] {
+  border-color: var(--app-accent) !important;
+}
+html[data-accent]:not([data-accent="blue"]) .accent-\[\#0066FF\] {
+  accent-color: var(--app-accent) !important;
+}
+html[data-accent]:not([data-accent="blue"]) .bg-blue-50 {
+  background-color: var(--app-accent-soft) !important;
+}
+html[data-accent]:not([data-accent="blue"]).dark .dark\:bg-blue-950\/50,
+html[data-accent]:not([data-accent="blue"]).dark .dark\:bg-blue-950\/40,
+html[data-accent]:not([data-accent="blue"]).dark .dark\:bg-blue-950\/60 {
+  background-color: var(--app-accent-soft-dark) !important;
 }
 
 ::-webkit-scrollbar {
@@ -32,11 +71,11 @@
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(59, 130, 246, 0.28);
+  background: color-mix(in srgb, var(--app-accent) 32%, transparent);
   border-radius: 9999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(0, 102, 255, 0.55);
+  background: color-mix(in srgb, var(--app-accent) 60%, transparent);
 }
 
 .no-scrollbar::-webkit-scrollbar {
@@ -48,10 +87,10 @@
 }
 
 .story-ring {
-  background: linear-gradient(135deg, #0066FF 0%, #38BDF8 50%, #1D4ED8 100%);
+  background: var(--app-accent-grad);
 }
 .story-ring-verified {
-  background: linear-gradient(135deg, #0066FF 0%, #0EA5E9 45%, #4F46E5 100%);
+  background: var(--app-accent-grad);
 }
 .story-ring-seen {
   background: #CBD5E1;

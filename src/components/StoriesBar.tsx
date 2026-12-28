@@ -49,6 +49,43 @@ export function NotesAndStoriesBar({
     .filter(([uid, text]) => uid !== currentUserId && Boolean(text?.trim()) && users[uid])
     .slice(0, 8);
 
+  // Group stories so EVERY user has EXACTLY ONE circle (even if they posted multiple stories)
+  const groupedStoryUsers = (() => {
+    const byUser = new Map<string, { userId: string; firstIndex: number; firstUnseenIndex: number; count: number; hasUnseen: boolean; hasVideo: boolean; latestCreatedAt: number }>();
+    stories.forEach((st, idx) => {
+      if (!users[st.userId]) return;
+      const unseen = !st.seenBy.includes(currentUserId);
+      const existing = byUser.get(st.userId);
+      if (!existing) {
+        byUser.set(st.userId, {
+          userId: st.userId,
+          firstIndex: idx,
+          firstUnseenIndex: unseen ? idx : idx,
+          count: 1,
+          hasUnseen: unseen,
+          hasVideo: st.mediaType === 'video',
+          latestCreatedAt: st.createdAt,
+        });
+      } else {
+        existing.count += 1;
+        if (unseen && !existing.hasUnseen) {
+          existing.firstUnseenIndex = idx;
+          existing.hasUnseen = true;
+        }
+        if (st.mediaType === 'video') existing.hasVideo = true;
+        if (st.createdAt > existing.latestCreatedAt) {
+          existing.latestCreatedAt = st.createdAt;
+        }
+      }
+    });
+    return Array.from(byUser.values()).sort((a, b) => {
+      if (a.userId === currentUserId && b.userId !== currentUserId) return -1;
+      if (b.userId === currentUserId && a.userId !== currentUserId) return 1;
+      if (a.hasUnseen !== b.hasUnseen) return a.hasUnseen ? -1 : 1;
+      return b.latestCreatedAt - a.latestCreatedAt;
+    });
+  })();
+
   async function handleNoteSubmit(e: FormEvent) {
     e.preventDefault();
     await onSaveNote(noteDraft.trim().slice(0, 60));
@@ -111,15 +148,15 @@ export function NotesAndStoriesBar({
             </span>
           </button>
 
-          {stories.map((st, idx) => {
-            const u = users[st.userId];
+          {groupedStoryUsers.map((grp) => {
+            const u = users[grp.userId];
             if (!u) return null;
-            const seen = st.seenBy.includes(currentUserId);
+            const seen = !grp.hasUnseen;
             return (
               <button
-                key={st.id}
+                key={grp.userId}
                 type="button"
-                onClick={() => onOpenStory(idx)}
+                onClick={() => onOpenStory(grp.hasUnseen ? grp.firstUnseenIndex : grp.firstIndex)}
                 className="flex flex-col items-center gap-1.5 shrink-0 w-16 group"
               >
                 <div
@@ -134,22 +171,26 @@ export function NotesAndStoriesBar({
                   <div className="p-[2px] rounded-full bg-white dark:bg-[#111622]">
                     <UserAvatar src={u.avatar} name={u.name} size="md" />
                   </div>
-                  {st.mediaType === 'video' && (
+                  {grp.count > 1 ? (
+                    <span className="absolute -bottom-0.5 -right-0.5 min-w-[18px] h-[18px] px-1 rounded-full bg-[#0066FF] text-white text-[10px] font-bold flex items-center justify-center ring-2 ring-white dark:ring-[#111622] tabular-nums">
+                      {grp.count}
+                    </span>
+                  ) : grp.hasVideo ? (
                     <span className="absolute bottom-0 right-0 w-4 h-4 rounded-full bg-[#0066FF] text-white flex items-center justify-center">
                       <Play className="w-2.5 h-2.5 fill-current" />
                     </span>
-                  )}
+                  ) : null}
                 </div>
                 <span className="text-[11px] font-medium text-slate-700 dark:text-slate-300 truncate max-w-full">
-                  {u.name.split(' ')[0]}
+                  {grp.userId === currentUserId ? 'Your story' : u.name.split(' ')[0]}
                 </span>
               </button>
             );
           })}
 
-          {stories.length === 0 && (
+          {groupedStoryUsers.length === 0 && (
             <div className="flex items-center text-xs text-slate-400 pl-1">
-              No active stories. Share a 24-hour update.
+              No active stories. Photo + audio: 24h · Video: 12h.
             </div>
           )}
         </div>
@@ -251,6 +292,7 @@ export function StoryViewerModal({
   const [menuOpen, setMenuOpen] = useState(false);
   const [viewersOpen, setViewersOpen] = useState(false);
   const [muted, setMuted] = useState(false);
+  const [audioBlocked, setAudioBlocked] = useState(false);
   const [editing, setEditing] = useState(false);
   const [editDraft, setEditDraft] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -268,6 +310,7 @@ export function StoryViewerModal({
     setViewersOpen(false);
     setEditing(false);
     setConfirmDelete(false);
+    setAudioBlocked(false);
   }, [story?.id]);
 
   const modalPaused =
@@ -282,7 +325,10 @@ export function StoryViewerModal({
       return;
     }
     el.muted = muted;
-    el.play().catch(() => {});
+    el.volume = 1;
+    el.play()
+      .then(() => setAudioBlocked(false))
+      .catch(() => setAudioBlocked(true));
   }, [story?.id, story?.musicUrl, story?.hasMixedAudio, modalPaused, muted]);
 
   useEffect(() => {
@@ -422,6 +468,7 @@ export function StoryViewerModal({
                 </div>
                 <div className="text-[11px] text-white/75 flex items-center gap-1.5 flex-wrap">
                   <span>{timeAgo(story.createdAt)}</span>
+                  <span>· {story.mediaType === 'video' ? '12h' : '24h'}</span>
                   {isOwner && <span>· {audienceLabel}</span>}
                   {story.musicLabel && (
                     <span className="inline-flex items-center gap-1 text-sky-300 truncate max-w-[140px]">
@@ -554,6 +601,28 @@ export function StoryViewerModal({
             </div>
           </div>
         </div>
+
+        {/* Tap-to-play audio pill if browser blocked autoplay */}
+        {story.musicUrl && !story.hasMixedAudio && audioBlocked && !muted && (
+          <button
+            type="button"
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              const el = audioRef.current;
+              if (el) {
+                el.muted = false;
+                el.play()
+                  .then(() => setAudioBlocked(false))
+                  .catch(() => {});
+              }
+            }}
+            className="absolute top-20 left-1/2 -translate-x-1/2 z-30 px-3.5 py-1.5 rounded-full bg-black/75 border border-white/25 text-white text-xs font-semibold flex items-center gap-1.5 shadow-lg tap-bounce"
+          >
+            <Volume2 className="w-3.5 h-3.5 text-sky-300" />
+            <span>Tap to play audio</span>
+          </button>
+        )}
 
         {/* Navigation arrows */}
         {activeIndex > 0 && (

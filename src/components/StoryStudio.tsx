@@ -45,12 +45,12 @@ import {
 import { UserAvatar } from './BrandMark';
 import { StoryMusicPanel } from './StoryMusicPanel';
 import {
-  blobToDataUrl,
   decodeLocalAudioFile,
   formatAudioTime,
   MAX_STORY_DURATION_SEC,
+  MAX_STORY_VIDEO_BYTES,
   MIN_STORY_DURATION_SEC,
-  sliceAudioBufferToWavBlob,
+  smartSliceAudioForCloud,
   supportsMediaRecorderMux,
   type LocalAudioTrack,
 } from '../utils/storyAudio';
@@ -65,7 +65,7 @@ import {
   STORY_TEXT_COLORS,
   type StickerTemplate,
 } from '../utils/storyRenderer';
-import { MAX_VIDEO_BYTES, MAX_VIDEO_SECONDS } from '../utils/media';
+import { MAX_VIDEO_SECONDS } from '../utils/media';
 import type {
   StoryLayer,
   StoryPrivacy,
@@ -156,7 +156,7 @@ export function StoryStudio({
   const [trimStartSec, setTrimStartSec] = useState<number>(0);
   const [trimEndSec, setTrimEndSec] = useState<number>(15);
   const [storyDurationSec, setStoryDurationSec] = useState<number>(8);
-  const [uploadAudioAllowed, setUploadAudioAllowed] = useState<boolean>(false);
+  const [uploadAudioAllowed, setUploadAudioAllowed] = useState<boolean>(true);
   const [importingAudio, setImportingAudio] = useState<boolean>(false);
 
   // Privacy state
@@ -424,8 +424,8 @@ export function StoryStudio({
     e.target.value = '';
 
     if (file.type.startsWith('video/')) {
-      if (file.size > MAX_VIDEO_BYTES) {
-        onToast('Video exceeds the 14 MB limit. Please choose a shorter clip.');
+      if (file.size > MAX_STORY_VIDEO_BYTES) {
+        onToast('Video ntigomba kurenza 10 MB kuri Story. Hitamo video ngufi.');
         return;
       }
       const url = URL.createObjectURL(file);
@@ -536,7 +536,7 @@ export function StoryStudio({
       setTrimStartSec(0);
       setTrimEndSec(Number(defaultLen.toFixed(1)));
       setStoryDurationSec(Math.round(defaultLen));
-      setUploadAudioAllowed(false); // Always opt-in!
+      setUploadAudioAllowed(true);
       onToast(`Loaded "${track.name}" (${formatAudioTime(track.durationSec)}).`);
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Could not import audio file.');
@@ -779,16 +779,16 @@ export function StoryStudio({
       let musicDataUrl: string | null = null;
 
       if (wantMusicMix && activeTrack?.audioBuffer) {
-        setPublishStatus('Trimming audio segment...');
+        setPublishStatus('Trimming & encoding audio...');
         setPublishPct(25);
-        musicBlob = sliceAudioBufferToWavBlob(activeTrack.audioBuffer, trimStartSec, trimEndSec, {
-          sampleRate: 16000,
-          mono: true,
-          fadeSec: 0.35,
-        });
-        if (musicBlob.size <= 240_000) {
-          musicDataUrl = await blobToDataUrl(musicBlob).catch(() => null);
-        }
+        const sliced = await smartSliceAudioForCloud(
+          activeTrack.audioBuffer,
+          trimStartSec,
+          trimEndSec,
+          320_000
+        );
+        musicBlob = sliced.storageBlob;
+        musicDataUrl = sliced.inlineDataUrl;
       }
 
       // Compute final excluded list (auto-exclude blocked users!)
@@ -1747,7 +1747,9 @@ export function StoryStudio({
             <div className="flex-1 overflow-y-auto p-4">{renderToolBody()}</div>
             <div className="px-4 py-3 border-t border-slate-800/80 text-[11px] text-slate-400 flex items-center justify-between gap-2 shrink-0">
               <span className="truncate">Audience: {privacyLabel}</span>
-              <span className="tabular-nums shrink-0">{Math.round(effectiveDuration)}s · 24h</span>
+              <span className="tabular-nums shrink-0">
+                {Math.round(effectiveDuration)}s · {mediaType === 'video' ? '12h (max 10MB)' : '24h'}
+              </span>
             </div>
           </aside>
         )}
