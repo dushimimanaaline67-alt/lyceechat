@@ -52,6 +52,7 @@ import {
   recordNotifiedId,
   saveNotificationPrefs,
   showSystemNotification,
+  updateAppIconBadge,
   type NotificationPrefs,
 } from './utils/notifications';
 import { MAX_STORY_VIDEO_BYTES } from './utils/storyAudio';
@@ -264,6 +265,7 @@ export default function App() {
   const currentUserRef = useRef<UserProfile | null>(null);
   const cleanedDupLyceeRef = useRef<boolean>(false);
   const pendingMessagesRef = useRef<Map<string, ChatMessage>>(new Map());
+  const confirmedSentIdsRef = useRef<Set<string>>(new Set());
   const pendingFollowRef = useRef<Set<string>>(new Set());
   const deliveredInFlightRef = useRef<Set<string>>(new Set());
   const seenInFlightRef = useRef<Set<string>>(new Set());
@@ -507,13 +509,17 @@ export default function App() {
       subscribeUserMessages(
         authUid,
         (msgs) => {
+          const normalized = msgs.map((m) =>
+            confirmedSentIdsRef.current.has(m.id) ? { ...m, deliveryPending: false, deliveryFailed: false } : m
+          );
           const serverMap = new Map<string, ChatMessage>();
-          msgs.forEach((m) => serverMap.set(m.id, m));
-          const merged = [...msgs];
+          normalized.forEach((m) => serverMap.set(m.id, m));
+          const merged = [...normalized];
           pendingMessagesRef.current.forEach((pendingMsg, id) => {
             const serverMatch = serverMap.get(id);
             if (serverMatch && !serverMatch.deliveryPending) {
               pendingMessagesRef.current.delete(id);
+              confirmedSentIdsRef.current.add(id);
             } else if (!serverMatch) {
               merged.push(pendingMsg);
             }
@@ -562,10 +568,14 @@ export default function App() {
         setUserMessages((prev) => {
           const map = new Map<string, ChatMessage>();
           prev.forEach((m) => map.set(m.id, m));
-          directMsgs.forEach((m) => {
+          directMsgs.forEach((raw) => {
+            const m = confirmedSentIdsRef.current.has(raw.id)
+              ? { ...raw, deliveryPending: false, deliveryFailed: false }
+              : raw;
             map.set(m.id, m);
             if (!m.deliveryPending) {
               pendingMessagesRef.current.delete(m.id);
+              confirmedSentIdsRef.current.add(m.id);
             }
           });
           return Array.from(map.values()).sort((a, b) => a.createdAt - b.createdAt);
@@ -857,7 +867,49 @@ export default function App() {
   useEffect(() => {
     const total = unreadMsgCount + unreadNotifCount;
     document.title = total > 0 ? `(${total}) Ikirezi App` : 'Ikirezi App';
+    updateAppIconBadge(total).catch(() => {});
   }, [unreadMsgCount, unreadNotifCount]);
+
+  // Handle taps on home-screen/desktop notifications (both SW postMessage and launch query params)
+  useEffect(() => {
+    if (!currentUser) return;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const chatParam = params.get('chat');
+      const tabParam = params.get('tab');
+      if (chatParam) {
+        setActiveTab('messages');
+        setActivePeerId(chatParam);
+        window.history.replaceState({}, '', window.location.pathname);
+      } else if (tabParam === 'notifications') {
+        setActiveTab('notifications');
+        window.history.replaceState({}, '', window.location.pathname);
+      }
+    } catch {
+      // Ignore URL errors
+    }
+
+    if (!('serviceWorker' in navigator)) return;
+    const onSwMessage = (event: MessageEvent) => {
+      const payload = event.data as {
+        type?: string;
+        action?: string;
+        data?: { type?: string; actorId?: string; postId?: string };
+      };
+      if (!payload || payload.type !== 'IKIREZI_NOTIFICATION_CLICK') return;
+      const d = payload.data || {};
+      if (d.type === 'message' && d.actorId) {
+        setActiveTab('messages');
+        setActivePeerId(d.actorId);
+      } else if (d.type === 'like' || d.type === 'comment') {
+        setActiveTab('feed');
+      } else if (d.type === 'announcement') {
+        setActiveTab('notifications');
+      }
+    };
+    navigator.serviceWorker.addEventListener('message', onSwMessage);
+    return () => navigator.serviceWorker.removeEventListener('message', onSwMessage);
+  }, [currentUser?.id]);
 
   // Automatically mark any incoming message as DELIVERED (double white ticks) once recipient has internet open
   useEffect(() => {
@@ -961,16 +1013,20 @@ export default function App() {
     if (bannerTimerRef.current) window.clearTimeout(bannerTimerRef.current);
     bannerTimerRef.current = window.setTimeout(() => setBannerAlert(null), 9000);
 
-    // Show OS / Home Screen / Lock Screen PWA Notification
+    // Show OS / Home Screen / Lock Screen PWA Notification with live icon badge count
+    const badgeTotal = unreadMsgCount + unreadNotifCount;
     showSystemNotification({
       id: fresh.id,
       title: actorName,
       body: fresh.text,
       icon: actor?.avatar || '/pwa-192x192.png',
       tag: mappedType === 'message' ? `msg_${fresh.actorId}` : fresh.id,
+      actorId: fresh.actorId,
+      postId: fresh.type === 'like' || fresh.type === 'comment' ? fresh.refId || undefined : undefined,
+      badgeCount: Math.max(1, badgeTotal),
       type: mappedType,
     }).catch(() => {});
-  }, [mailbox.notifications, currentUser, notifPrefs, users, activeTab, userMessages.length, posts.length]);
+  }, [mailbox.notifications, currentUser, notifPrefs, users, activeTab, userMessages.length, posts.length, unreadMsgCount, unreadNotifCount]);
 
   function persistReadNotifs(nextIds: string[]) {
     const trimmed = nextIds.slice(-150);
@@ -1116,28 +1172,63 @@ export default function App() {
     );
     try {
       await syncMessageToFirestore(msg);
-      const sentMsg: ChatMessage = { ...msg, deliveryPending: false };
+      confirmedSentIdsRef.current.add(msgId);
+      const sentMsg: ChatMessage = { ...msg, deliveryPending: false, deliveryFailed: false };
       if (pendingMessagesRef.current.has(msgId)) {
         pendingMessagesRef.current.set(msgId, sentMsg);
       }
       setUserMessages((prev) =>
-        prev.map((m) => (m.id === msgId ? { ...m, deliveryPending: false } : m))
+        prev.map((m) =>
+          m.id === msgId ? { ...m, deliveryPending: false, deliveryFailed: false } : m
+        )
       );
     } catch (err) {
-      pendingMessagesRef.current.delete(msgId);
-      setUserMessages((prev) => prev.filter((m) => m.id !== msgId));
+      const failedMsg: ChatMessage = { ...msg, deliveryPending: false, deliveryFailed: true };
+      pendingMessagesRef.current.set(msgId, failedMsg);
+      setUserMessages((prev) =>
+        prev.map((m) => (m.id === msgId ? failedMsg : m))
+      );
       const friendly = formatFirestoreWriteError(err);
       showToast(friendly);
-      throw new Error(friendly);
+    }
+  }
+
+  async function handleRetryMessage(messageId: string) {
+    if (!currentUser) return;
+    const target =
+      pendingMessagesRef.current.get(messageId) ||
+      userMessages.find((m) => m.id === messageId);
+    if (!target || target.sender !== currentUser.id) return;
+    const retrying: ChatMessage = { ...target, deliveryPending: true, deliveryFailed: false };
+    pendingMessagesRef.current.set(messageId, retrying);
+    setUserMessages((prev) => prev.map((m) => (m.id === messageId ? retrying : m)));
+    try {
+      await syncMessageToFirestore(retrying);
+      confirmedSentIdsRef.current.add(messageId);
+      const sentMsg: ChatMessage = { ...retrying, deliveryPending: false, deliveryFailed: false };
+      pendingMessagesRef.current.set(messageId, sentMsg);
+      setUserMessages((prev) => prev.map((m) => (m.id === messageId ? sentMsg : m)));
+      showToast('Message sent!');
+    } catch (err) {
+      const failedMsg: ChatMessage = { ...retrying, deliveryPending: false, deliveryFailed: true };
+      pendingMessagesRef.current.set(messageId, failedMsg);
+      setUserMessages((prev) => prev.map((m) => (m.id === messageId ? failedMsg : m)));
+      showToast(formatFirestoreWriteError(err));
     }
   }
 
   async function handleDeleteMessage(peerId: string, messageId: string) {
     if (!currentUser) return;
     const found =
+      pendingMessagesRef.current.get(messageId) ||
       userMessages.find((m) => m.id === messageId) ||
       mailbox.chats[peerId]?.messages.find((m) => m.id === messageId);
+    pendingMessagesRef.current.delete(messageId);
+    confirmedSentIdsRef.current.delete(messageId);
     setUserMessages((prev) => prev.filter((m) => m.id !== messageId));
+    if (found?.deliveryFailed) {
+      return;
+    }
     try {
       await deleteMessageFromFirestore(messageId, found?.storagePath);
       showToast('Message deleted for both users.');
@@ -2468,6 +2559,7 @@ export default function App() {
             activePeerId={activePeerId}
             onSelectPeer={handleSelectPeer}
             onSendMessage={handleSendMessage}
+            onRetryMessage={handleRetryMessage}
             onDeleteMessage={handleDeleteMessage}
             onTyping={handleTyping}
             onToggleFollow={handleToggleFollow}

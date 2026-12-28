@@ -1,5 +1,6 @@
 import { ChangeEvent, FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   ArrowLeft,
   Check,
   CheckCheck,
@@ -8,6 +9,7 @@ import {
   Info,
   MessageSquareText,
   Reply,
+  RotateCcw,
   Search,
   Send,
   Smile,
@@ -28,6 +30,16 @@ function MessageStatusTick({
   message: ChatMessage;
   surface?: 'blue' | 'sticker' | 'list';
 }) {
+  if (message.deliveryFailed) {
+    return (
+      <AlertCircle
+        className={`w-3.5 h-3.5 shrink-0 ${
+          surface === 'list' ? 'text-red-500' : 'text-red-200'
+        }`}
+        aria-label="Failed to send"
+      />
+    );
+  }
   if (message.deliveryPending) {
     return (
       <Clock
@@ -84,6 +96,7 @@ export function MessagesView({
   activePeerId,
   onSelectPeer,
   onSendMessage,
+  onRetryMessage,
   onDeleteMessage,
   onTyping,
   onToggleFollow,
@@ -105,6 +118,7 @@ export function MessagesView({
     sticker?: string | null;
     replyTo?: string | null;
   }) => Promise<void>;
+  onRetryMessage?: (messageId: string) => Promise<void>;
   onDeleteMessage: (peerId: string, messageId: string) => Promise<void>;
   onTyping: (peerId: string, isTyping: boolean) => void;
   onToggleFollow: (targetId: string) => void;
@@ -677,10 +691,22 @@ export function MessagesView({
                         )}
 
                         <div
-                          className={`flex items-center gap-1.5 mt-1 px-0.5 opacity-100 lg:opacity-0 lg:group-hover:opacity-100 transition-opacity ${
-                            isMe ? 'justify-end' : 'justify-start'
-                          }`}
+                          className={`flex items-center gap-1.5 mt-1 px-0.5 ${
+                            m.deliveryFailed
+                              ? 'opacity-100'
+                              : 'opacity-100 lg:opacity-0 lg:group-hover:opacity-100'
+                          } transition-opacity ${isMe ? 'justify-end' : 'justify-start'}`}
                         >
+                          {isMe && m.deliveryFailed && onRetryMessage && (
+                            <button
+                              type="button"
+                              onClick={() => onRetryMessage(m.id)}
+                              className="inline-flex items-center gap-1 min-h-[34px] px-2.5 rounded-lg text-[11px] font-semibold text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-950/40 hover:bg-red-100 dark:hover:bg-red-950/70 tap-bounce"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                              <span>Retry</span>
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => triggerReply(m)}

@@ -48,6 +48,7 @@ export interface ChatMessage {
   seen?: boolean;
   seenAtMs?: number;
   deliveryPending?: boolean;
+  deliveryFailed?: boolean;
 }
 
 export interface ChatThread {

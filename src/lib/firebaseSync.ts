@@ -168,6 +168,9 @@ export function formatFirestoreWriteError(error: unknown): string {
   if (code === 'unavailable' || message.toLowerCase().includes('offline')) {
     return 'No connection to Firebase right now. Check your internet and try again.';
   }
+  if (code === 'deadline-exceeded' || message.toLowerCase().includes('timeout')) {
+    return 'Sending took too long. Check your internet and tap Retry.';
+  }
   if (code === 'invalid-argument' || message.includes('exceeds the maximum allowed size')) {
     return 'This photo or post is too large for direct database sync. Try a smaller image.';
   }
@@ -684,6 +687,12 @@ function isHardFirestoreError(err: unknown): boolean {
   );
 }
 
+type MsgDocLike = {
+  id: string;
+  data: () => Record<string, unknown>;
+  metadata?: { hasPendingWrites?: boolean };
+};
+
 export function subscribeUserMessages(
   uid: string,
   onChange: (messages: ChatMessage[]) => void,
@@ -708,50 +717,28 @@ export function subscribeUserMessages(
 
   const applyDocs = (
     target: Map<string, ChatMessage>,
-    docs: {
-      id: string;
-      data: () => Record<string, unknown>;
-      metadata?: { hasPendingWrites?: boolean };
-    }[],
-    fromCache: boolean
+    docs: MsgDocLike[],
+    fromCache: boolean,
+    isServerRead = false
   ) => {
     // Never wipe already-loaded messages with an empty offline cache snapshot during reconnect/update
     if (fromCache && docs.length === 0 && target.size > 0) return;
     target.clear();
     docs.forEach((d) => {
-      target.set(d.id, mapMessageDoc(d.id, d.data(), Boolean(d.metadata?.hasPendingWrites)));
+      const pending = isServerRead ? false : Boolean(d.metadata?.hasPendingWrites);
+      target.set(d.id, mapMessageDoc(d.id, d.data(), pending));
     });
     emit();
   };
 
   const syncFromServer = () => {
     getDocsFromServer(sentQ)
-      .then((snap) =>
-        applyDocs(
-          sentMap,
-          snap.docs as {
-            id: string;
-            data: () => Record<string, unknown>;
-            metadata?: { hasPendingWrites?: boolean };
-          }[],
-          false
-        )
-      )
+      .then((snap) => applyDocs(sentMap, snap.docs as MsgDocLike[], false, true))
       .catch((err) => {
         if (isHardFirestoreError(err)) onError?.(formatFirestoreWriteError(err));
       });
     getDocsFromServer(recvQ)
-      .then((snap) =>
-        applyDocs(
-          recvMap,
-          snap.docs as {
-            id: string;
-            data: () => Record<string, unknown>;
-            metadata?: { hasPendingWrites?: boolean };
-          }[],
-          false
-        )
-      )
+      .then((snap) => applyDocs(recvMap, snap.docs as MsgDocLike[], false, true))
       .catch((err) => {
         if (isHardFirestoreError(err)) onError?.(formatFirestoreWriteError(err));
       });
@@ -768,34 +755,16 @@ export function subscribeUserMessages(
 
   const unsubSent = onSnapshot(
     sentQ,
-    { includeMetadataChanges: true },
     (snap) => {
-      applyDocs(
-        sentMap,
-        snap.docs as {
-          id: string;
-          data: () => Record<string, unknown>;
-          metadata?: { hasPendingWrites?: boolean };
-        }[],
-        snap.metadata.fromCache
-      );
+      applyDocs(sentMap, snap.docs as MsgDocLike[], snap.metadata.fromCache, false);
     },
     (err) => onError?.(formatFirestoreWriteError(err))
   );
 
   const unsubRecv = onSnapshot(
     recvQ,
-    { includeMetadataChanges: true },
     (snap) => {
-      applyDocs(
-        recvMap,
-        snap.docs as {
-          id: string;
-          data: () => Record<string, unknown>;
-          metadata?: { hasPendingWrites?: boolean };
-        }[],
-        snap.metadata.fromCache
-      );
+      applyDocs(recvMap, snap.docs as MsgDocLike[], snap.metadata.fromCache, false);
     },
     (err) => onError?.(formatFirestoreWriteError(err))
   );
@@ -810,8 +779,8 @@ export function subscribeUserMessages(
 
 /**
  * Direct two-way listener for the currently open chat pair.
- * Uses equality-only filters (no composite index needed) + live metadata changes
- * + periodic server refresh while visible so both users see messages & receipts reliably.
+ * Uses equality-only filters (no composite index needed) + periodic server refresh
+ * while visible so both users see messages & receipts reliably.
  */
 export function subscribeDirectConversation(
   myUid: string,
@@ -846,49 +815,27 @@ export function subscribeDirectConversation(
 
   const applyDocs = (
     target: Map<string, ChatMessage>,
-    docs: {
-      id: string;
-      data: () => Record<string, unknown>;
-      metadata?: { hasPendingWrites?: boolean };
-    }[],
-    fromCache: boolean
+    docs: MsgDocLike[],
+    fromCache: boolean,
+    isServerRead = false
   ) => {
     if (fromCache && docs.length === 0 && target.size > 0) return;
     target.clear();
     docs.forEach((d) => {
-      target.set(d.id, mapMessageDoc(d.id, d.data(), Boolean(d.metadata?.hasPendingWrites)));
+      const pending = isServerRead ? false : Boolean(d.metadata?.hasPendingWrites);
+      target.set(d.id, mapMessageDoc(d.id, d.data(), pending));
     });
     emit();
   };
 
   const syncFromServer = () => {
     getDocsFromServer(outQ)
-      .then((snap) =>
-        applyDocs(
-          outMap,
-          snap.docs as {
-            id: string;
-            data: () => Record<string, unknown>;
-            metadata?: { hasPendingWrites?: boolean };
-          }[],
-          false
-        )
-      )
+      .then((snap) => applyDocs(outMap, snap.docs as MsgDocLike[], false, true))
       .catch((err) => {
         if (isHardFirestoreError(err)) onError?.(formatFirestoreWriteError(err));
       });
     getDocsFromServer(inQ)
-      .then((snap) =>
-        applyDocs(
-          inMap,
-          snap.docs as {
-            id: string;
-            data: () => Record<string, unknown>;
-            metadata?: { hasPendingWrites?: boolean };
-          }[],
-          false
-        )
-      )
+      .then((snap) => applyDocs(inMap, snap.docs as MsgDocLike[], false, true))
       .catch((err) => {
         if (isHardFirestoreError(err)) onError?.(formatFirestoreWriteError(err));
       });
@@ -897,7 +844,7 @@ export function subscribeDirectConversation(
   syncFromServer();
   const pollTimer = window.setInterval(() => {
     if (!document.hidden) syncFromServer();
-  }, 6000);
+  }, 5000);
 
   const onOnline = () => syncFromServer();
   const onVisibility = () => {
@@ -908,32 +855,12 @@ export function subscribeDirectConversation(
 
   const unsubOut = onSnapshot(
     outQ,
-    { includeMetadataChanges: true },
-    (snap) =>
-      applyDocs(
-        outMap,
-        snap.docs as {
-          id: string;
-          data: () => Record<string, unknown>;
-          metadata?: { hasPendingWrites?: boolean };
-        }[],
-        snap.metadata.fromCache
-      ),
+    (snap) => applyDocs(outMap, snap.docs as MsgDocLike[], snap.metadata.fromCache, false),
     (err) => onError?.(formatFirestoreWriteError(err))
   );
   const unsubIn = onSnapshot(
     inQ,
-    { includeMetadataChanges: true },
-    (snap) =>
-      applyDocs(
-        inMap,
-        snap.docs as {
-          id: string;
-          data: () => Record<string, unknown>;
-          metadata?: { hasPendingWrites?: boolean };
-        }[],
-        snap.metadata.fromCache
-      ),
+    (snap) => applyDocs(inMap, snap.docs as MsgDocLike[], snap.metadata.fromCache, false),
     (err) => onError?.(formatFirestoreWriteError(err))
   );
 
@@ -1363,6 +1290,9 @@ export async function syncMessageToFirestore(msg: ChatMessage): Promise<void> {
   if (!canWriteFirestore() || !auth.currentUser || msg.sender !== auth.currentUser.uid) {
     throw new Error('Please sign in again to send messages online.');
   }
+  if (!msg.receiver || !/^[a-zA-Z0-9_-]{1,128}$/.test(msg.receiver)) {
+    throw new Error('Invalid recipient account.');
+  }
   const mediaUrl = safeMediaField(msg.image);
   const createdAtMs = toIntMs(msg.createdAt);
   const payload = {
@@ -1387,12 +1317,18 @@ export async function syncMessageToFirestore(msg: ChatMessage): Promise<void> {
 
   const msgRef = doc(db, 'messages', msg.id);
   try {
-    await setDoc(msgRef, payload);
+    await withTimeout(setDoc(msgRef, payload), 15_000);
   } catch (err) {
     const code = (err as { code?: string })?.code || '';
-    if (code === 'unavailable' || code === 'deadline-exceeded' || code === 'aborted') {
+    const message = err instanceof Error ? err.message : '';
+    if (
+      code === 'unavailable' ||
+      code === 'deadline-exceeded' ||
+      code === 'aborted' ||
+      message.includes('timeout')
+    ) {
       await new Promise((r) => window.setTimeout(r, 450));
-      await setDoc(msgRef, payload);
+      await withTimeout(setDoc(msgRef, payload), 15_000);
       return;
     }
     console.error('Message write failed:', code, err);
