@@ -1,20 +1,25 @@
 import { ChangeEvent, FormEvent, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  BadgeDollarSign,
   BarChart3,
   BookOpen,
   CheckCircle2,
   Clock,
+  Eye,
+  Heart,
   Image as ImageIcon,
   Megaphone,
   MessageSquareText,
   RefreshCw,
+  Repeat2,
   Save,
   Search,
   Send,
   ShieldCheck,
   Sparkles,
   Trash2,
+  Trophy,
   Upload,
   Users,
   XCircle,
@@ -32,13 +37,22 @@ import {
   type AppGuideItem,
   type ChatMessage,
   type Mailbox,
+  type MonetizationConfig,
+  type PayoutRecord,
   type PostItem,
   type StoryItem,
   type UserProfile,
   type VerificationRequestItem,
 } from '../types';
 
-type AdminSection = 'overview' | 'users' | 'content' | 'chats' | 'announcements' | 'rules';
+type AdminSection =
+  | 'overview'
+  | 'users'
+  | 'content'
+  | 'monetization'
+  | 'chats'
+  | 'announcements'
+  | 'rules';
 
 export function AdminDashboard({
   currentUser,
@@ -52,6 +66,12 @@ export function AdminDashboard({
   verificationRequests,
   appRulesText,
   appGuides,
+  monetizationConfig,
+  payoutRecords,
+  onToggleUserMonetized,
+  onSaveMonetizationConfig,
+  onCreatePayout,
+  onDeletePayout,
   onSaveAppRules,
   onUploadAppGuide,
   onDeleteAppGuide,
@@ -79,6 +99,17 @@ export function AdminDashboard({
   verificationRequests: VerificationRequestItem[];
   appRulesText: string;
   appGuides: AppGuideItem[];
+  monetizationConfig: MonetizationConfig;
+  payoutRecords: PayoutRecord[];
+  onToggleUserMonetized: (userId: string) => Promise<void>;
+  onSaveMonetizationConfig: (cfg: Omit<MonetizationConfig, 'updatedAtMs'>) => Promise<void>;
+  onCreatePayout: (payload: {
+    userId: string;
+    amount: number;
+    postId?: string;
+    note: string;
+  }) => Promise<void>;
+  onDeletePayout: (payoutId: string) => Promise<void>;
   onSaveAppRules: (text: string) => Promise<void>;
   onUploadAppGuide: (payload: {
     title: string;
@@ -116,7 +147,9 @@ export function AdminDashboard({
   const [annPriority, setAnnPriority] = useState<'info' | 'urgent'>('info');
   const [annBusy, setAnnBusy] = useState(false);
   const [selectedThreadKey, setSelectedThreadKey] = useState<string | null>(null);
-  const [contentFilter, setContentFilter] = useState<'posts' | 'stories' | 'media'>('posts');
+  const [contentFilter, setContentFilter] = useState<'top' | 'posts' | 'stories' | 'media'>('top');
+  const [topSort, setTopSort] = useState<'views' | 'likes'>('views');
+  const [topMediaType, setTopMediaType] = useState<'all' | 'image' | 'video' | 'text'>('all');
   const [confirmDeleteUserId, setConfirmDeleteUserId] = useState<string | null>(null);
   const [deletingUserId, setDeletingUserId] = useState<string | null>(null);
   const [confirmResetAll, setConfirmResetAll] = useState(false);
@@ -128,9 +161,30 @@ export function AdminDashboard({
   const [guideFile, setGuideFile] = useState<File | null>(null);
   const [guideBusy, setGuideBusy] = useState(false);
 
+  // Monetization editor state
+  const [ratePerView, setRatePerView] = useState(String(monetizationConfig.ratePerView));
+  const [ratePerLike, setRatePerLike] = useState(String(monetizationConfig.ratePerLike));
+  const [topPostBonus, setTopPostBonus] = useState(String(monetizationConfig.topPostBonus));
+  const [currency, setCurrency] = useState(monetizationConfig.currency);
+  const [payoutNote, setPayoutNote] = useState(monetizationConfig.payoutNote);
+  const [cfgBusy, setCfgBusy] = useState(false);
+  const [payoutUserId, setPayoutUserId] = useState<string | null>(null);
+  const [payoutAmount, setPayoutAmount] = useState('');
+  const [payoutPostId, setPayoutPostId] = useState('');
+  const [payoutMemo, setPayoutMemo] = useState('');
+  const [payoutBusy, setPayoutBusy] = useState(false);
+
   useEffect(() => {
     setRulesDraft(appRulesText);
   }, [appRulesText]);
+
+  useEffect(() => {
+    setRatePerView(String(monetizationConfig.ratePerView));
+    setRatePerLike(String(monetizationConfig.ratePerLike));
+    setTopPostBonus(String(monetizationConfig.topPostBonus));
+    setCurrency(monetizationConfig.currency);
+    setPayoutNote(monetizationConfig.payoutNote);
+  }, [monetizationConfig]);
 
   async function handleSaveRules(e: FormEvent) {
     e.preventDefault();
@@ -346,10 +400,94 @@ export function AdminDashboard({
     }
   }
 
+  const topPosts = useMemo(() => {
+    const filtered = posts.filter((p) => {
+      if (topMediaType === 'all') return true;
+      if (topMediaType === 'text') return p.media.length === 0;
+      if (topMediaType === 'video') return p.media.some((m) => m.type === 'video');
+      return p.media.length > 0 && p.media.some((m) => m.type === 'image');
+    });
+    return filtered.sort((a, b) => {
+      if (topSort === 'likes') {
+        const diff = b.likedBy.length - a.likedBy.length;
+        return diff !== 0 ? diff : (b.viewedBy?.length || 0) - (a.viewedBy?.length || 0);
+      }
+      const diff = (b.viewedBy?.length || 0) - (a.viewedBy?.length || 0);
+      return diff !== 0 ? diff : b.likedBy.length - a.likedBy.length;
+    });
+  }, [posts, topMediaType, topSort]);
+
+  const monetizedCreators = useMemo(() => {
+    const globalTop = [...posts].sort(
+      (a, b) => (b.viewedBy?.length || 0) - (a.viewedBy?.length || 0)
+    )[0];
+    return userList
+      .filter((u) => u.monetized)
+      .map((u) => {
+        const uPosts = posts.filter((p) => p.userId === u.id);
+        const totalViews = uPosts.reduce((s, p) => s + (p.viewedBy?.length || 0), 0);
+        const totalLikes = uPosts.reduce((s, p) => s + p.likedBy.length, 0);
+        const topPost =
+          [...uPosts].sort((a, b) => (b.viewedBy?.length || 0) - (a.viewedBy?.length || 0))[0] ||
+          null;
+        const hasGlobalTop = Boolean(
+          topPost && (topPost.viewedBy?.length || 0) > 0 && globalTop?.userId === u.id
+        );
+        const earned =
+          Math.round(totalViews * monetizationConfig.ratePerView) +
+          Math.round(totalLikes * monetizationConfig.ratePerLike) +
+          (hasGlobalTop ? Math.round(monetizationConfig.topPostBonus) : 0);
+        const paid = payoutRecords
+          .filter((r) => r.userId === u.id)
+          .reduce((s, r) => s + r.amount, 0);
+        const balance = Math.max(0, earned - paid);
+        return { user: u, totalViews, totalLikes, topPost, hasGlobalTop, earned, paid, balance };
+      })
+      .sort((a, b) => b.earned - a.earned);
+  }, [userList, posts, payoutRecords, monetizationConfig]);
+
+  async function handleSaveMonetization(e: FormEvent) {
+    e.preventDefault();
+    setCfgBusy(true);
+    try {
+      await onSaveMonetizationConfig({
+        ratePerView: Math.max(0, Number(ratePerView || 0)),
+        ratePerLike: Math.max(0, Number(ratePerLike || 0)),
+        topPostBonus: Math.max(0, Number(topPostBonus || 0)),
+        currency: currency.trim() || 'RWF',
+        payoutNote: payoutNote.trim(),
+      });
+    } finally {
+      setCfgBusy(false);
+    }
+  }
+
+  async function handleSubmitPayout(e: FormEvent, userId: string) {
+    e.preventDefault();
+    const amt = Math.round(Number(payoutAmount || 0));
+    if (amt <= 0) return;
+    setPayoutBusy(true);
+    try {
+      await onCreatePayout({
+        userId,
+        amount: amt,
+        postId: payoutPostId || '',
+        note: payoutMemo.trim() || 'Top content reward payout',
+      });
+      setPayoutUserId(null);
+      setPayoutAmount('');
+      setPayoutPostId('');
+      setPayoutMemo('');
+    } finally {
+      setPayoutBusy(false);
+    }
+  }
+
   const tabs: { id: AdminSection; label: string; icon: typeof BarChart3; badge?: number }[] = [
     { id: 'overview', label: 'Analytics', icon: BarChart3 },
     { id: 'users', label: 'Users & Verify', icon: Users, badge: pendingRequests.length },
-    { id: 'content', label: 'Posts & Media', icon: ImageIcon },
+    { id: 'content', label: 'Top & Media', icon: Trophy },
+    { id: 'monetization', label: 'Monetize', icon: BadgeDollarSign, badge: monetizedCreators.length },
     { id: 'chats', label: 'Chats', icon: MessageSquareText, badge: totalMessages },
     { id: 'announcements', label: 'Announcements', icon: Megaphone, badge: announcements.length },
     { id: 'rules', label: 'Rules & Guide', icon: BookOpen, badge: appGuides.length },
@@ -469,7 +607,7 @@ export function AdminDashboard({
                   badgeColor="bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-400"
                 />
                 <PolicyRow
-                  label="Posts, Photos, Videos & Audio"
+                  label="Posts, Photos & Videos"
                   rule="10 Days"
                   note={`${retentionStats.expiredPosts} expired`}
                   badgeColor="bg-blue-50 dark:bg-blue-950/50 text-[#0066FF] dark:text-[#60A5FA]"
@@ -487,9 +625,9 @@ export function AdminDashboard({
                   badgeColor="bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-400"
                 />
                 <PolicyRow
-                  label="Photo & Audio Stories"
+                  label="Photo Stories"
                   rule="24 Hours"
-                  note="Image + audio deleted after 24h"
+                  note="Deleted automatically after 24h"
                   badgeColor="bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-400"
                 />
                 <PolicyRow
@@ -675,23 +813,37 @@ export function AdminDashboard({
                           </div>
                         </div>
                       </div>
-                      <div className="flex items-center gap-2 shrink-0">
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
                         {isOfficial ? (
                           <span className="px-3 py-1.5 rounded-xl text-xs font-semibold bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400">
                             Verified Official
                           </span>
                         ) : (
-                          <button
-                            type="button"
-                            onClick={() => onToggleUserVerified(u.id)}
-                            className={`px-3 py-1.5 rounded-xl text-xs font-semibold tap-bounce ${
-                              u.verified
-                                ? 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-red-50 hover:text-red-600'
-                                : 'bg-[#0066FF] hover:bg-[#1D4ED8] text-white'
-                            }`}
-                          >
-                            {u.verified ? 'Revoke Badge' : 'Give Verified'}
-                          </button>
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => onToggleUserVerified(u.id)}
+                              className={`px-3 py-1.5 rounded-xl text-xs font-semibold tap-bounce ${
+                                u.verified
+                                  ? 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-red-50 hover:text-red-600'
+                                  : 'bg-[#0066FF] hover:bg-[#1D4ED8] text-white'
+                              }`}
+                            >
+                              {u.verified ? 'Revoke Badge' : 'Give Verified'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onToggleUserMonetized(u.id)}
+                              className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1 tap-bounce ${
+                                u.monetized
+                                  ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                                  : 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-100'
+                              }`}
+                            >
+                              <BadgeDollarSign className="w-3.5 h-3.5" />
+                              <span>{u.monetized ? 'Monetized' : 'Monetize'}</span>
+                            </button>
+                          </>
                         )}
                         {canDelete && (
                           <button
@@ -746,11 +898,11 @@ export function AdminDashboard({
         </div>
       )}
 
-      {/* POSTS, STORIES & MEDIA */}
+      {/* POSTS, STORIES, TOP PERFORMING & MEDIA */}
       {section === 'content' && (
         <div className="space-y-4">
-          <div className="flex gap-1.5 bg-slate-200/70 dark:bg-slate-900 p-1 rounded-xl w-fit">
-            {(['posts', 'stories', 'media'] as const).map((tab) => (
+          <div className="flex flex-wrap gap-1.5 bg-slate-200/70 dark:bg-slate-900 p-1 rounded-xl w-fit">
+            {(['top', 'posts', 'stories', 'media'] as const).map((tab) => (
               <button
                 key={tab}
                 type="button"
@@ -761,14 +913,144 @@ export function AdminDashboard({
                     : 'text-slate-600 dark:text-slate-400'
                 }`}
               >
-                {tab === 'posts'
-                  ? `Posts (${posts.length})`
-                  : tab === 'stories'
-                    ? `Stories (${stories.length})`
-                    : `All Media (${allMediaItems.length})`}
+                {tab === 'top'
+                  ? 'Top Liked & Viewed'
+                  : tab === 'posts'
+                    ? `Posts (${posts.length})`
+                    : tab === 'stories'
+                      ? `Stories (${stories.length})`
+                      : `All Media (${allMediaItems.length})`}
               </button>
             ))}
           </div>
+
+          {contentFilter === 'top' && (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex gap-1.5">
+                  {(['all', 'image', 'video', 'text'] as const).map((mt) => (
+                    <button
+                      key={mt}
+                      type="button"
+                      onClick={() => setTopMediaType(mt)}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-semibold capitalize border transition-colors ${
+                        topMediaType === mt
+                          ? 'bg-[#0066FF] border-[#0066FF] text-white'
+                          : 'bg-white dark:bg-[#111622] border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      {mt === 'all' ? 'All' : mt === 'image' ? 'Photos' : mt === 'video' ? 'Videos' : 'Text'}
+                    </button>
+                  ))}
+                </div>
+                <div className="flex gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setTopSort('views')}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 border ${
+                      topSort === 'views'
+                        ? 'bg-emerald-600 border-emerald-600 text-white'
+                        : 'bg-white dark:bg-[#111622] border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    <span>Most Viewed</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTopSort('likes')}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 border ${
+                      topSort === 'likes'
+                        ? 'bg-rose-600 border-rose-600 text-white'
+                        : 'bg-white dark:bg-[#111622] border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    <Heart className="w-3.5 h-3.5" />
+                    <span>Most Liked</span>
+                  </button>
+                </div>
+              </div>
+
+              {topPosts.length === 0 ? (
+                <div className="bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 rounded-2xl p-8 text-center text-xs text-slate-400">
+                  No posts match this filter yet.
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {topPosts.map((p, idx) => {
+                    const author = users[p.userId];
+                    const first = p.media[0];
+                    const views = p.viewedBy?.length || 0;
+                    const likes = p.likedBy.length;
+                    const reposts = Math.max(p.reposts || 0, p.repostedBy?.length || 0);
+                    return (
+                      <div
+                        key={p.id}
+                        className="bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 rounded-2xl p-3.5 flex items-center gap-3"
+                      >
+                        <div
+                          className={`w-8 h-8 rounded-xl font-display font-bold text-xs flex items-center justify-center shrink-0 tabular-nums ${
+                            idx === 0
+                              ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300'
+                              : idx === 1
+                                ? 'bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-200'
+                                : 'bg-slate-100 dark:bg-slate-900 text-slate-500'
+                          }`}
+                        >
+                          #{idx + 1}
+                        </div>
+                        {first && (
+                          <div className="w-16 h-16 rounded-xl overflow-hidden bg-slate-900 shrink-0">
+                            {first.type === 'video' ? (
+                              <video src={first.src} className="w-full h-full object-cover" />
+                            ) : (
+                              <img src={first.src} alt="" className="w-full h-full object-cover" />
+                            )}
+                          </div>
+                        )}
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-white truncate">
+                            <span className="truncate">{author?.name || 'Member'}</span>
+                            {author?.verified && <VerifiedBadge className="w-3 h-3" />}
+                            {author?.monetized && (
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 text-[10px] font-bold">
+                                Monetized
+                              </span>
+                            )}
+                            <span className="text-[10px] font-normal text-slate-400 uppercase">
+                              · {first ? first.type : 'text'}
+                            </span>
+                          </div>
+                          <p className="text-xs text-slate-600 dark:text-slate-300 line-clamp-2">
+                            {p.caption || 'No caption'}
+                          </p>
+                          <div className="flex flex-wrap items-center gap-3 text-[11px] font-semibold tabular-nums pt-0.5">
+                            <span className="inline-flex items-center gap-1 text-[#0066FF] dark:text-[#60A5FA]">
+                              <Eye className="w-3.5 h-3.5" /> {views} views
+                            </span>
+                            <span className="inline-flex items-center gap-1 text-rose-600 dark:text-rose-400">
+                              <Heart className="w-3.5 h-3.5" /> {likes} likes
+                            </span>
+                            <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
+                              <Repeat2 className="w-3.5 h-3.5" /> {reposts} reposts
+                            </span>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => onDeletePost(p.id)}
+                          className="w-9 h-9 rounded-xl bg-red-50 dark:bg-red-950/40 text-red-600 dark:text-red-400 hover:bg-red-100 flex items-center justify-center shrink-0"
+                          aria-label="Delete post"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
 
           {contentFilter === 'posts' && (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -800,7 +1082,7 @@ export function AdminDashboard({
                       </p>
                       <div className="flex items-center justify-between pt-1">
                         <span className="text-[11px] text-slate-400 tabular-nums">
-                          {p.likedBy.length} likes · {p.comments.length} comments
+                          {p.viewedBy?.length || 0} views · {p.likedBy.length} likes · {p.comments.length} comments
                         </span>
                         <button
                           type="button"
@@ -885,6 +1167,236 @@ export function AdminDashboard({
               ))}
             </div>
           )}
+        </div>
+      )}
+
+      {/* MONETIZATION & PAYOUT CALCULATOR */}
+      {section === 'monetization' && (
+        <div className="space-y-5">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            <form
+              onSubmit={handleSaveMonetization}
+              className="lg:col-span-5 bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-3 h-fit"
+            >
+              <h2 className="font-display font-bold text-sm text-slate-900 dark:text-white flex items-center gap-2">
+                <BadgeDollarSign className="w-4 h-4 text-emerald-600" />
+                <span>Earnings Calculation Rates</span>
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Formula: (Views × Rate/View) + (Likes × Rate/Like) + #1 Most Viewed Bonus.
+              </p>
+              <div className="grid grid-cols-2 gap-2.5">
+                <label className="space-y-1 text-xs">
+                  <span className="font-semibold text-slate-700 dark:text-slate-300">Rate per View</span>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.5"
+                    value={ratePerView}
+                    onChange={(e) => setRatePerView(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 text-sm text-slate-900 dark:text-white"
+                  />
+                </label>
+                <label className="space-y-1 text-xs">
+                  <span className="font-semibold text-slate-700 dark:text-slate-300">Rate per Like</span>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.5"
+                    value={ratePerLike}
+                    onChange={(e) => setRatePerLike(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 text-sm text-slate-900 dark:text-white"
+                  />
+                </label>
+                <label className="space-y-1 text-xs">
+                  <span className="font-semibold text-slate-700 dark:text-slate-300">Top Post Bonus</span>
+                  <input
+                    type="number"
+                    min="0"
+                    step="100"
+                    value={topPostBonus}
+                    onChange={(e) => setTopPostBonus(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 text-sm text-slate-900 dark:text-white"
+                  />
+                </label>
+                <label className="space-y-1 text-xs">
+                  <span className="font-semibold text-slate-700 dark:text-slate-300">Currency</span>
+                  <input
+                    type="text"
+                    maxLength={12}
+                    value={currency}
+                    onChange={(e) => setCurrency(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 text-sm text-slate-900 dark:text-white"
+                  />
+                </label>
+              </div>
+              <label className="block space-y-1 text-xs">
+                <span className="font-semibold text-slate-700 dark:text-slate-300">Payout Note for Creators</span>
+                <textarea
+                  rows={3}
+                  maxLength={300}
+                  value={payoutNote}
+                  onChange={(e) => setPayoutNote(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 text-xs text-slate-900 dark:text-white"
+                />
+              </label>
+              <button
+                type="submit"
+                disabled={cfgBusy}
+                className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-semibold flex items-center justify-center gap-2"
+              >
+                <Save className="w-4 h-4" />
+                <span>{cfgBusy ? 'Saving...' : 'Save Rates'}</span>
+              </button>
+            </form>
+
+            <div className="lg:col-span-7 space-y-4">
+              <div className="bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-3">
+                <h2 className="font-display font-bold text-sm text-slate-900 dark:text-white">
+                  Monetized Creators ({monetizedCreators.length})
+                </h2>
+                {monetizedCreators.length === 0 ? (
+                  <p className="text-xs text-slate-400 py-6 text-center">
+                    No monetized users yet. Enable Monetize for any account inside the Users & Verify tab.
+                  </p>
+                ) : (
+                  <div className="space-y-3">
+                    {monetizedCreators.map((c) => {
+                      const openForm = payoutUserId === c.user.id;
+                      return (
+                        <div
+                          key={c.user.id}
+                          className="rounded-xl border border-slate-200 dark:border-slate-800 p-3.5 space-y-2.5"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              <UserAvatar src={c.user.avatar} name={c.user.name} size="sm" />
+                              <div className="min-w-0">
+                                <div className="text-xs font-bold text-slate-900 dark:text-white truncate flex items-center gap-1">
+                                  <span>{c.user.name}</span>
+                                  {c.hasGlobalTop && <Trophy className="w-3.5 h-3.5 text-amber-500" />}
+                                </div>
+                                <div className="text-[11px] text-slate-500 tabular-nums">
+                                  {c.totalViews} views · {c.totalLikes} likes
+                                </div>
+                              </div>
+                            </div>
+                            <div className="text-right tabular-nums">
+                              <div className="text-xs font-bold text-emerald-600 dark:text-emerald-400">
+                                Balance: {Math.round(c.balance).toLocaleString()} {monetizationConfig.currency}
+                              </div>
+                              <div className="text-[10px] text-slate-400">
+                                Earned {Math.round(c.earned).toLocaleString()} · Paid {Math.round(c.paid).toLocaleString()}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (openForm) {
+                                  setPayoutUserId(null);
+                                } else {
+                                  setPayoutUserId(c.user.id);
+                                  setPayoutAmount(String(c.balance > 0 ? c.balance : Math.max(100, c.earned)));
+                                  setPayoutPostId(c.topPost?.id || '');
+                                  setPayoutMemo(c.hasGlobalTop ? 'Top-viewed post reward' : 'Creator payout');
+                                }
+                              }}
+                              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold"
+                            >
+                              {openForm ? 'Close' : 'Record Payment'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onToggleUserMonetized(c.user.id)}
+                              className="px-3 py-1.5 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:text-red-600 text-xs font-semibold"
+                            >
+                              Disable
+                            </button>
+                          </div>
+
+                          {openForm && (
+                            <form
+                              onSubmit={(e) => handleSubmitPayout(e, c.user.id)}
+                              className="pt-2 border-t border-slate-100 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-2 gap-2"
+                            >
+                              <input
+                                type="number"
+                                min="1"
+                                required
+                                value={payoutAmount}
+                                onChange={(e) => setPayoutAmount(e.target.value)}
+                                placeholder={`Amount (${monetizationConfig.currency})`}
+                                className="px-3 py-2 rounded-lg bg-slate-100 dark:bg-slate-900 text-xs text-slate-900 dark:text-white"
+                              />
+                              <input
+                                type="text"
+                                maxLength={240}
+                                value={payoutMemo}
+                                onChange={(e) => setPayoutMemo(e.target.value)}
+                                placeholder="Note (e.g. MoMo ref #...)"
+                                className="px-3 py-2 rounded-lg bg-slate-100 dark:bg-slate-900 text-xs text-slate-900 dark:text-white"
+                              />
+                              <button
+                                type="submit"
+                                disabled={payoutBusy}
+                                className="sm:col-span-2 py-2 rounded-lg bg-[#0066FF] hover:bg-[#1D4ED8] disabled:opacity-60 text-white text-xs font-semibold"
+                              >
+                                {payoutBusy ? 'Recording...' : `Confirm & Send Record (${monetizationConfig.currency})`}
+                              </button>
+                            </form>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div className="bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-3">
+                <h3 className="font-display font-bold text-sm text-slate-900 dark:text-white">
+                  Recent Payout Records ({payoutRecords.length})
+                </h3>
+                {payoutRecords.length === 0 ? (
+                  <p className="text-xs text-slate-400 py-4 text-center">No payouts recorded yet.</p>
+                ) : (
+                  <div className="space-y-2 max-h-[280px] overflow-y-auto pr-1">
+                    {payoutRecords.map((rec) => {
+                      const creator = users[rec.userId];
+                      return (
+                        <div
+                          key={rec.id}
+                          className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900 border border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3"
+                        >
+                          <div className="min-w-0">
+                            <div className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                              {creator?.name || 'Creator'} ·{' '}
+                              <span className="text-emerald-600 dark:text-emerald-400 tabular-nums">
+                                {Math.round(rec.amount).toLocaleString()} {rec.currency}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-slate-500 truncate">
+                              {rec.note || 'Payout'} · {timeAgo(rec.createdAt)}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => onDeletePayout(rec.id)}
+                            className="w-8 h-8 rounded-lg hover:bg-red-50 dark:hover:bg-red-950/40 text-red-500 flex items-center justify-center shrink-0"
+                            aria-label="Delete payout record"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
         </div>
       )}
 
@@ -1086,10 +1598,10 @@ export function AdminDashboard({
           >
             <h2 className="font-display font-bold text-sm text-slate-900 dark:text-white flex items-center gap-2">
               <BookOpen className="w-4 h-4 text-[#0066FF]" />
-              <span>Amategeko & Amabwiriza ya Ikirezi App</span>
+              <span>Ikirezi App Rules & Terms</span>
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Aya mategeko abonekera aba user bose muri Settings → Amategeko.
+              These rules are visible to all users under Settings → Rules & Terms.
             </p>
             <textarea
               rows={12}

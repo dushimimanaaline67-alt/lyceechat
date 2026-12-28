@@ -5,31 +5,29 @@ import {
   Camera,
   CloudUpload,
   Copy,
+  Eye,
   Film,
   MoreHorizontal,
-  Music,
   Pencil,
   Pin,
+  Repeat2,
   Sticker,
   Trash2,
   X,
 } from 'lucide-react';
 import { UserAvatar, VerifiedBadge } from './BrandMark';
 import { CaptionText } from './CaptionText';
-import { AudioTrimmer } from './AudioTrimmer';
 import { ImageCropModal, type CropMode } from './ImageCropModal';
 import { getStickerById, StickerGraphic, StickerPicker, type StickerDef } from './StickerPicker';
 import {
   compressImage,
   copyToClipboard,
-  extractAudioFromFile,
   REACTION_EMOJIS,
   timeAgo,
   validateAndReadVideo,
 } from '../utils/media';
 import {
   LYCEE_COMBINATIONS,
-  type PostAudio,
   type PostItem,
   type PostMediaItem,
   type UserProfile,
@@ -47,7 +45,6 @@ export function CreatePostModal({
     media: PostMediaItem[];
     caption: string;
     location: string;
-    audio: PostAudio | null;
     poll: { question: string; options: { text: string }[] } | null;
   }) => Promise<void>;
   onToast: (msg: string) => void;
@@ -55,8 +52,6 @@ export function CreatePostModal({
   const [media, setMedia] = useState<PostMediaItem[]>([]);
   const [caption, setCaption] = useState('');
   const [location, setLocation] = useState('Ruhango, Rwanda');
-  const [audio, setAudio] = useState<PostAudio | null>(null);
-  const [audioStatus, setAudioStatus] = useState('No song attached.');
   const [pollQuestion, setPollQuestion] = useState('');
   const [pollOpt1, setPollOpt1] = useState('');
   const [pollOpt2, setPollOpt2] = useState('');
@@ -89,22 +84,6 @@ export function CreatePostModal({
     e.target.value = '';
   }
 
-  async function handleAudio(e: ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setAudioStatus('Loading & preparing waveform...');
-    try {
-      const res = await extractAudioFromFile(file);
-      setAudio({ src: res.src, label: res.label, startSec: 0, durationSec: 20 });
-      setAudioStatus(`Attached: ${res.label}`);
-    } catch (err) {
-      setAudio(null);
-      setAudioStatus('No song attached.');
-      onToast(String(err));
-    }
-    e.target.value = '';
-  }
-
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     if (!media.length) return onToast('Select at least one photo or video.');
@@ -117,12 +96,10 @@ export function CreatePostModal({
               options: [{ text: pollOpt1.trim() }, { text: pollOpt2.trim() }],
             }
           : null;
-      await onPublish({ media, caption: caption.trim(), location: location.trim(), audio, poll });
+      await onPublish({ media, caption: caption.trim(), location: location.trim(), poll });
       setMedia([]);
       setCaption('');
       setLocation('Ruhango, Rwanda');
-      setAudio(null);
-      setAudioStatus('No song attached.');
       setPollQuestion('');
       setPollOpt1('');
       setPollOpt2('');
@@ -215,40 +192,6 @@ export function CreatePostModal({
             placeholder="Location"
             className="w-full px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-[#0066FF]"
           />
-
-          {/* Interactive Song Cutter / Trimmer */}
-          <div className="p-3.5 rounded-2xl bg-blue-50/60 dark:bg-blue-950/25 space-y-2.5">
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-[#0066FF] dark:text-[#60A5FA] inline-flex items-center gap-1.5">
-                <Music className="w-3.5 h-3.5" /> Add & cut song (up to 20s)
-              </span>
-              {audio && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAudio(null);
-                    setAudioStatus('No song attached.');
-                  }}
-                  className="text-xs font-medium text-red-500"
-                >
-                  Clear
-                </button>
-              )}
-            </div>
-            <label className="block py-2 px-3 rounded-xl bg-white dark:bg-slate-900 border border-dashed border-blue-300 dark:border-blue-800 text-center cursor-pointer text-xs font-medium text-slate-700 dark:text-slate-300">
-              Choose audio (.mp3, .wav, .m4a) or video sound
-              <input
-                type="file"
-                accept="audio/*,video/*"
-                onChange={handleAudio}
-                className="hidden"
-              />
-            </label>
-            <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-              {audioStatus}
-            </p>
-            {audio && <AudioTrimmer audio={audio} onChange={setAudio} />}
-          </div>
 
           {/* Optional Poll */}
           <div className="p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-900/70 space-y-2">
@@ -541,36 +484,19 @@ export function EditPostModal({
   post,
   onClose,
   onSave,
-  onToast,
 }: {
   post: PostItem | null;
   onClose: () => void;
   onSave: (
     postId: string,
-    payload: { caption: string; location: string; audio?: PostAudio | null }
+    payload: { caption: string; location: string }
   ) => Promise<void>;
-  onToast: (msg: string) => void;
+  onToast?: (msg: string) => void;
 }) {
   const [caption, setCaption] = useState(post?.caption || '');
   const [location, setLocation] = useState(post?.location || 'Ruhango, Rwanda');
-  const [audioDraft, setAudioDraft] = useState<PostAudio | null>(post?.audio || null);
-  const [audioTouched, setAudioTouched] = useState(false);
 
   if (!post) return null;
-
-  async function handleAudio(e: ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    try {
-      const res = await extractAudioFromFile(file);
-      setAudioDraft({ src: res.src, label: res.label, startSec: 0, durationSec: 20 });
-      setAudioTouched(true);
-      onToast(`Audio ready: ${res.label}`);
-    } catch (err) {
-      onToast(String(err));
-    }
-    e.target.value = '';
-  }
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -578,7 +504,6 @@ export function EditPostModal({
     await onSave(post.id, {
       caption: caption.trim(),
       location: location.trim(),
-      audio: audioTouched ? audioDraft : undefined,
     });
     onClose();
   }
@@ -616,36 +541,7 @@ export function EditPostModal({
             required
           />
 
-          <div className="p-3.5 rounded-2xl bg-blue-50/60 dark:bg-blue-950/25 space-y-2.5">
-            <label className="block py-2 px-3 rounded-xl bg-white dark:bg-slate-900 border border-dashed border-blue-300 dark:border-blue-800 text-[#0066FF] dark:text-[#60A5FA] text-xs font-semibold text-center cursor-pointer">
-              {audioDraft ? 'Replace song' : 'Add song'}
-              <input type="file" accept="audio/*,video/*" onChange={handleAudio} className="hidden" />
-            </label>
-            {audioDraft && (
-              <AudioTrimmer
-                audio={audioDraft}
-                onChange={(next) => {
-                  setAudioDraft(next);
-                  setAudioTouched(true);
-                }}
-              />
-            )}
-          </div>
-
           <div className="flex gap-2">
-            {audioDraft && (
-              <button
-                type="button"
-                onClick={() => {
-                  setAudioDraft(null);
-                  setAudioTouched(true);
-                  onToast('Audio will be removed on save.');
-                }}
-                className="px-3.5 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200 tap-bounce"
-              >
-                Remove Audio
-              </button>
-            )}
             <button
               type="submit"
               className="flex-1 py-2.5 rounded-xl bg-[#0066FF] hover:bg-[#1D4ED8] text-white font-semibold text-sm tap-bounce"
@@ -685,35 +581,10 @@ export function PostViewerModal({
   onToast: (msg: string) => void;
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
-  const viewerAudioRef = useRef<HTMLAudioElement | null>(null);
 
   useEffect(() => {
     setMenuOpen(false);
   }, [post?.id]);
-
-  useEffect(() => {
-    const el = viewerAudioRef.current;
-    if (!el || !post?.audio) return;
-    const startSec = Number(post.audio.startSec || 0);
-    const endSec = startSec + Math.min(20, Math.max(5, Number(post.audio.durationSec || 20)));
-    const onTimeUpdate = () => {
-      if (el.currentTime >= endSec) {
-        el.currentTime = startSec;
-      }
-    };
-    const onLoaded = () => {
-      el.currentTime = startSec;
-      el.play().catch(() => {});
-    };
-    el.addEventListener('loadedmetadata', onLoaded);
-    el.addEventListener('timeupdate', onTimeUpdate);
-    if (el.readyState >= 1) onLoaded();
-    return () => {
-      el.pause();
-      el.removeEventListener('loadedmetadata', onLoaded);
-      el.removeEventListener('timeupdate', onTimeUpdate);
-    };
-  }, [post?.id, post?.audio]);
 
   if (!post) return null;
   const author = users[post.userId];
@@ -752,87 +623,103 @@ export function PostViewerModal({
           </div>
 
           {/* Three-dot menu + close */}
-          <div className="flex items-center gap-1 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0">
             <div className="relative">
               <button
                 type="button"
                 onClick={() => setMenuOpen((v) => !v)}
-                className="w-9 h-9 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center text-slate-600 dark:text-slate-300 tap-bounce"
+                className="w-11 h-11 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center text-slate-600 dark:text-slate-300 tap-bounce"
                 aria-label="Post options"
               >
                 <MoreHorizontal className="w-5 h-5" />
               </button>
               {menuOpen && (
-                <div className="absolute right-0 top-10 z-30 w-44 bg-white dark:bg-[#171E2E] border border-slate-200 dark:border-slate-700 rounded-2xl shadow-xl py-1.5 menu-pop">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMenuOpen(false);
-                      onToggleBookmark(post.id);
-                    }}
-                    className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
-                  >
-                    <Bookmark className="w-3.5 h-3.5 text-slate-400" />
-                    <span>{saved ? 'Remove Saved' : 'Save Post'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMenuOpen(false);
-                      handleCopy();
-                    }}
-                    className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
-                  >
-                    <Copy className="w-3.5 h-3.5 text-slate-400" />
-                    <span>Copy Link</span>
-                  </button>
-                  {isOwner && (
-                    <>
-                      <div className="my-1 h-px bg-slate-100 dark:bg-slate-800" />
+                <>
+                  <div
+                    className="sm:hidden fixed inset-0 z-40 bg-black/50 backdrop-blur-[1px]"
+                    onClick={() => setMenuOpen(false)}
+                  />
+                  <div className="fixed sm:absolute inset-x-0 sm:inset-x-auto bottom-0 sm:bottom-auto sm:right-0 sm:top-12 z-50 sm:z-30 sm:w-52 bg-white dark:bg-[#171E2E] border-t sm:border border-slate-200 dark:border-slate-700 rounded-t-3xl sm:rounded-2xl shadow-2xl sm:shadow-xl py-2 sm:py-1.5 pb-[max(1rem,env(safe-area-inset-bottom))] sm:pb-1.5 menu-pop">
+                    <div className="sm:hidden w-10 h-1 rounded-full bg-slate-300 dark:bg-slate-600 mx-auto mb-2" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onToggleBookmark(post.id);
+                      }}
+                      className="w-full px-4 sm:px-3.5 py-3 sm:py-2.5 text-left text-sm sm:text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-3 sm:gap-2 min-h-[44px] sm:min-h-0"
+                    >
+                      <Bookmark className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-slate-400" />
+                      <span>{saved ? 'Remove Saved' : 'Save Post'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        handleCopy();
+                      }}
+                      className="w-full px-4 sm:px-3.5 py-3 sm:py-2.5 text-left text-sm sm:text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-3 sm:gap-2 min-h-[44px] sm:min-h-0"
+                    >
+                      <Copy className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-slate-400" />
+                      <span>Copy Link</span>
+                    </button>
+                    {isOwner && (
+                      <>
+                        <div className="my-1 h-px bg-slate-100 dark:bg-slate-800" />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMenuOpen(false);
+                            onTogglePin(post.id);
+                          }}
+                          className="w-full px-4 sm:px-3.5 py-3 sm:py-2.5 text-left text-sm sm:text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-3 sm:gap-2 min-h-[44px] sm:min-h-0"
+                        >
+                          <Pin className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-[#0066FF]" />
+                          <span>{post.pinned ? 'Unpin Post' : 'Pin Post'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMenuOpen(false);
+                            onClose();
+                            onOpenEdit(post.id);
+                          }}
+                          className="w-full px-4 sm:px-3.5 py-3 sm:py-2.5 text-left text-sm sm:text-xs font-medium text-[#0066FF] dark:text-[#60A5FA] hover:bg-blue-50 dark:hover:bg-blue-950/30 flex items-center gap-3 sm:gap-2 min-h-[44px] sm:min-h-0"
+                        >
+                          <Pencil className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                          <span>Edit Post</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMenuOpen(false);
+                            onDelete(post.id);
+                            onClose();
+                          }}
+                          className="w-full px-4 sm:px-3.5 py-3 sm:py-2.5 text-left text-sm sm:text-xs font-semibold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 flex items-center gap-3 sm:gap-2 min-h-[44px] sm:min-h-0"
+                        >
+                          <Trash2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                          <span>Delete Post</span>
+                        </button>
+                      </>
+                    )}
+                    <div className="sm:hidden px-4 pt-2">
                       <button
                         type="button"
-                        onClick={() => {
-                          setMenuOpen(false);
-                          onTogglePin(post.id);
-                        }}
-                        className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
+                        onClick={() => setMenuOpen(false)}
+                        className="w-full py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-sm font-semibold text-slate-700 dark:text-slate-200"
                       >
-                        <Pin className="w-3.5 h-3.5 text-[#0066FF]" />
-                        <span>{post.pinned ? 'Unpin Post' : 'Pin Post'}</span>
+                        Cancel
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMenuOpen(false);
-                          onClose();
-                          onOpenEdit(post.id);
-                        }}
-                        className="w-full px-3.5 py-2 text-left text-xs font-medium text-[#0066FF] dark:text-[#60A5FA] hover:bg-blue-50 dark:hover:bg-blue-950/30 flex items-center gap-2"
-                      >
-                        <Pencil className="w-3.5 h-3.5" />
-                        <span>Edit Post</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setMenuOpen(false);
-                          onDelete(post.id);
-                          onClose();
-                        }}
-                        className="w-full px-3.5 py-2 text-left text-xs font-semibold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 flex items-center gap-2"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        <span>Delete Post</span>
-                      </button>
-                    </>
-                  )}
-                </div>
+                    </div>
+                  </div>
+                </>
               )}
             </div>
             <button
               type="button"
               onClick={onClose}
-              className="w-9 h-9 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center text-slate-500 tap-bounce"
+              className="w-10 h-10 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center text-slate-500 tap-bounce"
               aria-label="Close"
             >
               <X className="w-4 h-4" />
@@ -855,21 +742,6 @@ export function PostViewerModal({
           </div>
         )}
 
-        {post.audio && (
-          <div className="p-3 bg-blue-50 dark:bg-blue-950/30 border-b border-slate-200 dark:border-slate-800 space-y-1.5">
-            <div className="text-xs font-semibold text-[#0066FF] dark:text-[#60A5FA] flex items-center justify-between gap-1.5">
-              <span className="inline-flex items-center gap-1.5 truncate">
-                <Music className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate">{post.audio.label}</span>
-              </span>
-              <span className="text-[11px] tabular-nums shrink-0">
-                {post.audio.startSec}s–{post.audio.startSec + post.audio.durationSec}s
-              </span>
-            </div>
-            <audio ref={viewerAudioRef} src={post.audio.src} controls className="w-full h-9" />
-          </div>
-        )}
-
         <div className="p-4 space-y-3">
           <p className="text-sm text-slate-800 dark:text-slate-200 leading-relaxed">
             <CaptionText
@@ -880,6 +752,18 @@ export function PostViewerModal({
               }}
             />
           </p>
+
+          <div className="flex flex-wrap items-center gap-4 text-xs text-slate-500 dark:text-slate-400 font-medium tabular-nums">
+            <span className="inline-flex items-center gap-1.5">
+              <Eye className="w-3.5 h-3.5" />
+              {Math.max(post.viewedBy?.length || 0, post.likedBy.length)} views
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <Repeat2 className="w-3.5 h-3.5" />
+              {Math.max(post.reposts || 0, post.repostedBy?.length || 0)} reposts
+            </span>
+            <span>{post.likedBy.length} likes</span>
+          </div>
 
           <div className="flex flex-wrap gap-1.5">
             {REACTION_EMOJIS.map((em) => {

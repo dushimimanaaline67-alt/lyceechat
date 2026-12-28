@@ -1,11 +1,11 @@
 import {
-  arrayRemove,
   arrayUnion,
   collection,
   deleteDoc,
   doc,
   getDoc,
   getDocs,
+  getDocsFromServer,
   limit,
   onSnapshot,
   orderBy,
@@ -29,6 +29,8 @@ import type {
   AppGuideItem,
   AppRulesConfig,
   ChatMessage,
+  MonetizationConfig,
+  PayoutRecord,
   PostAudio,
   PostComment,
   PostItem,
@@ -39,33 +41,42 @@ import type {
   VerificationRequestItem,
 } from '../types';
 
+export const DEFAULT_MONETIZATION_CONFIG: MonetizationConfig = {
+  ratePerView: 2,
+  ratePerLike: 10,
+  topPostBonus: 1000,
+  currency: 'RWF',
+  payoutNote: 'Payments are reviewed and sent by Lycée de Ruhango Admin via Mobile Money.',
+  updatedAtMs: 0,
+};
+
 export const MEDIA_POST_TTL_MS = 10 * 24 * 60 * 60 * 1000; // 10 days for user media & posts
 export const CHAT_TEXT_TTL_MS = 20 * 24 * 60 * 60 * 1000; // 20 days for text chat messages
-export const STORY_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours for photo + audio stories
+export const STORY_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours for photo stories
 export const STORY_VIDEO_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours for video stories (max 10 MB)
 export const MAX_STORY_VIDEO_BYTES = 10 * 1024 * 1024;
 export const FIRESTORE_MEDIA_CHAR_LIMIT = 330_000; // Safely below 350,000 rule limit
 
-export const DEFAULT_APP_RULES = `Amategeko n'Amabwiriza ya Ikirezi App (Lycée de Ruhango)
+export const DEFAULT_APP_RULES = `Ikirezi App Rules & Terms of Use (Lycée de Ruhango)
 
-1. Imyitwarire & Ikinyabupfura
-- Ikirezi App ni urubuga rw'abanyeshuri, abarimu n'abakozi ba Lycée de Ruhango.
-- Ubutumwa bwo gutukana, gusebanya, urugomo, cyangwa amakuru y'ibinyoma ntibwemewe.
-- Umuntu wese agomba kubaha bagenzi be n'uburenganzira bw'ubuzima bwite.
+1. Conduct & Respect
+- Ikirezi App is the official campus platform for Lycée de Ruhango students, teachers, and staff.
+- Harassment, hate speech, defamation, violence, and misinformation are strictly prohibited.
+- Everyone must respect fellow members and their privacy at all times.
 
-2. Story (Amakuru y'umunsi)
-- Story y'ifoto (ifite cyangwa itagira umuziki/audio): imara amasaha 24 (umunsi 1), nyuma yaho ifoto na audio bigahita bisibwa kuri Firebase.
-- Story ya video: ntigomba kurenza 10 MB kandi imara amasaha 12 gusa, nyuma yaho igasibwa kuri Firebase.
-- Umu user wese agaragara mu kaziga kamwe gusa kuri Story; iyo ashyizeho nyinshi ziba zibumbiye muri ako kaziga.
+2. Stories (24h & 12h Updates)
+- Photo stories expire automatically after 24 hours (1 day) and are deleted from Firebase.
+- Video stories must not exceed 10 MB and expire automatically after 12 hours, then are deleted from Firebase.
+- Each user appears in a single Story circle; multiple stories from the same user are grouped inside that circle.
 
-3. Posts, Amafoto & Ubutumwa
-- Amafoto, amavideo na posts bisanzwe (bitari pinned) bimara iminsi 10 kuri Firebase.
-- Ubutumwa bw'amagambo (Chat) bumara iminsi 20; amafoto yo muri chat amara iminsi 10.
-- Amakuru ya Profile (izina, username, bio, ifoto ya profile & cover) aguma abitswe gihoraho.
+3. Posts, Media & Messages
+- Regular posts, photos, and videos (unless pinned) are kept on Firebase for 10 days before automatic cleanup.
+- Text chat messages are kept for 20 days; chat photos are kept for 10 days.
+- Profile information (name, username, bio, profile picture, and cover photo) is stored permanently.
 
-4. Umuziki & Uburenganzira
-- Umukoresha agomba kuba afite uburenganzira ku muziki cyangwa amashusho ashyira kuri Story.
-- Ubuyobozi (Admin: kwitondaapacifique@gmail.com) bufite uburenganzira bwo gusiba post, story cyangwa konti irenze ku mategeko.`;
+4. Rights & Moderation
+- Users are responsible for having permission to share any photos or videos they upload.
+- Administration (Admin: kwitondaapacifique@gmail.com) reserves the right to remove any post, story, or account that violates these rules.`;
 
 function canWriteFirestore(): boolean {
   return Boolean(auth.currentUser);
@@ -113,6 +124,38 @@ function toIntMs(val: unknown): number {
   return Number.isFinite(num) && num > 0 ? Math.round(num) : Date.now();
 }
 
+function resolveTimestampMs(serverTs: unknown, fallbackMs: unknown): number {
+  if (
+    serverTs &&
+    typeof serverTs === 'object' &&
+    'toMillis' in serverTs &&
+    typeof (serverTs as { toMillis?: unknown }).toMillis === 'function'
+  ) {
+    try {
+      const ms = Number((serverTs as { toMillis: () => number }).toMillis());
+      if (Number.isFinite(ms) && ms > 0) return Math.round(ms);
+    } catch {
+      // Fallback below
+    }
+  }
+  return toIntMs(fallbackMs);
+}
+
+function cleanStringList(arr: unknown, maxLen = 500): string[] {
+  if (!Array.isArray(arr)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of arr) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= maxLen) break;
+  }
+  return out;
+}
+
 export function formatFirestoreWriteError(error: unknown): string {
   const code = (error as { code?: string })?.code || '';
   const message = error instanceof Error ? error.message : String(error || '');
@@ -124,6 +167,9 @@ export function formatFirestoreWriteError(error: unknown): string {
   }
   if (code === 'unavailable' || message.toLowerCase().includes('offline')) {
     return 'No connection to Firebase right now. Check your internet and try again.';
+  }
+  if (code === 'deadline-exceeded' || message.toLowerCase().includes('timeout')) {
+    return 'Sending took too long. Check your internet and tap Retry.';
   }
   if (code === 'invalid-argument' || message.includes('exceeds the maximum allowed size')) {
     return 'This photo or post is too large for direct database sync. Try a smaller image.';
@@ -269,13 +315,10 @@ function mapPublicProfile(id: string, data: Record<string, unknown>): UserProfil
     combination: String(data.combination || ''),
     avatar: String(data.avatarUrl || ''),
     coverPhoto: data.coverPhotoUrl ? String(data.coverPhotoUrl) : null,
-    followers: Array.isArray(data.followers)
-      ? (data.followers as unknown[]).map(String).slice(0, 500)
-      : [],
-    following: Array.isArray(data.following)
-      ? (data.following as unknown[]).map(String).slice(0, 500)
-      : [],
+    followers: cleanStringList(data.followers, 500),
+    following: cleanStringList(data.following, 500),
     verified: Boolean(data.verified),
+    monetized: Boolean(data.monetized),
     lastActive: toIntMs(data.lastActiveMs),
     isAdmin: ['lycee_de_ruhango', 'ikirezi_admin'].includes(
       String(data.username || '').toLowerCase()
@@ -363,13 +406,15 @@ function mapPostDoc(id: string, data: Record<string, unknown>): PostItem {
     poll,
     reactions,
     reposts: Math.max(0, Math.round(Number(data.reposts || 0))),
+    repostedBy: Array.isArray(data.repostedBy) ? (data.repostedBy as unknown[]).map(String) : [],
     repostedFrom,
     pinned: Boolean(data.pinned),
     likedBy: Array.isArray(data.likedBy) ? (data.likedBy as unknown[]).map(String) : [],
+    viewedBy: Array.isArray(data.viewedBy) ? (data.viewedBy as unknown[]).map(String) : [],
     bookmarkedBy: Array.isArray(data.bookmarkedBy)
       ? (data.bookmarkedBy as unknown[]).map(String)
       : [],
-    createdAt: toIntMs(data.createdAtMs),
+    createdAt: resolveTimestampMs(data.createdAt, data.createdAtMs),
     comments,
   };
 }
@@ -385,8 +430,8 @@ function mapStoryDoc(id: string, data: Record<string, unknown>): StoryItem {
     src: String(data.mediaUrl || ''),
     storagePath: data.storagePath ? String(data.storagePath) : null,
     caption: String(data.caption || ''),
-    createdAt: toIntMs(data.createdAtMs),
-    seenBy: Array.isArray(data.seenBy) ? (data.seenBy as unknown[]).map(String) : [],
+    createdAt: resolveTimestampMs(data.createdAt, data.createdAtMs),
+    seenBy: cleanStringList(data.seenBy, 500),
     likedBy: Array.isArray(data.likedBy) ? (data.likedBy as unknown[]).map(String) : [],
     durationSec: typeof data.durationSec === 'number' ? data.durationSec : undefined,
     privacy,
@@ -410,10 +455,16 @@ function formatClock(ts: number): string {
   return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
-function mapMessageDoc(id: string, data: Record<string, unknown>): ChatMessage {
-  const createdAt = toIntMs(data.createdAtMs);
+function mapMessageDoc(
+  id: string,
+  data: Record<string, unknown>,
+  deliveryPending = false
+): ChatMessage {
+  const createdAt = resolveTimestampMs(data.createdAt, data.createdAtMs);
   const rawImg = typeof data.mediaUrl === 'string' && data.mediaUrl ? data.mediaUrl : null;
   const expiredByAge = Boolean(rawImg && Date.now() - createdAt >= MEDIA_POST_TTL_MS);
+  const seen = Boolean(data.seen);
+  const delivered = seen || Boolean(data.delivered);
   return {
     id: String(data.id || id),
     sender: String(data.senderId || ''),
@@ -424,7 +475,11 @@ function mapMessageDoc(id: string, data: Record<string, unknown>): ChatMessage {
     storagePath: data.storagePath ? String(data.storagePath) : null,
     sticker: data.sticker ? String(data.sticker) : null,
     replyTo: data.replyTo ? String(data.replyTo) : null,
-    seen: Boolean(data.seen),
+    delivered,
+    deliveredAtMs: typeof data.deliveredAtMs === 'number' && data.deliveredAtMs > 0 ? data.deliveredAtMs : undefined,
+    seen,
+    seenAtMs: typeof data.seenAtMs === 'number' && data.seenAtMs > 0 ? data.seenAtMs : undefined,
+    deliveryPending,
     time: formatClock(createdAt),
     createdAt,
   };
@@ -438,7 +493,7 @@ function mapAnnouncementDoc(id: string, data: Record<string, unknown>): Announce
     priority: data.priority === 'urgent' ? 'urgent' : 'info',
     authorId: String(data.authorId || ''),
     authorName: String(data.authorName || 'Lycée de Ruhango'),
-    createdAt: toIntMs(data.createdAtMs),
+    createdAt: resolveTimestampMs(data.createdAt, data.createdAtMs),
   };
 }
 
@@ -455,17 +510,49 @@ function mapVerificationDoc(id: string, data: Record<string, unknown>): Verifica
         : data.status === 'rejected'
           ? 'rejected'
           : 'pending',
-    createdAt: toIntMs(data.createdAtMs),
+    createdAt: resolveTimestampMs(data.createdAt, data.createdAtMs),
   };
 }
 
 // ---------- Real-time onSnapshot listeners ----------
 
+export interface FollowEdge {
+  id: string;
+  followerId: string;
+  targetId: string;
+}
+
+export function subscribeFollows(
+  onChange: (edges: FollowEdge[]) => void,
+  onError?: (msg: string) => void
+): Unsubscribe {
+  const q = query(collection(db, 'follows'), limit(1000));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const edges: FollowEdge[] = snap.docs
+        .map((d) => {
+          const data = d.data();
+          return {
+            id: String(data.id || d.id),
+            followerId: String(data.followerId || ''),
+            targetId: String(data.targetId || ''),
+          };
+        })
+        .filter((e) => Boolean(e.followerId && e.targetId && e.followerId !== e.targetId));
+      onChange(edges);
+    },
+    (err) => {
+      onError?.(formatFirestoreWriteError(err));
+    }
+  );
+}
+
 export function subscribePublicProfiles(
   onChange: (profiles: UserProfile[]) => void,
   onError?: (msg: string) => void
 ): Unsubscribe {
-  const q = query(collection(db, 'publicProfiles'), limit(200));
+  const q = query(collection(db, 'publicProfiles'), limit(350));
   return onSnapshot(
     q,
     (snap) => {
@@ -590,6 +677,22 @@ export function subscribeVerificationRequests(
  * Listens to BOTH messages sent by `uid` and messages received by `uid`
  * so Firestore list rules are strictly satisfied for non-admin accounts.
  */
+function isHardFirestoreError(err: unknown): boolean {
+  const code = (err as { code?: string })?.code || '';
+  return (
+    code === 'permission-denied' ||
+    code === 'failed-precondition' ||
+    code === 'resource-exhausted' ||
+    code === 'unauthenticated'
+  );
+}
+
+type MsgDocLike = {
+  id: string;
+  data: () => Record<string, unknown>;
+  metadata?: { hasPendingWrites?: boolean };
+};
+
 export function subscribeUserMessages(
   uid: string,
   onChange: (messages: ChatMessage[]) => void,
@@ -609,17 +712,51 @@ export function subscribeUserMessages(
     onChange(list);
   };
 
-  const sentQ = query(collection(db, 'messages'), where('senderId', '==', uid), limit(150));
-  const recvQ = query(collection(db, 'messages'), where('receiverId', '==', uid), limit(150));
+  const sentQ = query(collection(db, 'messages'), where('senderId', '==', uid), limit(500));
+  const recvQ = query(collection(db, 'messages'), where('receiverId', '==', uid), limit(500));
+
+  const applyDocs = (
+    target: Map<string, ChatMessage>,
+    docs: MsgDocLike[],
+    fromCache: boolean,
+    isServerRead = false
+  ) => {
+    // Never wipe already-loaded messages with an empty offline cache snapshot during reconnect/update
+    if (fromCache && docs.length === 0 && target.size > 0) return;
+    target.clear();
+    docs.forEach((d) => {
+      const pending = isServerRead ? false : Boolean(d.metadata?.hasPendingWrites);
+      target.set(d.id, mapMessageDoc(d.id, d.data(), pending));
+    });
+    emit();
+  };
+
+  const syncFromServer = () => {
+    getDocsFromServer(sentQ)
+      .then((snap) => applyDocs(sentMap, snap.docs as MsgDocLike[], false, true))
+      .catch((err) => {
+        if (isHardFirestoreError(err)) onError?.(formatFirestoreWriteError(err));
+      });
+    getDocsFromServer(recvQ)
+      .then((snap) => applyDocs(recvMap, snap.docs as MsgDocLike[], false, true))
+      .catch((err) => {
+        if (isHardFirestoreError(err)) onError?.(formatFirestoreWriteError(err));
+      });
+  };
+
+  syncFromServer();
+
+  const onOnline = () => syncFromServer();
+  const onVisibility = () => {
+    if (!document.hidden) syncFromServer();
+  };
+  window.addEventListener('online', onOnline);
+  document.addEventListener('visibilitychange', onVisibility);
 
   const unsubSent = onSnapshot(
     sentQ,
     (snap) => {
-      sentMap.clear();
-      snap.docs.forEach((d) => {
-        sentMap.set(d.id, mapMessageDoc(d.id, d.data() as Record<string, unknown>));
-      });
-      emit();
+      applyDocs(sentMap, snap.docs as MsgDocLike[], snap.metadata.fromCache, false);
     },
     (err) => onError?.(formatFirestoreWriteError(err))
   );
@@ -627,18 +764,112 @@ export function subscribeUserMessages(
   const unsubRecv = onSnapshot(
     recvQ,
     (snap) => {
-      recvMap.clear();
-      snap.docs.forEach((d) => {
-        recvMap.set(d.id, mapMessageDoc(d.id, d.data() as Record<string, unknown>));
-      });
-      emit();
+      applyDocs(recvMap, snap.docs as MsgDocLike[], snap.metadata.fromCache, false);
     },
     (err) => onError?.(formatFirestoreWriteError(err))
   );
 
   return () => {
+    window.removeEventListener('online', onOnline);
+    document.removeEventListener('visibilitychange', onVisibility);
     unsubSent();
     unsubRecv();
+  };
+}
+
+/**
+ * Direct two-way listener for the currently open chat pair.
+ * Uses equality-only filters (no composite index needed) + periodic server refresh
+ * while visible so both users see messages & receipts reliably.
+ */
+export function subscribeDirectConversation(
+  myUid: string,
+  peerUid: string,
+  onChange: (messages: ChatMessage[]) => void,
+  onError?: (msg: string) => void
+): Unsubscribe {
+  const outMap = new Map<string, ChatMessage>();
+  const inMap = new Map<string, ChatMessage>();
+
+  const emit = () => {
+    const merged = new Map<string, ChatMessage>();
+    outMap.forEach((m, k) => merged.set(k, m));
+    inMap.forEach((m, k) => merged.set(k, m));
+    const now = Date.now();
+    const list = Array.from(merged.values())
+      .filter((m) => now - m.createdAt < CHAT_TEXT_TTL_MS)
+      .sort((a, b) => a.createdAt - b.createdAt);
+    onChange(list);
+  };
+
+  const outQ = query(
+    collection(db, 'messages'),
+    where('senderId', '==', myUid),
+    where('receiverId', '==', peerUid)
+  );
+  const inQ = query(
+    collection(db, 'messages'),
+    where('senderId', '==', peerUid),
+    where('receiverId', '==', myUid)
+  );
+
+  const applyDocs = (
+    target: Map<string, ChatMessage>,
+    docs: MsgDocLike[],
+    fromCache: boolean,
+    isServerRead = false
+  ) => {
+    if (fromCache && docs.length === 0 && target.size > 0) return;
+    target.clear();
+    docs.forEach((d) => {
+      const pending = isServerRead ? false : Boolean(d.metadata?.hasPendingWrites);
+      target.set(d.id, mapMessageDoc(d.id, d.data(), pending));
+    });
+    emit();
+  };
+
+  const syncFromServer = () => {
+    getDocsFromServer(outQ)
+      .then((snap) => applyDocs(outMap, snap.docs as MsgDocLike[], false, true))
+      .catch((err) => {
+        if (isHardFirestoreError(err)) onError?.(formatFirestoreWriteError(err));
+      });
+    getDocsFromServer(inQ)
+      .then((snap) => applyDocs(inMap, snap.docs as MsgDocLike[], false, true))
+      .catch((err) => {
+        if (isHardFirestoreError(err)) onError?.(formatFirestoreWriteError(err));
+      });
+  };
+
+  syncFromServer();
+  const pollTimer = window.setInterval(() => {
+    if (!document.hidden) syncFromServer();
+  }, 5000);
+
+  const onOnline = () => syncFromServer();
+  const onVisibility = () => {
+    if (!document.hidden) syncFromServer();
+  };
+  window.addEventListener('online', onOnline);
+  document.addEventListener('visibilitychange', onVisibility);
+
+  const unsubOut = onSnapshot(
+    outQ,
+    (snap) => applyDocs(outMap, snap.docs as MsgDocLike[], snap.metadata.fromCache, false),
+    (err) => onError?.(formatFirestoreWriteError(err))
+  );
+  const unsubIn = onSnapshot(
+    inQ,
+    (snap) => applyDocs(inMap, snap.docs as MsgDocLike[], snap.metadata.fromCache, false),
+    (err) => onError?.(formatFirestoreWriteError(err))
+  );
+
+  return () => {
+    window.clearInterval(pollTimer);
+    window.removeEventListener('online', onOnline);
+    document.removeEventListener('visibilitychange', onVisibility);
+    unsubOut();
+    unsubIn();
   };
 }
 
@@ -669,31 +900,46 @@ export function subscribeAllMessagesForAdmin(
  * combination, avatar, or cover photo! It only touches lastActiveMs (and
  * auto-promotes kwitondaapacifique@gmail.com to verified official Lycée).
  */
+const inflightEnsureProfile = new Map<string, Promise<void>>();
+
 export async function ensurePublicProfileExists(user: UserProfile): Promise<void> {
   const fbUser = auth.currentUser;
   if (!fbUser || fbUser.uid !== user.id) return;
-  const admin = isAdminEmail(fbUser.email) && fbUser.emailVerified;
-  const docRef = doc(db, 'publicProfiles', user.id);
-  const snap = await getDoc(docRef);
 
-  if (!snap.exists()) {
-    await syncPublicProfileToFirestore(user);
-    return;
+  const existingPromise = inflightEnsureProfile.get(user.id);
+  if (existingPromise) {
+    return existingPromise;
   }
 
-  const data = snap.data();
-  const patch: Record<string, unknown> = {
-    lastActiveMs: Math.round(Date.now()),
-    updatedAt: serverTimestamp(),
-  };
-  if (admin) {
-    if (data.verified !== true) patch.verified = true;
-    if (String(data.name || '') !== 'Lycée de Ruhango') patch.name = 'Lycée de Ruhango';
-    if (String(data.username || '').toLowerCase() !== 'lycee_de_ruhango') {
-      patch.username = 'lycee_de_ruhango';
+  const run = (async () => {
+    const admin = isAdminEmail(fbUser.email) && fbUser.emailVerified;
+    const docRef = doc(db, 'publicProfiles', user.id);
+    const snap = await getDoc(docRef);
+
+    if (!snap.exists()) {
+      await syncPublicProfileToFirestore(user);
+      return;
     }
-  }
-  await updateDoc(docRef, patch).catch(() => {});
+
+    const data = snap.data();
+    const patch: Record<string, unknown> = {
+      lastActiveMs: Math.round(Date.now()),
+      updatedAt: serverTimestamp(),
+    };
+    if (admin) {
+      if (data.verified !== true) patch.verified = true;
+      if (String(data.name || '') !== 'Lycée de Ruhango') patch.name = 'Lycée de Ruhango';
+      if (String(data.username || '').toLowerCase() !== 'lycee_de_ruhango') {
+        patch.username = 'lycee_de_ruhango';
+      }
+    }
+    await updateDoc(docRef, patch).catch(() => {});
+  })().finally(() => {
+    inflightEnsureProfile.delete(user.id);
+  });
+
+  inflightEnsureProfile.set(user.id, run);
+  return run;
 }
 
 export async function syncPublicProfileToFirestore(user: UserProfile): Promise<void> {
@@ -734,9 +980,10 @@ export async function syncPublicProfileToFirestore(user: UserProfile): Promise<v
       combination: safeCombo,
       avatarUrl,
       coverPhotoUrl,
-      followers: (user.followers || []).slice(0, 500),
-      following: (user.following || []).slice(0, 500),
+      followers: cleanStringList(user.followers, 500),
+      following: cleanStringList(user.following, 500),
       verified: admin,
+      monetized: false,
       lastActiveMs: Math.round(Date.now()),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -784,50 +1031,38 @@ export async function touchUserLastActive(uid: string): Promise<void> {
   }
 }
 
-export async function updateFollowRelationInFirestore(
+export async function setFollowRelationInFirestore(
   meId: string,
   targetId: string,
-  willFollow: boolean,
-  meFallback?: UserProfile
+  willFollow: boolean
 ): Promise<void> {
   if (!canWriteFirestore() || auth.currentUser?.uid !== meId) {
     throw new Error('Please sign in to follow classmates.');
   }
-  const meRef = doc(db, 'publicProfiles', meId);
-  const targetRef = doc(db, 'publicProfiles', targetId);
-
-  let meSnap = await getDoc(meRef);
-  if (!meSnap.exists() && meFallback) {
-    await syncPublicProfileToFirestore(meFallback);
-    meSnap = await getDoc(meRef);
+  if (!targetId || targetId === meId) {
+    throw new Error('Cannot follow this account.');
   }
-  if (!meSnap.exists()) {
-    throw new Error('Your online profile could not be loaded. Refresh and try again.');
-  }
-
-  const targetSnap = await getDoc(targetRef);
-  if (!targetSnap.exists()) {
-    throw new Error('This account does not exist online yet.');
-  }
-
-  await updateDoc(meRef, {
-    following: willFollow ? arrayUnion(targetId) : arrayRemove(targetId),
-    updatedAt: serverTimestamp(),
-  });
-
-  try {
-    await updateDoc(targetRef, {
-      followers: willFollow ? arrayUnion(meId) : arrayRemove(meId),
-      updatedAt: serverTimestamp(),
+  const followId = `${meId}__${targetId}`;
+  const ref = doc(db, 'follows', followId);
+  if (willFollow) {
+    await setDoc(ref, {
+      id: followId,
+      followerId: meId,
+      targetId,
+      createdAt: serverTimestamp(),
     });
-  } catch (err) {
-    // Revert my following list if target followers update fails
-    await updateDoc(meRef, {
-      following: willFollow ? arrayRemove(targetId) : arrayUnion(targetId),
-      updatedAt: serverTimestamp(),
-    }).catch(() => {});
-    throw err;
+  } else {
+    await deleteDoc(ref);
   }
+}
+
+export async function updateFollowRelationInFirestore(
+  meId: string,
+  targetId: string,
+  willFollow: boolean,
+  _meFallback?: UserProfile
+): Promise<void> {
+  await setFollowRelationInFirestore(meId, targetId, willFollow);
 }
 
 // ---------- Post Writes ----------
@@ -872,8 +1107,10 @@ export async function syncPostToFirestore(post: PostItem): Promise<void> {
     poll: post.poll || null,
     reactions: post.reactions || {},
     reposts: Math.max(0, Math.round(post.reposts || 0)),
+    repostedBy: (post.repostedBy || []).slice(0, 500),
     repostedFrom: post.repostedFrom || null,
     likedBy: (post.likedBy || []).slice(0, 500),
+    viewedBy: (post.viewedBy || []).slice(0, 500),
     bookmarkedBy: (post.bookmarkedBy || []).slice(0, 500),
     comments: (post.comments || []).slice(-200),
     pinned: Boolean(post.pinned),
@@ -916,6 +1153,8 @@ export async function updatePostEngagementInFirestore(
   postId: string,
   patch: {
     likedBy?: string[];
+    viewedBy?: string[];
+    repostedBy?: string[];
     bookmarkedBy?: string[];
     reactions?: Record<string, string[]>;
     comments?: PostComment[];
@@ -930,12 +1169,26 @@ export async function updatePostEngagementInFirestore(
     updatedAt: serverTimestamp(),
   };
   if (patch.likedBy !== undefined) data.likedBy = patch.likedBy.slice(0, 500);
+  if (patch.viewedBy !== undefined) data.viewedBy = patch.viewedBy.slice(0, 500);
+  if (patch.repostedBy !== undefined) data.repostedBy = patch.repostedBy.slice(0, 500);
   if (patch.bookmarkedBy !== undefined) data.bookmarkedBy = patch.bookmarkedBy.slice(0, 500);
   if (patch.reactions !== undefined) data.reactions = patch.reactions;
   if (patch.comments !== undefined) data.comments = patch.comments.slice(-200);
   if (patch.poll !== undefined) data.poll = patch.poll;
   if (patch.reposts !== undefined) data.reposts = Math.max(0, Math.round(patch.reposts));
   await updateDoc(doc(db, 'posts', postId), data);
+}
+
+export async function recordPostViewInFirestore(postId: string, userId: string): Promise<void> {
+  if (!canWriteFirestore() || !userId) return;
+  try {
+    await updateDoc(doc(db, 'posts', postId), {
+      viewedBy: arrayUnion(userId),
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Ignore transient viewer write errors
+  }
 }
 
 export async function deletePostFromFirestore(
@@ -1035,34 +1288,78 @@ export async function deleteStoryFromFirestore(
 
 export async function syncMessageToFirestore(msg: ChatMessage): Promise<void> {
   if (!canWriteFirestore() || !auth.currentUser || msg.sender !== auth.currentUser.uid) {
-    throw new Error('Please verify your email to send messages online.');
+    throw new Error('Please sign in again to send messages online.');
+  }
+  if (!msg.receiver || !/^[a-zA-Z0-9_-]{1,128}$/.test(msg.receiver)) {
+    throw new Error('Invalid recipient account.');
   }
   const mediaUrl = safeMediaField(msg.image);
   const createdAtMs = toIntMs(msg.createdAt);
-  await setDoc(doc(db, 'messages', msg.id), {
+  const payload = {
     id: msg.id,
     senderId: msg.sender,
     receiverId: msg.receiver,
-    text: (msg.text || '').slice(0, 1500),
+    text: (msg.text || '').slice(0, 1400),
     mediaUrl,
     imageExpired: Boolean(msg.imageExpired),
     storagePath: safeStoragePath(msg.storagePath),
     sticker: (msg.sticker || '').slice(0, 40),
-    replyTo: (msg.replyTo || '').slice(0, 200),
+    replyTo: (msg.replyTo || '').slice(0, 180),
+    delivered: false,
+    deliveredAtMs: 0,
     seen: false,
+    seenAtMs: 0,
     createdAtMs,
     mediaExpiresAtMs: mediaUrl ? Math.round(createdAtMs + MEDIA_POST_TTL_MS) : 0,
     expiresAtMs: Math.round(createdAtMs + CHAT_TEXT_TTL_MS),
     createdAt: serverTimestamp(),
-  });
+  };
+
+  const msgRef = doc(db, 'messages', msg.id);
+  try {
+    await withTimeout(setDoc(msgRef, payload), 15_000);
+  } catch (err) {
+    const code = (err as { code?: string })?.code || '';
+    const message = err instanceof Error ? err.message : '';
+    if (
+      code === 'unavailable' ||
+      code === 'deadline-exceeded' ||
+      code === 'aborted' ||
+      message.includes('timeout')
+    ) {
+      await new Promise((r) => window.setTimeout(r, 450));
+      await withTimeout(setDoc(msgRef, payload), 15_000);
+      return;
+    }
+    console.error('Message write failed:', code, err);
+    throw err;
+  }
+}
+
+export async function markMessageDeliveredInFirestore(messageId: string): Promise<void> {
+  if (!canWriteFirestore()) return;
+  try {
+    await updateDoc(doc(db, 'messages', messageId), {
+      delivered: true,
+      deliveredAtMs: Math.round(Date.now()),
+    });
+  } catch {
+    // Ignore transient errors (will retry on next sync)
+  }
 }
 
 export async function markMessageSeenInFirestore(messageId: string): Promise<void> {
   if (!canWriteFirestore()) return;
+  const now = Math.round(Date.now());
   try {
-    await updateDoc(doc(db, 'messages', messageId), { seen: true });
+    await updateDoc(doc(db, 'messages', messageId), {
+      delivered: true,
+      deliveredAtMs: now,
+      seen: true,
+      seenAtMs: now,
+    });
   } catch {
-    // Ignore transient errors
+    // Ignore transient errors (will retry on next sync)
   }
 }
 
@@ -1256,6 +1553,15 @@ export async function deleteUserAccountFromFirestore(
     if (sp) await deleteStoragePath(sp);
     await deleteDoc(d.ref);
     result.deletedMessages += 1;
+  }
+
+  // Delete follow edges involving this user
+  const [fSentSnap, fRecvSnap] = await Promise.all([
+    getDocs(query(collection(db, 'follows'), where('followerId', '==', targetUserId), limit(300))),
+    getDocs(query(collection(db, 'follows'), where('targetId', '==', targetUserId), limit(300))),
+  ]);
+  for (const d of [...fSentSnap.docs, ...fRecvSnap.docs]) {
+    await deleteDoc(d.ref).catch(() => {});
   }
 
   // Delete note, verification request, public profile, and private user metadata
@@ -1592,3 +1898,122 @@ export async function deleteAppGuideFromFirestore(
   if (storagePath) await deleteStoragePath(storagePath);
   await deleteDoc(doc(db, 'appGuides', id));
 }
+
+// ---------- Monetization & Payouts ----------
+
+export async function setMonetizedInFirestore(
+  userId: string,
+  monetized: boolean
+): Promise<void> {
+  if (!canWriteAsAdmin()) {
+    throw new Error('Admin sign-in with verified email is required.');
+  }
+  await updateDoc(doc(db, 'publicProfiles', userId), {
+    monetized: Boolean(monetized),
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export function subscribeMonetizationConfig(
+  onChange: (cfg: MonetizationConfig) => void,
+  onError?: (msg: string) => void
+): Unsubscribe {
+  return onSnapshot(
+    doc(db, 'appSettings', 'monetization'),
+    (snap) => {
+      if (!snap.exists()) {
+        onChange(DEFAULT_MONETIZATION_CONFIG);
+        return;
+      }
+      const d = snap.data();
+      onChange({
+        ratePerView: Math.max(0, Number(d.ratePerView ?? DEFAULT_MONETIZATION_CONFIG.ratePerView)),
+        ratePerLike: Math.max(0, Number(d.ratePerLike ?? DEFAULT_MONETIZATION_CONFIG.ratePerLike)),
+        topPostBonus: Math.max(0, Number(d.topPostBonus ?? DEFAULT_MONETIZATION_CONFIG.topPostBonus)),
+        currency: String(d.currency || 'RWF').slice(0, 12),
+        payoutNote: String(d.payoutNote || DEFAULT_MONETIZATION_CONFIG.payoutNote).slice(0, 300),
+        updatedAtMs: toIntMs(d.updatedAtMs || 0),
+      });
+    },
+    (err) => onError?.(formatFirestoreWriteError(err))
+  );
+}
+
+export async function saveMonetizationConfigInFirestore(
+  cfg: Omit<MonetizationConfig, 'updatedAtMs'>
+): Promise<void> {
+  if (!canWriteAsAdmin()) {
+    throw new Error('Admin sign-in with verified email is required.');
+  }
+  await setDoc(doc(db, 'appSettings', 'monetization'), {
+    ratePerView: Math.max(0, Math.round(Number(cfg.ratePerView || 0) * 100) / 100),
+    ratePerLike: Math.max(0, Math.round(Number(cfg.ratePerLike || 0) * 100) / 100),
+    topPostBonus: Math.max(0, Math.round(Number(cfg.topPostBonus || 0))),
+    currency: (cfg.currency || 'RWF').trim().slice(0, 12) || 'RWF',
+    payoutNote: (cfg.payoutNote || '').trim().slice(0, 300),
+    updatedBy: auth.currentUser?.uid || '',
+    updatedAtMs: Math.round(Date.now()),
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export function subscribePayoutRecords(
+  userId: string,
+  isAdmin: boolean,
+  onChange: (records: PayoutRecord[]) => void,
+  onError?: (msg: string) => void
+): Unsubscribe {
+  const q = isAdmin
+    ? query(collection(db, 'payoutRecords'), orderBy('createdAtMs', 'desc'), limit(200))
+    : query(
+        collection(db, 'payoutRecords'),
+        where('userId', '==', userId),
+        limit(100)
+      );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items: PayoutRecord[] = snap.docs
+        .map((docSnap) => {
+          const d = docSnap.data();
+          return {
+            id: String(d.id || docSnap.id),
+            userId: String(d.userId || ''),
+            amount: Math.max(0, Number(d.amount || 0)),
+            currency: String(d.currency || 'RWF'),
+            postId: d.postId ? String(d.postId) : '',
+            note: String(d.note || ''),
+            createdAt: toIntMs(d.createdAtMs),
+          };
+        })
+        .sort((a, b) => b.createdAt - a.createdAt);
+      onChange(items);
+    },
+    (err) => onError?.(formatFirestoreWriteError(err))
+  );
+}
+
+export async function createPayoutRecordInFirestore(record: PayoutRecord): Promise<void> {
+  if (!canWriteAsAdmin()) {
+    throw new Error('Admin sign-in with verified email is required.');
+  }
+  await setDoc(doc(db, 'payoutRecords', record.id), {
+    id: record.id,
+    userId: record.userId,
+    amount: Math.max(1, Math.round(record.amount)),
+    currency: (record.currency || 'RWF').trim().slice(0, 12) || 'RWF',
+    postId: (record.postId || '').slice(0, 128),
+    note: (record.note || '').trim().slice(0, 240),
+    createdAtMs: toIntMs(record.createdAt),
+    createdBy: auth.currentUser?.uid || '',
+    createdAt: serverTimestamp(),
+  });
+}
+
+export async function deletePayoutRecordInFirestore(payoutId: string): Promise<void> {
+  if (!canWriteAsAdmin()) {
+    throw new Error('Admin sign-in with verified email is required.');
+  }
+  await deleteDoc(doc(db, 'payoutRecords', payoutId));
+}
+

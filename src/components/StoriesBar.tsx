@@ -6,7 +6,6 @@ import {
   Heart,
   MessageSquareText,
   MoreHorizontal,
-  Music,
   Pencil,
   Play,
   Plus,
@@ -14,8 +13,6 @@ import {
   ShieldBan,
   Trash2,
   User,
-  Volume2,
-  VolumeX,
   X,
 } from 'lucide-react';
 import { UserAvatar, VerifiedBadge } from './BrandMark';
@@ -190,7 +187,7 @@ export function NotesAndStoriesBar({
 
           {groupedStoryUsers.length === 0 && (
             <div className="flex items-center text-xs text-slate-400 pl-1">
-              No active stories. Photo + audio: 24h · Video: 12h.
+              No active stories. Photo: 24h · Video: 12h (max 10 MB).
             </div>
           )}
         </div>
@@ -291,15 +288,12 @@ export function StoryViewerModal({
   const [typingPaused, setTypingPaused] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [viewersOpen, setViewersOpen] = useState(false);
-  const [muted, setMuted] = useState(false);
-  const [audioBlocked, setAudioBlocked] = useState(false);
   const [editing, setEditing] = useState(false);
   const [editDraft, setEditDraft] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [reply, setReply] = useState('');
   const touchStartX = useRef(0);
   const timerRef = useRef<number | null>(null);
-  const audioRef = useRef<HTMLAudioElement | null>(null);
   const story = stories[activeIndex];
 
   useEffect(() => {
@@ -310,26 +304,11 @@ export function StoryViewerModal({
     setViewersOpen(false);
     setEditing(false);
     setConfirmDelete(false);
-    setAudioBlocked(false);
   }, [story?.id]);
 
   const modalPaused =
     paused || typingPaused || menuOpen || viewersOpen || editing || confirmDelete;
   const storyDurationSec = Math.max(3, Math.min(30, story?.durationSec || 6));
-
-  useEffect(() => {
-    const el = audioRef.current;
-    if (!el || !story?.musicUrl || story.hasMixedAudio) return;
-    if (modalPaused) {
-      el.pause();
-      return;
-    }
-    el.muted = muted;
-    el.volume = 1;
-    el.play()
-      .then(() => setAudioBlocked(false))
-      .catch(() => setAudioBlocked(true));
-  }, [story?.id, story?.musicUrl, story?.hasMixedAudio, modalPaused, muted]);
 
   useEffect(() => {
     if (!story || story.mediaType === 'video' || modalPaused) {
@@ -412,17 +391,6 @@ export function StoryViewerModal({
         onTouchStart={handleTouchStart}
         onTouchEnd={handleTouchEnd}
       >
-        {/* Synchronized external audio track */}
-        {story.musicUrl && !story.hasMixedAudio && (
-          <audio
-            ref={audioRef}
-            src={story.musicUrl}
-            autoPlay
-            loop
-            muted={muted}
-            className="hidden"
-          />
-        )}
 
         {/* Top bar & segments */}
         <div className="absolute top-0 inset-x-0 z-20 p-3 bg-gradient-to-b from-black/75 to-transparent">
@@ -470,31 +438,12 @@ export function StoryViewerModal({
                   <span>{timeAgo(story.createdAt)}</span>
                   <span>· {story.mediaType === 'video' ? '12h' : '24h'}</span>
                   {isOwner && <span>· {audienceLabel}</span>}
-                  {story.musicLabel && (
-                    <span className="inline-flex items-center gap-1 text-sky-300 truncate max-w-[140px]">
-                      <Music className="w-2.5 h-2.5 shrink-0" />
-                      <span className="truncate">{story.musicLabel}</span>
-                    </span>
-                  )}
                   {modalPaused && <span>· Paused</span>}
                 </div>
               </div>
             </button>
 
             <div className="flex items-center gap-1.5 shrink-0" onMouseDown={(e) => e.stopPropagation()}>
-              {(story.musicUrl || story.hasMixedAudio) && (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setMuted((m) => !m);
-                  }}
-                  className="w-9 h-9 rounded-full bg-black/45 text-white flex items-center justify-center hover:bg-black/70 tap-bounce"
-                  aria-label={muted ? 'Unmute' : 'Mute'}
-                >
-                  {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
-                </button>
-              )}
               {/* Three-dot menu */}
               <div className="relative">
                 <button
@@ -503,87 +452,112 @@ export function StoryViewerModal({
                     e.stopPropagation();
                     setMenuOpen((v) => !v);
                   }}
-                  className="w-9 h-9 rounded-full bg-black/45 text-white flex items-center justify-center hover:bg-black/70 tap-bounce"
+                  className="w-11 h-11 rounded-full bg-black/50 text-white flex items-center justify-center hover:bg-black/75 tap-bounce"
                   aria-label="Story options"
                 >
-                  <MoreHorizontal className="w-4 h-4" />
+                  <MoreHorizontal className="w-5 h-5" />
                 </button>
                 {menuOpen && (
-                  <div className="absolute right-0 top-10 z-30 w-44 bg-white dark:bg-[#171E2E] border border-slate-200 dark:border-slate-700 rounded-2xl shadow-xl py-1.5 menu-pop">
-                    {isOwner ? (
-                      <>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setMenuOpen(false);
-                            setEditDraft(story.caption || '');
-                            setEditing(true);
-                          }}
-                          className="w-full px-3.5 py-2.5 text-left text-xs font-medium text-[#0066FF] dark:text-[#60A5FA] hover:bg-blue-50 dark:hover:bg-blue-950/30 flex items-center gap-2"
-                        >
-                          <Pencil className="w-3.5 h-3.5" />
-                          <span>Edit Caption</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setMenuOpen(false);
-                            setConfirmDelete(true);
-                          }}
-                          className="w-full px-3.5 py-2.5 text-left text-xs font-semibold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 flex items-center gap-2"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                          <span>Delete Story</span>
-                        </button>
-                      </>
-                    ) : (
-                      <>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setMenuOpen(false);
-                            onClose();
-                            onOpenProfile(story.userId);
-                          }}
-                          className="w-full px-3.5 py-2.5 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
-                        >
-                          <User className="w-3.5 h-3.5 text-slate-400" />
-                          <span>View Profile</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setMenuOpen(false);
-                            onClose();
-                            onOpenChat(story.userId);
-                          }}
-                          className="w-full px-3.5 py-2.5 text-left text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-2"
-                        >
-                          <MessageSquareText className="w-3.5 h-3.5 text-slate-400" />
-                          <span>Message Author</span>
-                        </button>
-                        {onBlockAuthor && (
+                  <>
+                    <div
+                      className="sm:hidden fixed inset-0 z-40 bg-black/55 backdrop-blur-[1px]"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setMenuOpen(false);
+                      }}
+                    />
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="fixed sm:absolute inset-x-0 sm:inset-x-auto bottom-0 sm:bottom-auto sm:right-0 sm:top-12 z-50 sm:z-30 sm:w-52 bg-white dark:bg-[#171E2E] border-t sm:border border-slate-200 dark:border-slate-700 rounded-t-3xl sm:rounded-2xl shadow-2xl sm:shadow-xl py-2 sm:py-1.5 pb-[max(1rem,env(safe-area-inset-bottom))] sm:pb-1.5 menu-pop"
+                    >
+                      <div className="sm:hidden w-10 h-1 rounded-full bg-slate-300 dark:bg-slate-600 mx-auto mb-2" />
+                      {isOwner ? (
+                        <>
                           <button
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
                               setMenuOpen(false);
-                              onBlockAuthor(story.userId);
-                              onClose();
+                              setEditDraft(story.caption || '');
+                              setEditing(true);
                             }}
-                            className="w-full px-3.5 py-2.5 text-left text-xs font-semibold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 flex items-center gap-2"
+                            className="w-full px-4 sm:px-3.5 py-3 sm:py-2.5 text-left text-sm sm:text-xs font-medium text-[#0066FF] dark:text-[#60A5FA] hover:bg-blue-50 dark:hover:bg-blue-950/30 flex items-center gap-3 sm:gap-2 min-h-[44px] sm:min-h-0"
                           >
-                            <ShieldBan className="w-3.5 h-3.5" />
-                            <span>Block Author</span>
+                            <Pencil className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                            <span>Edit Caption</span>
                           </button>
-                        )}
-                      </>
-                    )}
-                  </div>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setMenuOpen(false);
+                              setConfirmDelete(true);
+                            }}
+                            className="w-full px-4 sm:px-3.5 py-3 sm:py-2.5 text-left text-sm sm:text-xs font-semibold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 flex items-center gap-3 sm:gap-2 min-h-[44px] sm:min-h-0"
+                          >
+                            <Trash2 className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                            <span>Delete Story</span>
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setMenuOpen(false);
+                              onClose();
+                              onOpenProfile(story.userId);
+                            }}
+                            className="w-full px-4 sm:px-3.5 py-3 sm:py-2.5 text-left text-sm sm:text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-3 sm:gap-2 min-h-[44px] sm:min-h-0"
+                          >
+                            <User className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-slate-400" />
+                            <span>View Profile</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setMenuOpen(false);
+                              onClose();
+                              onOpenChat(story.userId);
+                            }}
+                            className="w-full px-4 sm:px-3.5 py-3 sm:py-2.5 text-left text-sm sm:text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center gap-3 sm:gap-2 min-h-[44px] sm:min-h-0"
+                          >
+                            <MessageSquareText className="w-4 h-4 sm:w-3.5 sm:h-3.5 text-slate-400" />
+                            <span>Message Author</span>
+                          </button>
+                          {onBlockAuthor && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setMenuOpen(false);
+                                onBlockAuthor(story.userId);
+                                onClose();
+                              }}
+                              className="w-full px-4 sm:px-3.5 py-3 sm:py-2.5 text-left text-sm sm:text-xs font-semibold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30 flex items-center gap-3 sm:gap-2 min-h-[44px] sm:min-h-0"
+                            >
+                              <ShieldBan className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+                              <span>Block Author</span>
+                            </button>
+                          )}
+                        </>
+                      )}
+                      <div className="sm:hidden px-4 pt-2">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setMenuOpen(false);
+                          }}
+                          className="w-full py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-sm font-semibold text-slate-700 dark:text-slate-200"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  </>
                 )}
               </div>
 
@@ -593,7 +567,7 @@ export function StoryViewerModal({
                   e.stopPropagation();
                   onClose();
                 }}
-                className="w-9 h-9 rounded-full bg-black/45 text-white flex items-center justify-center hover:bg-black/70 tap-bounce"
+                className="w-10 h-10 rounded-full bg-black/50 text-white flex items-center justify-center hover:bg-black/75 tap-bounce"
                 aria-label="Close story"
               >
                 <X className="w-4 h-4" />
@@ -601,28 +575,6 @@ export function StoryViewerModal({
             </div>
           </div>
         </div>
-
-        {/* Tap-to-play audio pill if browser blocked autoplay */}
-        {story.musicUrl && !story.hasMixedAudio && audioBlocked && !muted && (
-          <button
-            type="button"
-            onMouseDown={(e) => e.stopPropagation()}
-            onClick={(e) => {
-              e.stopPropagation();
-              const el = audioRef.current;
-              if (el) {
-                el.muted = false;
-                el.play()
-                  .then(() => setAudioBlocked(false))
-                  .catch(() => {});
-              }
-            }}
-            className="absolute top-20 left-1/2 -translate-x-1/2 z-30 px-3.5 py-1.5 rounded-full bg-black/75 border border-white/25 text-white text-xs font-semibold flex items-center gap-1.5 shadow-lg tap-bounce"
-          >
-            <Volume2 className="w-3.5 h-3.5 text-sky-300" />
-            <span>Tap to play audio</span>
-          </button>
-        )}
 
         {/* Navigation arrows */}
         {activeIndex > 0 && (
@@ -661,7 +613,7 @@ export function StoryViewerModal({
             className="w-full h-full object-cover"
             playsInline
             autoPlay
-            muted={muted}
+            muted
             controls
             onEnded={() => {
               if (activeIndex + 1 < stories.length) onNavigate(activeIndex + 1);

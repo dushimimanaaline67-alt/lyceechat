@@ -18,8 +18,11 @@ export const QUICK_EMOJIS = [
   '✨',
 ];
 
-export function timeAgo(ts?: number): string {
-  const diff = Math.max(0, Date.now() - (ts || Date.now()));
+export function timeAgo(ts?: number, now = Date.now()): string {
+  if (!ts || !Number.isFinite(ts)) return 'Just now';
+  const diff = Math.max(0, now - ts);
+  const s = Math.floor(diff / 1000);
+  if (s < 45) return 'Just now';
   const m = Math.floor(diff / 60000);
   if (m < 1) return 'Just now';
   if (m < 60) return `${m}m ago`;
@@ -28,15 +31,15 @@ export function timeAgo(ts?: number): string {
   return `${Math.floor(h / 24)}d ago`;
 }
 
-export function daysLeftLabel(createdAt?: number): string {
-  const leftMs = TEN_DAYS_MS - (Date.now() - (createdAt || Date.now()));
+export function daysLeftLabel(createdAt?: number, now = Date.now()): string {
+  const leftMs = TEN_DAYS_MS - (now - (createdAt || now));
   const days = Math.max(1, Math.ceil(leftMs / 86400000));
   return `${days}d left`;
 }
 
-export function formatLastSeen(online: boolean, lastActive?: number): string {
+export function formatLastSeen(online: boolean, lastActive?: number, now = Date.now()): string {
   if (online) return 'Online';
-  return `Last seen ${timeAgo(lastActive)}`;
+  return `Last seen ${timeAgo(lastActive, now)}`;
 }
 
 export function compressImage(

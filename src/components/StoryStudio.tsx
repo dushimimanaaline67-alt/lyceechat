@@ -25,7 +25,6 @@ import {
   Italic,
   Layers,
   Lock,
-  Music,
   Play,
   Plus,
   Redo2,
@@ -38,21 +37,14 @@ import {
   Trash2,
   Type,
   Undo2,
-  Volume2,
-  VolumeX,
   X,
 } from 'lucide-react';
 import { UserAvatar } from './BrandMark';
-import { StoryMusicPanel } from './StoryMusicPanel';
 import {
-  decodeLocalAudioFile,
-  formatAudioTime,
   MAX_STORY_DURATION_SEC,
   MAX_STORY_VIDEO_BYTES,
   MIN_STORY_DURATION_SEC,
-  smartSliceAudioForCloud,
   supportsMediaRecorderMux,
-  type LocalAudioTrack,
 } from '../utils/storyAudio';
 import {
   CANVAS_BG_PRESETS,
@@ -86,15 +78,9 @@ export interface StoryPublishPayload {
   allowedUserIds: string[];
   excludedUserIds: string[];
   bgStyle: string;
-  musicLabel?: string;
-  musicBlob?: Blob | null;
-  musicDataUrl?: string | null;
-  musicStartSec?: number;
-  musicDurationSec?: number;
-  hasMixedAudio?: boolean;
 }
 
-type ToolTab = 'media' | 'text' | 'stickers' | 'music' | 'layers' | 'privacy';
+type ToolTab = 'media' | 'text' | 'stickers' | 'layers' | 'privacy';
 
 interface EditorSnapshot {
   bgId: string;
@@ -150,14 +136,8 @@ export function StoryStudio({
   const [past, setPast] = useState<EditorSnapshot[]>([]);
   const [future, setFuture] = useState<EditorSnapshot[]>([]);
 
-  // Audio state
-  const [tracks, setTracks] = useState<LocalAudioTrack[]>([]);
-  const [activeTrackId, setActiveTrackId] = useState<string | null>(null);
-  const [trimStartSec, setTrimStartSec] = useState<number>(0);
-  const [trimEndSec, setTrimEndSec] = useState<number>(15);
+  // Story duration state
   const [storyDurationSec, setStoryDurationSec] = useState<number>(8);
-  const [uploadAudioAllowed, setUploadAudioAllowed] = useState<boolean>(true);
-  const [importingAudio, setImportingAudio] = useState<boolean>(false);
 
   // Privacy state
   const [privacy, setPrivacy] = useState<StoryPrivacy>('contacts');
@@ -170,7 +150,6 @@ export function StoryStudio({
   const [mobileSheetOpen, setMobileSheetOpen] = useState<boolean>(true);
   const [stickerCat, setStickerCat] = useState<StoryStickerCategory>('emoji');
   const [previewMode, setPreviewMode] = useState<boolean>(false);
-  const [previewMuted, setPreviewMuted] = useState<boolean>(false);
   const [previewProgress, setPreviewProgress] = useState<number>(0);
   const [publishing, setPublishing] = useState<boolean>(false);
   const [publishStatus, setPublishStatus] = useState<string>('');
@@ -183,7 +162,6 @@ export function StoryStudio({
   const canvasBoxRef = useRef<HTMLDivElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
 
   const dragRef = useRef<{
     type: 'layer' | 'media';
@@ -202,11 +180,6 @@ export function StoryStudio({
     targetLayerId: string | null;
   } | null>(null);
 
-  const activeTrack = useMemo(
-    () => tracks.find((t) => t.id === activeTrackId) || null,
-    [tracks, activeTrackId]
-  );
-
   const effectiveMaxDuration = useMemo(() => {
     if (mediaType === 'video') {
       return Math.max(MIN_STORY_DURATION_SEC, Math.min(MAX_STORY_DURATION_SEC, Math.ceil(videoDurationSec)));
@@ -215,15 +188,11 @@ export function StoryStudio({
   }, [mediaType, videoDurationSec]);
 
   const effectiveDuration = useMemo(() => {
-    if (activeTrack) {
-      const len = Math.max(MIN_STORY_DURATION_SEC, trimEndSec - trimStartSec);
-      return Math.min(effectiveMaxDuration, len);
-    }
     if (mediaType === 'video') {
       return Math.min(effectiveMaxDuration, Math.max(MIN_STORY_DURATION_SEC, storyDurationSec));
     }
     return Math.min(MAX_STORY_DURATION_SEC, Math.max(MIN_STORY_DURATION_SEC, storyDurationSec));
-  }, [activeTrack, trimStartSec, trimEndSec, mediaType, storyDurationSec, effectiveMaxDuration]);
+  }, [mediaType, storyDurationSec, effectiveMaxDuration]);
 
   const selectedLayer = useMemo(
     () => layers.find((l) => l.id === selectedLayerId) || null,
@@ -302,7 +271,6 @@ export function StoryStudio({
     if (!open) {
       stopCamera();
       setPreviewMode(false);
-      if (previewAudioRef.current) previewAudioRef.current.pause();
     }
   }, [open, stopCamera]);
 
@@ -368,10 +336,9 @@ export function StoryStudio({
     return () => window.removeEventListener('keydown', onKey);
   }, [open, handleUndo, handleRedo, previewMode]);
 
-  // Synchronized preview playback loop (progress + audio + video)
+  // Synchronized preview playback loop (progress + video)
   useEffect(() => {
     if (!previewMode || !open) {
-      if (previewAudioRef.current) previewAudioRef.current.pause();
       setPreviewProgress(0);
       return;
     }
@@ -382,14 +349,8 @@ export function StoryStudio({
 
     if (videoRef.current) {
       videoRef.current.currentTime = 0;
-      videoRef.current.muted = previewMuted || Boolean(activeTrack);
+      videoRef.current.muted = true;
       videoRef.current.play().catch(() => {});
-    }
-
-    if (previewAudioRef.current && activeTrack) {
-      previewAudioRef.current.currentTime = trimStartSec;
-      previewAudioRef.current.muted = previewMuted;
-      previewAudioRef.current.play().catch(() => {});
     }
 
     const tick = (now: number) => {
@@ -398,10 +359,6 @@ export function StoryStudio({
       setPreviewProgress(pct);
       if (elapsed >= totalMs) {
         loopStart = now;
-        if (previewAudioRef.current && activeTrack) {
-          previewAudioRef.current.currentTime = trimStartSec;
-          previewAudioRef.current.play().catch(() => {});
-        }
         if (videoRef.current) {
           videoRef.current.currentTime = 0;
           videoRef.current.play().catch(() => {});
@@ -412,7 +369,7 @@ export function StoryStudio({
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [previewMode, open, effectiveDuration, activeTrack, trimStartSec, previewMuted]);
+  }, [previewMode, open, effectiveDuration]);
 
   if (!open) return null;
 
@@ -425,7 +382,7 @@ export function StoryStudio({
 
     if (file.type.startsWith('video/')) {
       if (file.size > MAX_STORY_VIDEO_BYTES) {
-        onToast('Video ntigomba kurenza 10 MB kuri Story. Hitamo video ngufi.');
+        onToast('Video must be 10 MB or smaller for Stories.');
         return;
       }
       const url = URL.createObjectURL(file);
@@ -447,9 +404,6 @@ export function StoryStudio({
           setMediaSrc(dataUrl);
           setVideoDurationSec(vid.duration || 10);
           setStoryDurationSec(dur);
-          if (activeTrack) {
-            setTrimEndSec(Math.min(activeTrack.durationSec, trimStartSec + dur));
-          }
           onToast('Video loaded onto 9:16 canvas.');
         };
         reader.onerror = () => {
@@ -522,27 +476,6 @@ export function StoryStudio({
     setMediaType('image');
     setMediaSrc(dataUrl);
     onToast('Photo captured onto canvas.');
-  }
-
-  // ---------- Audio Import ----------
-
-  async function handleImportAudio(file: File) {
-    setImportingAudio(true);
-    try {
-      const track = await decodeLocalAudioFile(file);
-      setTracks((prev) => [track, ...prev]);
-      setActiveTrackId(track.id);
-      const defaultLen = Math.min(effectiveMaxDuration, Math.min(15, Math.max(MIN_STORY_DURATION_SEC, track.durationSec)));
-      setTrimStartSec(0);
-      setTrimEndSec(Number(defaultLen.toFixed(1)));
-      setStoryDurationSec(Math.round(defaultLen));
-      setUploadAudioAllowed(true);
-      onToast(`Loaded "${track.name}" (${formatAudioTime(track.durationSec)}).`);
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Could not import audio file.');
-    } finally {
-      setImportingAudio(false);
-    }
   }
 
   // ---------- Layer CRUD ----------
@@ -771,25 +704,7 @@ export function StoryStudio({
         layers,
         mediaEl,
         animTimeSec: 0,
-        musicLabel: activeTrack?.name,
       };
-
-      const wantMusicMix = Boolean(activeTrack && uploadAudioAllowed);
-      let musicBlob: Blob | null = null;
-      let musicDataUrl: string | null = null;
-
-      if (wantMusicMix && activeTrack?.audioBuffer) {
-        setPublishStatus('Trimming & encoding audio...');
-        setPublishPct(25);
-        const sliced = await smartSliceAudioForCloud(
-          activeTrack.audioBuffer,
-          trimStartSec,
-          trimEndSec,
-          320_000
-        );
-        musicBlob = sliced.storageBlob;
-        musicDataUrl = sliced.inlineDataUrl;
-      }
 
       // Compute final excluded list (auto-exclude blocked users!)
       const finalExcluded = Array.from(new Set([...excludedUserIds, ...blockedUserIds]));
@@ -798,26 +713,20 @@ export function StoryStudio({
       let outMediaType: 'image' | 'video' = 'image';
       let outSrc = '';
       let outBlob: Blob | null = null;
-      let hasMixedAudio = false;
-
-      const hasAnimatedStickers = layers.some(
-        (l) => l.visible && l.kind === 'sticker' && l.animation && l.animation !== 'none'
-      );
 
       if (mediaType === 'video' && supportsMediaRecorderMux()) {
-        setPublishStatus(wantMusicMix ? 'Mixing video & music...' : 'Rendering video story...');
-        const mixed = await renderMixedStoryVideoBlob({
+        setPublishStatus('Rendering video story...');
+        const rendered = await renderMixedStoryVideoBlob({
           opts: renderOpts,
           durationSec: Math.min(18, effectiveDuration),
-          audioBuffer: wantMusicMix ? activeTrack?.audioBuffer : null,
-          audioStartSec: trimStartSec,
+          audioBuffer: null,
+          audioStartSec: 0,
           onProgress: (p) => setPublishPct(30 + Math.round(p * 0.45)),
         });
-        if (mixed && mixed.size > 0) {
+        if (rendered && rendered.size > 0) {
           outMediaType = 'video';
-          outBlob = mixed;
+          outBlob = rendered;
           outSrc = mediaSrc;
-          hasMixedAudio = wantMusicMix && Boolean(activeTrack?.audioBuffer);
         } else {
           outMediaType = 'video';
           outSrc = mediaSrc;
@@ -825,24 +734,6 @@ export function StoryStudio({
       } else if (mediaType === 'video') {
         outMediaType = 'video';
         outSrc = mediaSrc;
-      } else if (hasAnimatedStickers && wantMusicMix && supportsMediaRecorderMux()) {
-        setPublishStatus('Rendering animated story...');
-        const mixed = await renderMixedStoryVideoBlob({
-          opts: renderOpts,
-          durationSec: Math.min(15, effectiveDuration),
-          audioBuffer: activeTrack?.audioBuffer || null,
-          audioStartSec: trimStartSec,
-          onProgress: (p) => setPublishPct(30 + Math.round(p * 0.45)),
-        });
-        if (mixed && mixed.size > 0) {
-          outMediaType = 'video';
-          outBlob = mixed;
-          hasMixedAudio = Boolean(activeTrack?.audioBuffer);
-          // Also keep crisp still fallback if video upload fails without Storage
-          outSrc = await exportStoryImageDataUrl(renderOpts, 720, 1280, 0.86);
-        } else {
-          outSrc = await exportStoryImageDataUrl(renderOpts, 720, 1280, 0.86);
-        }
       } else {
         setPublishPct(55);
         outSrc = await exportStoryImageDataUrl(renderOpts, 720, 1280, 0.88);
@@ -861,12 +752,6 @@ export function StoryStudio({
         allowedUserIds: finalAllowed,
         excludedUserIds: finalExcluded,
         bgStyle: bgId,
-        musicLabel: activeTrack ? activeTrack.name : undefined,
-        musicBlob: wantMusicMix ? musicBlob : null,
-        musicDataUrl: wantMusicMix ? musicDataUrl : null,
-        musicStartSec: activeTrack ? Number(trimStartSec.toFixed(1)) : 0,
-        musicDurationSec: activeTrack ? Math.round(effectiveDuration) : 0,
-        hasMixedAudio,
       });
 
       setPublishPct(100);
@@ -887,9 +772,6 @@ export function StoryStudio({
 
   function resetAndClose() {
     stopCamera();
-    tracks.forEach((t) => URL.revokeObjectURL(t.objectUrl));
-    setTracks([]);
-    setActiveTrackId(null);
     setMediaSrc('');
     setMediaType(null);
     setLayers([]);
@@ -926,7 +808,6 @@ export function StoryStudio({
     { id: 'media', label: 'Media', icon: ImagePlus },
     { id: 'text', label: 'Text', icon: Type },
     { id: 'stickers', label: 'Stickers', icon: Smile },
-    { id: 'music', label: 'Music', icon: Music },
     { id: 'layers', label: 'Layers', icon: Layers },
     { id: 'privacy', label: 'Privacy', icon: Lock },
   ];
@@ -1031,9 +912,6 @@ export function StoryStudio({
               onChange={(e) => {
                 const d = Number(e.target.value);
                 setStoryDurationSec(d);
-                if (activeTrack) {
-                  setTrimEndSec(Math.min(activeTrack.durationSec, trimStartSec + d));
-                }
               }}
               className="w-full accent-[#38BDF8]"
             />
@@ -1302,9 +1180,7 @@ export function StoryStudio({
                   key={tpl.stickerId}
                   type="button"
                   onClick={() => {
-                    if (tpl.category === 'music' && activeTrack) {
-                      addStickerLayer(tpl, 'Now Playing', activeTrack.name);
-                    } else if (tpl.category === 'location' && customLocation.trim()) {
+                    if (tpl.category === 'location' && customLocation.trim()) {
                       addStickerLayer(tpl, customLocation.trim().slice(0, 32));
                     } else {
                       addStickerLayer(tpl);
@@ -1359,52 +1235,6 @@ export function StoryStudio({
             </div>
           )}
         </div>
-      );
-    }
-
-    if (activeTool === 'music') {
-      return (
-        <StoryMusicPanel
-          tracks={tracks}
-          activeTrackId={activeTrackId}
-          trimStartSec={trimStartSec}
-          trimEndSec={trimEndSec}
-          maxDurationSec={effectiveMaxDuration}
-          uploadAudioAllowed={uploadAudioAllowed}
-          importing={importingAudio}
-          onImportFile={handleImportAudio}
-          onSelectTrack={(tid) => {
-            setActiveTrackId(tid);
-            if (tid) {
-              const found = tracks.find((t) => t.id === tid);
-              if (found) {
-                const len = Math.min(effectiveMaxDuration, Math.min(15, found.durationSec));
-                setTrimStartSec(0);
-                setTrimEndSec(Number(len.toFixed(1)));
-                setStoryDurationSec(Math.round(len));
-              }
-            }
-          }}
-          onRemoveTrack={(tid) => {
-            setTracks((prev) => {
-              const target = prev.find((t) => t.id === tid);
-              if (target) URL.revokeObjectURL(target.objectUrl);
-              return prev.filter((t) => t.id !== tid);
-            });
-            if (activeTrackId === tid) setActiveTrackId(null);
-          }}
-          onTrimChange={(s, e) => {
-            setTrimStartSec(s);
-            setTrimEndSec(e);
-            setStoryDurationSec(Math.max(MIN_STORY_DURATION_SEC, Math.round(e - s)));
-          }}
-          onToggleUploadAllowed={setUploadAudioAllowed}
-          onAddMusicSticker={(track) => {
-            const tpl = STICKER_LIBRARY.find((s) => s.stickerId === 'mu_card')!;
-            addStickerLayer(tpl, 'Now Playing', track.name);
-            onToast('Music sticker added to canvas!');
-          }}
-        />
       );
     }
 
@@ -1631,16 +1461,6 @@ export function StoryStudio({
 
   return (
     <div className="fixed inset-0 z-50 bg-[#070A10] text-white flex flex-col overflow-hidden">
-      {/* Hidden synchronized audio element for Story Preview */}
-      {activeTrack && (
-        <audio
-          ref={previewAudioRef}
-          src={activeTrack.objectUrl}
-          preload="auto"
-          className="hidden"
-        />
-      )}
-
       {/* Compact Top Bar */}
       <header className="h-14 px-3 sm:px-5 border-b border-slate-800/80 bg-[#0B101B]/95 backdrop-blur-md flex items-center justify-between gap-2 shrink-0 z-30">
         <div className="flex items-center gap-2 min-w-0">
@@ -1723,7 +1543,7 @@ export function StoryStudio({
         {/* Desktop Left Tool Sidebar */}
         {!previewMode && (
           <aside className="hidden lg:flex w-[372px] border-r border-slate-800/80 bg-[#0B101B] flex-col shrink-0">
-            <div className="grid grid-cols-6 border-b border-slate-800/80 shrink-0">
+            <div className="grid grid-cols-5 border-b border-slate-800/80 shrink-0">
               {tools.map((t) => {
                 const Icon = t.icon;
                 const active = activeTool === t.id;
@@ -1810,7 +1630,7 @@ export function StoryStudio({
                   src={mediaSrc}
                   playsInline
                   loop
-                  muted={!previewMode || previewMuted || Boolean(activeTrack)}
+                  muted
                   autoPlay
                   className={`absolute inset-0 w-full h-full pointer-events-none ${
                     bgId === 'blur' ? 'object-contain' : 'object-cover'
@@ -1832,7 +1652,7 @@ export function StoryStudio({
                   Create your story
                 </h3>
                 <p className="text-xs text-white/80 max-w-[210px]">
-                  Import a photo or video, trim music from your phone, add text and stickers.
+                  Import a photo or video, add custom text and stickers.
                 </p>
                 <div className="flex items-center gap-2 mt-1">
                   <label className="min-h-[42px] px-4 rounded-xl bg-white text-slate-950 text-xs font-bold flex items-center gap-1.5 cursor-pointer tap-bounce">
@@ -1865,7 +1685,7 @@ export function StoryStudio({
               <div className="absolute inset-x-0 top-1/2 h-[1px] bg-sky-300/80 z-30 pointer-events-none" />
             )}
 
-            {/* Preview Mode Overlay (Progress bar, Music title, Duration, Mute) */}
+            {/* Preview Mode Overlay */}
             {previewMode && (
               <div className="absolute top-0 inset-x-0 z-40 p-3 bg-gradient-to-b from-black/75 to-transparent pointer-events-none space-y-2">
                 <div className="h-1 w-full bg-white/30 rounded-full overflow-hidden">
@@ -1876,21 +1696,11 @@ export function StoryStudio({
                 </div>
                 <div className="flex items-center justify-between gap-2 text-white">
                   <div className="min-w-0">
-                    <div className="text-xs font-bold truncate">
-                      {activeTrack ? `♪ ${activeTrack.name}` : 'Preview Mode'}
-                    </div>
+                    <div className="text-xs font-bold truncate">Preview Mode</div>
                     <div className="text-[10px] text-white/80 tabular-nums">
                       {Math.round(effectiveDuration)}s · {privacyLabel}
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setPreviewMuted((m) => !m)}
-                    className="pointer-events-auto w-9 h-9 rounded-full bg-black/50 flex items-center justify-center"
-                    aria-label={previewMuted ? 'Unmute preview' : 'Mute preview'}
-                  >
-                    {previewMuted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
-                  </button>
                 </div>
               </div>
             )}
@@ -1993,26 +1803,6 @@ export function StoryStudio({
                           {layer.label || 'Lycée de Ruhango'}
                         </span>
                       </div>
-                    ) : layer.category === 'music' ? (
-                      <div className="px-2.5 py-2 rounded-2xl bg-slate-900/90 border border-white/20 shadow-xl flex items-center gap-2.5 min-w-[180px]">
-                        <div
-                          className="w-9 h-9 rounded-xl flex items-center justify-center text-lg shrink-0"
-                          style={{ backgroundColor: layer.accent || '#0066FF' }}
-                        >
-                          {layer.glyph || '🎵'}
-                        </div>
-                        <div className="min-w-0 flex-1 text-left">
-                          <div className="text-[11px] font-bold text-white truncate max-w-[115px]">
-                            {activeTrack?.name || layer.sublabel || 'Story Sound'}
-                          </div>
-                          <div className="text-[9px] text-white/70 truncate">{layer.label}</div>
-                        </div>
-                        <div className="flex items-end gap-[2px] h-4 shrink-0">
-                          <span className="w-[3px] h-full rounded-full bg-sky-400 eq-bar" />
-                          <span className="w-[3px] h-full rounded-full bg-sky-400 eq-bar eq-bar-2" />
-                          <span className="w-[3px] h-full rounded-full bg-sky-400 eq-bar eq-bar-3" />
-                        </div>
-                      </div>
                     ) : layer.category === 'datetime' ? (
                       <div className="px-3 py-1.5 rounded-xl bg-slate-900/85 text-white font-mono text-xs font-bold shadow-lg whitespace-nowrap">
                         {formatStickerDynamicValue(layer)}
@@ -2105,7 +1895,7 @@ export function StoryStudio({
 
       {/* Mobile Bottom Tool Dock */}
       {!previewMode && (
-        <nav className="lg:hidden h-16 border-t border-slate-800 bg-[#0B101B] grid grid-cols-6 shrink-0 z-30">
+        <nav className="lg:hidden h-16 border-t border-slate-800 bg-[#0B101B] grid grid-cols-5 shrink-0 z-30">
           {tools.map((t) => {
             const Icon = t.icon;
             const active = activeTool === t.id && mobileSheetOpen;

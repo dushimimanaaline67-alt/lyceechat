@@ -1,13 +1,13 @@
 import { ChangeEvent, FormEvent, useState } from 'react';
 import {
   BadgeCheck,
+  BadgeDollarSign,
   Bookmark,
   Camera,
   Heart,
   Megaphone,
   MessageCircle,
   MessageSquareText,
-  Music,
   Pencil,
   Pin,
   Repeat2,
@@ -304,11 +304,6 @@ export function ExploreView({
                     className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                   />
                 )}
-                {p.audio && (
-                  <span className="absolute bottom-2 left-2 w-7 h-7 rounded-full bg-black/65 text-white flex items-center justify-center">
-                    <Music className="w-3.5 h-3.5" />
-                  </span>
-                )}
               </button>
             );
           })}
@@ -337,6 +332,7 @@ export function ProfileView({
   onTogglePinPost,
   verificationRequest,
   onRequestVerification,
+  onOpenMonetize,
 }: {
   profileId: string;
   officialProfileId?: string | null;
@@ -356,6 +352,7 @@ export function ProfileView({
   onTogglePinPost: (postId: string) => void;
   verificationRequest?: VerificationRequestItem | null;
   onRequestVerification?: (reason: string) => Promise<void>;
+  onOpenMonetize?: () => void;
 }) {
   const [verifyFormOpen, setVerifyFormOpen] = useState(false);
   const [verifyReason, setVerifyReason] = useState('');
@@ -490,6 +487,16 @@ export function ProfileView({
                         <span>Request Verified</span>
                       </button>
                     )
+                  )}
+                  {user.monetized && onOpenMonetize && (
+                    <button
+                      type="button"
+                      onClick={onOpenMonetize}
+                      className="px-3.5 py-2 rounded-full text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white flex items-center gap-1.5 tap-bounce"
+                    >
+                      <BadgeDollarSign className="w-3.5 h-3.5" />
+                      <span>Monetize</span>
+                    </button>
                   )}
                   <button
                     type="button"
@@ -632,11 +639,6 @@ export function ProfileView({
                     {p.pinned && (
                       <span className="absolute top-2 left-2 bg-[#0066FF] text-white text-[10px] font-semibold px-2 py-0.5 rounded-md">
                         Pinned
-                      </span>
-                    )}
-                    {p.audio && (
-                      <span className="absolute bottom-2 left-2 w-6 h-6 rounded-full bg-black/70 text-white flex items-center justify-center">
-                        <Music className="w-3 h-3" />
                       </span>
                     )}
                     {isMe && (
