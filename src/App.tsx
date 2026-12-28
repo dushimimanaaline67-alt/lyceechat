@@ -98,6 +98,7 @@ import {
   subscribeAnnouncements,
   subscribeAppGuides,
   subscribeAppRules,
+  subscribeDirectConversation,
   subscribeFollows,
   subscribeMonetizationConfig,
   subscribeNotes,
@@ -513,6 +514,29 @@ export default function App() {
       unsubs.forEach((u) => u());
     };
   }, [authUid, authIsAdmin, emailVerified, showListenerError]);
+
+  // Direct real-time two-way listener for the currently open conversation
+  useEffect(() => {
+    if (!authUid || activeTab !== 'messages' || !activePeerId || activePeerId === authUid) {
+      return;
+    }
+    return subscribeDirectConversation(
+      authUid,
+      activePeerId,
+      (directMsgs) => {
+        setUserMessages((prev) => {
+          const map = new Map<string, ChatMessage>();
+          prev.forEach((m) => map.set(m.id, m));
+          directMsgs.forEach((m) => {
+            map.set(m.id, m);
+            pendingMessagesRef.current.delete(m.id);
+          });
+          return Array.from(map.values()).sort((a, b) => a.createdAt - b.createdAt);
+        });
+      },
+      showListenerError
+    );
+  }, [authUid, activeTab, activePeerId, showListenerError]);
 
   // Keep presence timestamp updated every 2 minutes (quota efficient)
   useEffect(() => {

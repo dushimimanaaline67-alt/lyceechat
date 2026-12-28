@@ -5,6 +5,7 @@ import {
   doc,
   getDoc,
   getDocs,
+  getDocsFromServer,
   limit,
   onSnapshot,
   orderBy,
@@ -682,17 +683,32 @@ export function subscribeUserMessages(
     onChange(list);
   };
 
-  const sentQ = query(collection(db, 'messages'), where('senderId', '==', uid), limit(350));
-  const recvQ = query(collection(db, 'messages'), where('receiverId', '==', uid), limit(350));
+  const sentQ = query(collection(db, 'messages'), where('senderId', '==', uid), limit(500));
+  const recvQ = query(collection(db, 'messages'), where('receiverId', '==', uid), limit(500));
+
+  const applyDocs = (
+    target: Map<string, ChatMessage>,
+    docs: { id: string; data: () => Record<string, unknown> }[]
+  ) => {
+    target.clear();
+    docs.forEach((d) => {
+      target.set(d.id, mapMessageDoc(d.id, d.data()));
+    });
+    emit();
+  };
+
+  // Immediately sync fresh server snapshots so stale offline cache never hides new replies
+  getDocsFromServer(sentQ)
+    .then((snap) => applyDocs(sentMap, snap.docs as { id: string; data: () => Record<string, unknown> }[]))
+    .catch(() => {});
+  getDocsFromServer(recvQ)
+    .then((snap) => applyDocs(recvMap, snap.docs as { id: string; data: () => Record<string, unknown> }[]))
+    .catch(() => {});
 
   const unsubSent = onSnapshot(
     sentQ,
     (snap) => {
-      sentMap.clear();
-      snap.docs.forEach((d) => {
-        sentMap.set(d.id, mapMessageDoc(d.id, d.data() as Record<string, unknown>));
-      });
-      emit();
+      applyDocs(sentMap, snap.docs as { id: string; data: () => Record<string, unknown> }[]);
     },
     (err) => onError?.(formatFirestoreWriteError(err))
   );
@@ -700,11 +716,7 @@ export function subscribeUserMessages(
   const unsubRecv = onSnapshot(
     recvQ,
     (snap) => {
-      recvMap.clear();
-      snap.docs.forEach((d) => {
-        recvMap.set(d.id, mapMessageDoc(d.id, d.data() as Record<string, unknown>));
-      });
-      emit();
+      applyDocs(recvMap, snap.docs as { id: string; data: () => Record<string, unknown> }[]);
     },
     (err) => onError?.(formatFirestoreWriteError(err))
   );
@@ -712,6 +724,83 @@ export function subscribeUserMessages(
   return () => {
     unsubSent();
     unsubRecv();
+  };
+}
+
+/**
+ * Direct two-way listener for the currently open chat pair.
+ * Uses equality-only filters (no composite index needed) + periodic server refresh
+ * so both users receive each other's messages even on restricted mobile networks.
+ */
+export function subscribeDirectConversation(
+  myUid: string,
+  peerUid: string,
+  onChange: (messages: ChatMessage[]) => void,
+  onError?: (msg: string) => void
+): Unsubscribe {
+  const outMap = new Map<string, ChatMessage>();
+  const inMap = new Map<string, ChatMessage>();
+
+  const emit = () => {
+    const merged = new Map<string, ChatMessage>();
+    outMap.forEach((m, k) => merged.set(k, m));
+    inMap.forEach((m, k) => merged.set(k, m));
+    const now = Date.now();
+    const list = Array.from(merged.values())
+      .filter((m) => now - m.createdAt < CHAT_TEXT_TTL_MS)
+      .sort((a, b) => a.createdAt - b.createdAt);
+    onChange(list);
+  };
+
+  const outQ = query(
+    collection(db, 'messages'),
+    where('senderId', '==', myUid),
+    where('receiverId', '==', peerUid)
+  );
+  const inQ = query(
+    collection(db, 'messages'),
+    where('senderId', '==', peerUid),
+    where('receiverId', '==', myUid)
+  );
+
+  const applyDocs = (
+    target: Map<string, ChatMessage>,
+    docs: { id: string; data: () => Record<string, unknown> }[]
+  ) => {
+    target.clear();
+    docs.forEach((d) => {
+      target.set(d.id, mapMessageDoc(d.id, d.data()));
+    });
+    emit();
+  };
+
+  const syncFromServer = () => {
+    getDocsFromServer(outQ)
+      .then((snap) => applyDocs(outMap, snap.docs as { id: string; data: () => Record<string, unknown> }[]))
+      .catch(() => {});
+    getDocsFromServer(inQ)
+      .then((snap) => applyDocs(inMap, snap.docs as { id: string; data: () => Record<string, unknown> }[]))
+      .catch(() => {});
+  };
+
+  syncFromServer();
+  const pollTimer = window.setInterval(syncFromServer, 6000);
+
+  const unsubOut = onSnapshot(
+    outQ,
+    (snap) => applyDocs(outMap, snap.docs as { id: string; data: () => Record<string, unknown> }[]),
+    (err) => onError?.(formatFirestoreWriteError(err))
+  );
+  const unsubIn = onSnapshot(
+    inQ,
+    (snap) => applyDocs(inMap, snap.docs as { id: string; data: () => Record<string, unknown> }[]),
+    (err) => onError?.(formatFirestoreWriteError(err))
+  );
+
+  return () => {
+    window.clearInterval(pollTimer);
+    unsubOut();
+    unsubIn();
   };
 }
 
