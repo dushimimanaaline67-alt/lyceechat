@@ -90,6 +90,7 @@ import {
   saveAppRulesInFirestore,
   saveMonetizationConfigInFirestore,
   saveNoteInFirestore,
+  setFollowRelationInFirestore,
   setMonetizedInFirestore,
   setVerifiedInFirestore,
   submitVerificationRequestToFirestore,
@@ -97,6 +98,7 @@ import {
   subscribeAnnouncements,
   subscribeAppGuides,
   subscribeAppRules,
+  subscribeFollows,
   subscribeMonetizationConfig,
   subscribeNotes,
   subscribePayoutRecords,
@@ -110,7 +112,7 @@ import {
   syncPublicProfileToFirestore,
   syncStoryToFirestore,
   touchUserLastActive,
-  updateFollowRelationInFirestore,
+  type FollowEdge,
   updatePostEngagementInFirestore,
   updatePostOwnerFieldsInFirestore,
   updateStoryCaptionInFirestore,
@@ -180,6 +182,7 @@ export default function App() {
 
   // Real-time online state synced strictly via Firebase Firestore onSnapshot
   const [cloudUsers, setCloudUsers] = useState<Record<string, UserProfile>>({});
+  const [followEdges, setFollowEdges] = useState<FollowEdge[]>([]);
   const [stories, setStories] = useState<StoryItem[]>([]);
   const [posts, setPosts] = useState<PostItem[]>([]);
   const [notes, setNotes] = useState<Record<string, string>>({});
@@ -258,6 +261,8 @@ export default function App() {
   const lastErrorShownRef = useRef<Record<string, number>>({});
   const currentUserRef = useRef<UserProfile | null>(null);
   const cleanedDupLyceeRef = useRef<boolean>(false);
+  const pendingMessagesRef = useRef<Map<string, ChatMessage>>(new Map());
+  const pendingFollowRef = useRef<Set<string>>(new Set());
   const notifBaselineReadyRef = useRef<boolean>(false);
   const bannerTimerRef = useRef<number | null>(null);
 
@@ -353,6 +358,7 @@ export default function App() {
         setCurrentUser(null);
         setEmailVerified(false);
         setCloudUsers({});
+        setFollowEdges([]);
         setStories([]);
         setPosts([]);
         setNotes({});
@@ -449,6 +455,7 @@ export default function App() {
       }, showListenerError)
     );
 
+    unsubs.push(subscribeFollows(setFollowEdges, showListenerError));
     unsubs.push(subscribePosts(setPosts, showListenerError));
     unsubs.push(subscribeStories(setStories, showListenerError));
     unsubs.push(subscribeNotes(setNotes, showListenerError));
@@ -480,7 +487,17 @@ export default function App() {
       subscribeUserMessages(
         authUid,
         (msgs) => {
-          setUserMessages(msgs);
+          const serverIds = new Set(msgs.map((m) => m.id));
+          const merged = [...msgs];
+          pendingMessagesRef.current.forEach((pendingMsg, id) => {
+            if (serverIds.has(id)) {
+              pendingMessagesRef.current.delete(id);
+            } else {
+              merged.push(pendingMsg);
+            }
+          });
+          merged.sort((a, b) => a.createdAt - b.createdAt);
+          setUserMessages(merged);
         },
         showListenerError
       )
@@ -508,11 +525,41 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [authUid]);
 
-  // Combined user directory (strictly real online Firestore profiles — no fake fallback accounts)
+  // Combined user directory (strictly real online Firestore profiles + live /follows graph)
   const users = useMemo<Record<string, UserProfile>>(() => {
-    const map: Record<string, UserProfile> = { ...cloudUsers };
+    const followersMap = new Map<string, string[]>();
+    const followingMap = new Map<string, string[]>();
+    for (const edge of followEdges) {
+      if (!edge.followerId || !edge.targetId || edge.followerId === edge.targetId) continue;
+      let fList = followersMap.get(edge.targetId);
+      if (!fList) {
+        fList = [];
+        followersMap.set(edge.targetId, fList);
+      }
+      if (!fList.includes(edge.followerId)) fList.push(edge.followerId);
+
+      let gList = followingMap.get(edge.followerId);
+      if (!gList) {
+        gList = [];
+        followingMap.set(edge.followerId, gList);
+      }
+      if (!gList.includes(edge.targetId)) gList.push(edge.targetId);
+    }
+
+    const map: Record<string, UserProfile> = {};
+    Object.entries(cloudUsers).forEach(([id, profile]) => {
+      map[id] = {
+        ...profile,
+        followers: followersMap.get(id) || [],
+        following: followingMap.get(id) || [],
+      };
+    });
     if (currentUser && !map[currentUser.id]) {
-      map[currentUser.id] = currentUser;
+      map[currentUser.id] = {
+        ...currentUser,
+        followers: followersMap.get(currentUser.id) || [],
+        following: followingMap.get(currentUser.id) || [],
+      };
     } else if (currentUser && map[currentUser.id]) {
       const adminFlag = Boolean(currentUser.isAdmin || isAdminEmail(currentUser.email));
       map[currentUser.id] = {
@@ -523,7 +570,7 @@ export default function App() {
       };
     }
     return map;
-  }, [cloudUsers, currentUser]);
+  }, [cloudUsers, currentUser, followEdges]);
 
   // Single official Lycée de Ruhango account (Kwitonda's admin account)
   const officialProfileId = useMemo<string | null>(() => {
@@ -944,8 +991,9 @@ export default function App() {
         320_000
       );
       if (!prepared) {
-        showToast('Image is too large to send. Please pick a smaller photo.');
-        return;
+        const msg = 'Image is too large to send. Please pick a smaller photo.';
+        showToast(msg);
+        throw new Error(msg);
       }
       imageUrl = prepared.url;
       storagePath = prepared.storagePath || null;
@@ -965,13 +1013,20 @@ export default function App() {
       seen: false,
     };
 
-    // Optimistic append so sender feels instant feedback
-    setUserMessages((prev) => [...prev, msg]);
+    // Optimistic append + pending map so rapid back-to-back messages never flicker or get overwritten
+    pendingMessagesRef.current.set(msgId, msg);
+    setUserMessages((prev) =>
+      prev.some((m) => m.id === msgId) ? prev : [...prev, msg].sort((a, b) => a.createdAt - b.createdAt)
+    );
     try {
       await syncMessageToFirestore(msg);
+      pendingMessagesRef.current.delete(msgId);
     } catch (err) {
+      pendingMessagesRef.current.delete(msgId);
       setUserMessages((prev) => prev.filter((m) => m.id !== msgId));
-      showToast(formatFirestoreWriteError(err));
+      const friendly = formatFirestoreWriteError(err);
+      showToast(friendly);
+      throw new Error(friendly);
     }
   }
 
@@ -1009,38 +1064,39 @@ export default function App() {
   }
 
   async function handleToggleFollow(targetId: string) {
-    if (!currentUser || targetId === currentUser.id) return;
-    const me = users[currentUser.id];
+    if (!currentUser || !targetId || targetId === currentUser.id) return;
+    if (pendingFollowRef.current.has(targetId)) return;
     const target = users[targetId];
-    if (!me || !target) return;
-    const isFollowing = target.followers.includes(currentUser.id);
+    if (!target) {
+      showToast('This account is still loading. Try again in a moment.');
+      return;
+    }
+    pendingFollowRef.current.add(targetId);
+    const followId = `${currentUser.id}__${targetId}`;
+    const isFollowing = followEdges.some(
+      (e) => e.id === followId || (e.followerId === currentUser.id && e.targetId === targetId)
+    );
     const willFollow = !isFollowing;
-    const prevMeFollowing = me.following;
-    const prevTargetFollowers = target.followers;
+    const prevEdges = followEdges;
 
-    const myFollowing = willFollow
-      ? [...new Set([...me.following, targetId])]
-      : me.following.filter((id) => id !== targetId);
-    const targetFollowers = willFollow
-      ? [...new Set([...target.followers, currentUser.id])]
-      : target.followers.filter((id) => id !== currentUser.id);
+    setFollowEdges((prev) => {
+      if (willFollow) {
+        if (prev.some((e) => e.id === followId)) return prev;
+        return [...prev, { id: followId, followerId: currentUser.id, targetId }];
+      }
+      return prev.filter(
+        (e) => !(e.id === followId || (e.followerId === currentUser.id && e.targetId === targetId))
+      );
+    });
 
-    setCloudUsers((prev) => ({
-      ...prev,
-      [currentUser.id]: { ...me, following: myFollowing },
-      [targetId]: { ...target, followers: targetFollowers },
-    }));
     try {
-      await updateFollowRelationInFirestore(currentUser.id, targetId, willFollow, me);
+      await setFollowRelationInFirestore(currentUser.id, targetId, willFollow);
       showToast(willFollow ? `Following ${target.name}.` : `Unfollowed ${target.name}.`);
     } catch (err) {
-      // Roll back optimistic state on error
-      setCloudUsers((prev) => ({
-        ...prev,
-        [currentUser.id]: { ...me, following: prevMeFollowing },
-        [targetId]: { ...target, followers: prevTargetFollowers },
-      }));
+      setFollowEdges(prevEdges);
       showToast(formatFirestoreWriteError(err));
+    } finally {
+      pendingFollowRef.current.delete(targetId);
     }
   }
 

@@ -66,8 +66,99 @@ export function MessagesView({
     typeof window !== 'undefined' ? window.innerWidth >= 1280 : true
   );
   const [sending, setSending] = useState(false);
+  const [swipeOffset, setSwipeOffset] = useState<{ id: string; x: number } | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
   const typingTimerRef = useRef<number | null>(null);
+  const swipeRef = useRef<{
+    id: string;
+    startX: number;
+    startY: number;
+    active: boolean;
+    triggered: boolean;
+  } | null>(null);
+
+  function focusComposer() {
+    const el = inputRef.current;
+    if (!el) return;
+    try {
+      el.focus({ preventScroll: true });
+    } catch {
+      el.focus();
+    }
+  }
+
+  function triggerReply(msg: ChatMessage) {
+    setReplyTarget(msg);
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      try {
+        navigator.vibrate(15);
+      } catch {
+        // Ignore unsupported vibration
+      }
+    }
+    focusComposer();
+    window.setTimeout(focusComposer, 40);
+  }
+
+  function handleMsgTouchStart(e: React.TouchEvent, msg: ChatMessage) {
+    if (e.touches.length !== 1) return;
+    const t = e.touches[0];
+    swipeRef.current = {
+      id: msg.id,
+      startX: t.clientX,
+      startY: t.clientY,
+      active: false,
+      triggered: false,
+    };
+  }
+
+  function handleMsgTouchMove(e: React.TouchEvent, msg: ChatMessage) {
+    const s = swipeRef.current;
+    if (!s || s.id !== msg.id || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const dx = t.clientX - s.startX;
+    const dy = t.clientY - s.startY;
+    if (!s.active) {
+      if (Math.abs(dy) > 12 && Math.abs(dy) > Math.abs(dx)) {
+        swipeRef.current = null;
+        setSwipeOffset(null);
+        return;
+      }
+      if (dx > 10 && dx > Math.abs(dy) * 1.2) {
+        s.active = true;
+      } else {
+        return;
+      }
+    }
+    const offset = Math.max(0, Math.min(72, dx * 0.85));
+    if (offset >= 48 && !s.triggered) {
+      s.triggered = true;
+      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        try {
+          navigator.vibrate(12);
+        } catch {
+          // Ignore
+        }
+      }
+    }
+    setSwipeOffset({ id: msg.id, x: offset });
+  }
+
+  function handleMsgTouchEnd(msg: ChatMessage) {
+    const s = swipeRef.current;
+    const shouldReply = Boolean(s && s.id === msg.id && s.triggered);
+    swipeRef.current = null;
+    setSwipeOffset(null);
+    if (shouldReply) {
+      triggerReply(msg);
+    }
+  }
+
+  function handleMsgTouchCancel() {
+    swipeRef.current = null;
+    setSwipeOffset(null);
+  }
 
   // Restore saved draft whenever user switches or reopens a conversation
   useEffect(() => {
@@ -172,26 +263,40 @@ export function MessagesView({
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     if (!activePeerId || (!draft.trim() && !photoPreview)) return;
-    setSending(true);
+    const peerId = activePeerId;
+    const textToSend = draft.trim();
+    const photoToSend = photoPreview;
+    const replyToSend = replyTarget
+      ? (replyTarget.sticker ? 'Sticker' : replyTarget.image ? 'Photo' : replyTarget.text)
+      : null;
+
+    // Clear composer immediately so rapid back-to-back typing is never blocked or wiped
+    setDraft('');
+    persistDraft(peerId, '');
+    setPhotoPreview(null);
+    setReplyTarget(null);
+    setTrayMode('none');
+    onTyping(peerId, false);
+    focusComposer();
+
+    // Only guard Send button during photo uploads; text messages send concurrently
+    if (photoToSend) setSending(true);
     try {
       await onSendMessage({
-        receiverId: activePeerId,
-        text: draft.trim(),
-        image: photoPreview,
-        replyTo: replyTarget
-          ? (replyTarget.sticker ? 'Sticker' : replyTarget.image ? 'Photo' : replyTarget.text)
-          : null,
+        receiverId: peerId,
+        text: textToSend,
+        image: photoToSend,
+        replyTo: replyToSend,
       });
-      setDraft('');
-      persistDraft(activePeerId, '');
-      setPhotoPreview(null);
-      setReplyTarget(null);
-      setTrayMode('none');
-      onTyping(activePeerId, false);
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Failed to send message.');
+      // Only restore failed text if user hasn't started typing a new message
+      setDraft((curr) => (curr ? curr : textToSend));
+      if (photoToSend) setPhotoPreview((curr) => curr || photoToSend);
     } finally {
-      setSending(false);
+      if (photoToSend) setSending(false);
+      // Re-focus so phone keyboard stays open for continuous typing
+      window.requestAnimationFrame(() => focusComposer());
     }
   }
 
@@ -423,12 +528,38 @@ export function MessagesView({
                 activeMessages.map((m) => {
                   const isMe = m.sender === currentUserId;
                   const isSticker = Boolean(m.sticker && getStickerById(m.sticker));
+                  const dragX = swipeOffset?.id === m.id ? swipeOffset.x : 0;
+                  const swipeReady = dragX >= 48;
                   return (
                     <div
                       key={m.id}
-                      className={`flex ${isMe ? 'justify-end' : 'justify-start'} group msg-enter`}
+                      onTouchStart={(e) => handleMsgTouchStart(e, m)}
+                      onTouchMove={(e) => handleMsgTouchMove(e, m)}
+                      onTouchEnd={() => handleMsgTouchEnd(m)}
+                      onTouchCancel={handleMsgTouchCancel}
+                      className={`relative flex ${isMe ? 'justify-end' : 'justify-start'} group msg-enter touch-pan-y select-none sm:select-text`}
                     >
-                      <div className="max-w-[82%] sm:max-w-[68%] flex flex-col">
+                      {/* WhatsApp-style swipe-to-reply indicator */}
+                      <div
+                        style={{
+                          opacity: dragX > 6 ? Math.min(1, dragX / 42) : 0,
+                          transform: `translateY(-50%) scale(${swipeReady ? 1.12 : 0.75 + Math.min(0.25, dragX / 160)})`,
+                        }}
+                        className={`pointer-events-none absolute left-1 top-1/2 w-8 h-8 rounded-full flex items-center justify-center transition-colors ${
+                          swipeReady
+                            ? 'bg-[#0066FF] text-white shadow-md'
+                            : 'bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-200'
+                        }`}
+                        aria-hidden="true"
+                      >
+                        <Reply className="w-4 h-4" />
+                      </div>
+                      <div
+                        style={{ transform: dragX > 0 ? `translateX(${dragX}px)` : undefined }}
+                        className={`max-w-[82%] sm:max-w-[68%] flex flex-col ${
+                          dragX > 0 ? '' : 'transition-transform duration-150 ease-out'
+                        }`}
+                      >
                         {isSticker ? (
                           <div className={`flex flex-col ${isMe ? 'items-end' : 'items-start'}`}>
                             {m.replyTo && (
@@ -498,7 +629,7 @@ export function MessagesView({
                         >
                           <button
                             type="button"
-                            onClick={() => setReplyTarget(m)}
+                            onClick={() => triggerReply(m)}
                             className="inline-flex items-center gap-1.5 min-h-[34px] px-2.5 rounded-lg text-[11px] font-medium text-slate-500 hover:text-[#0066FF] hover:bg-slate-200/70 dark:hover:bg-slate-800 tap-bounce"
                           >
                             <Reply className="w-3.5 h-3.5" />
@@ -581,7 +712,11 @@ export function MessagesView({
                   <button
                     key={em}
                     type="button"
-                    onClick={() => handleDraftChange(draft + em)}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      handleDraftChange(draft + em);
+                      focusComposer();
+                    }}
                     className="w-9 h-9 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-lg shrink-0 flex items-center justify-center"
                   >
                     {em}
@@ -634,14 +769,24 @@ export function MessagesView({
                 />
               </label>
               <input
+                ref={inputRef}
                 type="text"
                 value={draft}
                 onChange={(e) => handleDraftChange(e.target.value)}
+                enterKeyHint="send"
+                autoComplete="off"
                 placeholder="Write a message..."
                 className="flex-1 min-w-0 min-h-[44px] px-4 py-2.5 rounded-full bg-slate-100 dark:bg-slate-900 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#0066FF]"
               />
               <button
                 type="submit"
+                onMouseDown={(e) => e.preventDefault()}
+                onTouchStart={(e) => {
+                  // Prevent mobile input blur when tapping Send so keyboard stays open
+                  if (draft.trim() || photoPreview) {
+                    e.stopPropagation();
+                  }
+                }}
                 disabled={sending || (!draft.trim() && !photoPreview)}
                 className="w-11 h-11 rounded-full bg-[#0066FF] hover:bg-[#1D4ED8] disabled:opacity-40 text-white flex items-center justify-center transition-colors shrink-0 tap-bounce"
                 aria-label="Send message"

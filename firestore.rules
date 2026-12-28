@@ -250,16 +250,19 @@ service cloud.firestore {
 
       allow update: if isSignedIn()
         && isValidId(userId)
-        && incoming().uid == existing().uid
-        && incoming().createdAt == existing().createdAt
+        && (!('uid' in existing()) || incoming().uid == existing().uid)
+        && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
         && incoming().updatedAt == request.time
         && (
           (isOwner(userId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['following', 'updatedAt'])
+            && isValidStringList(incoming().following, 500))
+          || (isOwner(userId)
             && isValidPublicProfile(incoming(), userId)
-            && (incoming().verified == existing().verified || isAdmin())
+            && (!('verified' in existing()) || incoming().verified == existing().verified || isAdmin())
             && (!('monetized' in incoming()) || (('monetized' in existing()) ? incoming().monetized == existing().monetized : incoming().monetized == false) || isAdmin())
             && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'username', 'bio', 'age', 'combination', 'avatarUrl', 'coverPhotoUrl', 'following', 'lastActiveMs', 'verified', 'updatedAt']))
-          || (incoming().verified == existing().verified
+          || ((!('verified' in existing()) || incoming().verified == existing().verified)
             && incoming().diff(existing()).affectedKeys().hasOnly(['followers', 'updatedAt'])
             && isValidStringList(incoming().followers, 500)
             && (
@@ -537,6 +540,28 @@ service cloud.firestore {
         && incoming().createdAt == request.time;
 
       allow delete: if isAdmin() && isValidId(payoutId);
+    }
+
+    // 12. Real-time follow edges (one lightweight doc per follow; zero cross-user profile contention)
+    match /follows/{followId} {
+      allow get: if isSignedIn() && isValidId(followId);
+      allow list: if isSignedIn();
+
+      allow create: if isSignedIn()
+        && isValidId(followId)
+        && incoming().keys().hasAll(['id', 'followerId', 'targetId', 'createdAt'])
+        && incoming().keys().hasOnly(['id', 'followerId', 'targetId', 'createdAt'])
+        && incoming().id == followId
+        && incoming().followerId == request.auth.uid
+        && incoming().targetId is string
+        && isValidId(incoming().targetId)
+        && incoming().targetId != request.auth.uid
+        && followId == request.auth.uid + '__' + incoming().targetId
+        && incoming().createdAt == request.time;
+
+      allow delete: if isSignedIn()
+        && isValidId(followId)
+        && (existing().followerId == request.auth.uid || isAdmin());
     }
   }
 }

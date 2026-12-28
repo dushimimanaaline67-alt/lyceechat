@@ -97,31 +97,99 @@ export function FeedView({
   const [openMenuPostId, setOpenMenuPostId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [activePostId, setActivePostId] = useState<string | null>(null);
+  const [nowTick, setNowTick] = useState<number>(() => Date.now());
+  const [showSeenPosts, setShowSeenPosts] = useState(false);
 
   const cardRefs = useRef<Record<string, HTMLElement | null>>({});
   const videoRefs = useRef<Record<string, HTMLVideoElement | null>>({});
   const ratiosRef = useRef<Record<string, number>>({});
   const tabHiddenRef = useRef(false);
   const viewedOnceRef = useRef<Set<string>>(new Set());
+  const initialViewedRef = useRef<{ userId: string; ids: Set<string> } | null>(null);
 
   const me = users[currentUserId];
 
-  // Algorithm: boost posts reposted by people you follow & posts from classmates in the same combination
+  // Live tick so relative timestamps (Just now -> 23m ago -> 2h ago) stay accurate
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setNowTick(Date.now());
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  // Snapshot already-viewed post IDs once per user session so posts never disappear mid-scroll
+  if (
+    posts.length > 0 &&
+    (!initialViewedRef.current || initialViewedRef.current.userId !== currentUserId)
+  ) {
+    const ids = new Set<string>();
+    for (const p of posts) {
+      if ((p.viewedBy || []).includes(currentUserId)) {
+        ids.add(p.id);
+      }
+    }
+    initialViewedRef.current = { userId: currentUserId, ids };
+  }
+
+  // Smart feed ranking: Following authors, reposts by followed, liked-author affinity, likes, classmate, pinned, and newest->oldest recency
   const rankedPosts = useMemo(() => {
     const myCombo = me?.combination || '';
     const myFollowing = new Set(me?.following || []);
+    const likedAuthors = new Set<string>();
+    for (const p of posts) {
+      if (p.userId !== currentUserId && (p.likedBy || []).includes(currentUserId)) {
+        likedAuthors.add(p.userId);
+      }
+    }
+
+    const scoreOf = (p: PostItem) => {
+      const author = users[p.userId];
+      const isFollowingAuthor = myFollowing.has(p.userId) ? 1 : 0;
+      const isLikedAuthor = likedAuthors.has(p.userId) ? 1 : 0;
+      const isClassmate = myCombo && author?.combination === myCombo && p.userId !== currentUserId ? 1 : 0;
+      const repostBoost = (p.repostedBy || []).some((uid) => myFollowing.has(uid) || uid === currentUserId) ? 1 : 0;
+      const likeEngagementMs = Math.min((p.likedBy || []).length, 40) * 20 * 60_000;
+      return (
+        p.createdAt +
+        isFollowingAuthor * 18 * 3600_000 +
+        repostBoost * 12 * 3600_000 +
+        isLikedAuthor * 8 * 3600_000 +
+        likeEngagementMs +
+        isClassmate * 4 * 3600_000 +
+        (p.pinned ? 6 * 3600_000 : 0)
+      );
+    };
+
     return [...posts].sort((a, b) => {
-      const aAuthor = users[a.userId];
-      const bAuthor = users[b.userId];
-      const aMatch = myCombo && aAuthor?.combination === myCombo && a.userId !== currentUserId ? 1 : 0;
-      const bMatch = myCombo && bAuthor?.combination === myCombo && b.userId !== currentUserId ? 1 : 0;
-      const aRepostBoost = (a.repostedBy || []).some((uid) => myFollowing.has(uid) || uid === currentUserId) ? 1 : 0;
-      const bRepostBoost = (b.repostedBy || []).some((uid) => myFollowing.has(uid) || uid === currentUserId) ? 1 : 0;
-      const aScore = a.createdAt + aMatch * 6 * 3600_000 + aRepostBoost * 10 * 3600_000 + (a.pinned ? 2 * 3600_000 : 0);
-      const bScore = b.createdAt + bMatch * 6 * 3600_000 + bRepostBoost * 10 * 3600_000 + (b.pinned ? 2 * 3600_000 : 0);
-      return bScore - aScore;
+      const diff = scoreOf(b) - scoreOf(a);
+      return diff !== 0 ? diff : b.createdAt - a.createdAt;
     });
   }, [posts, users, me?.combination, me?.following, currentUserId]);
+
+  // When there are many posts (10+), avoid re-showing already viewed posts unless the user asks
+  const { visiblePosts, hiddenSeenCount } = useMemo(() => {
+    const MANY_POSTS_THRESHOLD = 10;
+    const seenSnap =
+      initialViewedRef.current?.userId === currentUserId
+        ? initialViewedRef.current.ids
+        : new Set<string>();
+    if (rankedPosts.length < MANY_POSTS_THRESHOLD || showSeenPosts || seenSnap.size === 0) {
+      return { visiblePosts: rankedPosts, hiddenSeenCount: 0 };
+    }
+    const unseen: PostItem[] = [];
+    let hidden = 0;
+    for (const p of rankedPosts) {
+      if (p.userId === currentUserId || p.pinned || !seenSnap.has(p.id)) {
+        unseen.push(p);
+      } else {
+        hidden += 1;
+      }
+    }
+    if (unseen.length === 0) {
+      return { visiblePosts: rankedPosts, hiddenSeenCount: 0 };
+    }
+    return { visiblePosts: unseen, hiddenSeenCount: hidden };
+  }, [rankedPosts, currentUserId, showSeenPosts]);
 
   useEffect(() => {
     function closeOnOutside() {
@@ -168,7 +236,7 @@ export function FeedView({
       { threshold: [0, 0.25, 0.45, 0.6, 0.75, 0.9, 1] }
     );
 
-    rankedPosts.forEach((p) => {
+    visiblePosts.forEach((p) => {
       const el = cardRefs.current[p.id];
       if (el) observer.observe(el);
     });
@@ -176,7 +244,7 @@ export function FeedView({
     return () => {
       observer.disconnect();
     };
-  }, [rankedPosts]);
+  }, [visiblePosts]);
 
   // Pause everything when browser tab becomes hidden
   useEffect(() => {
@@ -269,7 +337,7 @@ export function FeedView({
         onOpenChat={onOpenChat}
       />
 
-      {rankedPosts.length === 0 ? (
+      {visiblePosts.length === 0 ? (
         <div className="bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 rounded-2xl p-10 text-center feed-card-in">
           <div className="w-12 h-12 rounded-2xl bg-blue-50 dark:bg-blue-950/50 text-[#0066FF] flex items-center justify-center mx-auto mb-3">
             <Camera className="w-6 h-6" />
@@ -290,7 +358,7 @@ export function FeedView({
         </div>
       ) : (
         <div className="space-y-5">
-          {rankedPosts.map((post, postIdx) => {
+          {visiblePosts.map((post, postIdx) => {
             const author = users[post.userId];
             if (!author) return null;
             const media = post.media || [];
@@ -348,8 +416,9 @@ export function FeedView({
                         {author.name}
                         {author.verified && <VerifiedBadge className="w-3.5 h-3.5" />}
                       </div>
-                      <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                        {post.location} · {daysLeftLabel(post.createdAt)}
+                      <div className="text-xs text-slate-500 dark:text-slate-400 truncate tabular-nums">
+                        {post.location ? `${post.location} · ` : ''}
+                        {timeAgo(post.createdAt, nowTick)} · {daysLeftLabel(post.createdAt, nowTick)}
                         {isClassmate && ` · ${author.combination}`}
                         {post.repostedFrom && ` · Reposted @${post.repostedFrom.username}`}
                       </div>
@@ -741,12 +810,24 @@ export function FeedView({
                             post.comments.length === 1 ? 'comment' : 'comments'
                           }`}
                     </button>
-                    <span className="tabular-nums">{timeAgo(post.createdAt)}</span>
+                    <span className="tabular-nums">{timeAgo(post.createdAt, nowTick)}</span>
                   </div>
                 </div>
               </article>
             );
           })}
+
+          {hiddenSeenCount > 0 && !showSeenPosts && (
+            <div className="pt-2 flex justify-center">
+              <button
+                type="button"
+                onClick={() => setShowSeenPosts(true)}
+                className="px-4 py-2.5 rounded-full bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:border-[#0066FF] hover:text-[#0066FF] transition-colors tap-bounce"
+              >
+                Show {hiddenSeenCount} already viewed {hiddenSeenCount === 1 ? 'post' : 'posts'}
+              </button>
+            </div>
+          )}
         </div>
       )}
 

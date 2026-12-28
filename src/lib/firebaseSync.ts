@@ -1,5 +1,4 @@
 import {
-  arrayRemove,
   arrayUnion,
   collection,
   deleteDoc,
@@ -122,6 +121,38 @@ function safeIdToken(raw: string, fallback = 'student'): string {
 function toIntMs(val: unknown): number {
   const num = Number(val);
   return Number.isFinite(num) && num > 0 ? Math.round(num) : Date.now();
+}
+
+function resolveTimestampMs(serverTs: unknown, fallbackMs: unknown): number {
+  if (
+    serverTs &&
+    typeof serverTs === 'object' &&
+    'toMillis' in serverTs &&
+    typeof (serverTs as { toMillis?: unknown }).toMillis === 'function'
+  ) {
+    try {
+      const ms = Number((serverTs as { toMillis: () => number }).toMillis());
+      if (Number.isFinite(ms) && ms > 0) return Math.round(ms);
+    } catch {
+      // Fallback below
+    }
+  }
+  return toIntMs(fallbackMs);
+}
+
+function cleanStringList(arr: unknown, maxLen = 500): string[] {
+  if (!Array.isArray(arr)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of arr) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+    if (out.length >= maxLen) break;
+  }
+  return out;
 }
 
 export function formatFirestoreWriteError(error: unknown): string {
@@ -280,12 +311,8 @@ function mapPublicProfile(id: string, data: Record<string, unknown>): UserProfil
     combination: String(data.combination || ''),
     avatar: String(data.avatarUrl || ''),
     coverPhoto: data.coverPhotoUrl ? String(data.coverPhotoUrl) : null,
-    followers: Array.isArray(data.followers)
-      ? (data.followers as unknown[]).map(String).slice(0, 500)
-      : [],
-    following: Array.isArray(data.following)
-      ? (data.following as unknown[]).map(String).slice(0, 500)
-      : [],
+    followers: cleanStringList(data.followers, 500),
+    following: cleanStringList(data.following, 500),
     verified: Boolean(data.verified),
     monetized: Boolean(data.monetized),
     lastActive: toIntMs(data.lastActiveMs),
@@ -383,7 +410,7 @@ function mapPostDoc(id: string, data: Record<string, unknown>): PostItem {
     bookmarkedBy: Array.isArray(data.bookmarkedBy)
       ? (data.bookmarkedBy as unknown[]).map(String)
       : [],
-    createdAt: toIntMs(data.createdAtMs),
+    createdAt: resolveTimestampMs(data.createdAt, data.createdAtMs),
     comments,
   };
 }
@@ -399,8 +426,8 @@ function mapStoryDoc(id: string, data: Record<string, unknown>): StoryItem {
     src: String(data.mediaUrl || ''),
     storagePath: data.storagePath ? String(data.storagePath) : null,
     caption: String(data.caption || ''),
-    createdAt: toIntMs(data.createdAtMs),
-    seenBy: Array.isArray(data.seenBy) ? (data.seenBy as unknown[]).map(String) : [],
+    createdAt: resolveTimestampMs(data.createdAt, data.createdAtMs),
+    seenBy: cleanStringList(data.seenBy, 500),
     likedBy: Array.isArray(data.likedBy) ? (data.likedBy as unknown[]).map(String) : [],
     durationSec: typeof data.durationSec === 'number' ? data.durationSec : undefined,
     privacy,
@@ -425,7 +452,7 @@ function formatClock(ts: number): string {
 }
 
 function mapMessageDoc(id: string, data: Record<string, unknown>): ChatMessage {
-  const createdAt = toIntMs(data.createdAtMs);
+  const createdAt = resolveTimestampMs(data.createdAt, data.createdAtMs);
   const rawImg = typeof data.mediaUrl === 'string' && data.mediaUrl ? data.mediaUrl : null;
   const expiredByAge = Boolean(rawImg && Date.now() - createdAt >= MEDIA_POST_TTL_MS);
   return {
@@ -452,7 +479,7 @@ function mapAnnouncementDoc(id: string, data: Record<string, unknown>): Announce
     priority: data.priority === 'urgent' ? 'urgent' : 'info',
     authorId: String(data.authorId || ''),
     authorName: String(data.authorName || 'Lycée de Ruhango'),
-    createdAt: toIntMs(data.createdAtMs),
+    createdAt: resolveTimestampMs(data.createdAt, data.createdAtMs),
   };
 }
 
@@ -469,17 +496,49 @@ function mapVerificationDoc(id: string, data: Record<string, unknown>): Verifica
         : data.status === 'rejected'
           ? 'rejected'
           : 'pending',
-    createdAt: toIntMs(data.createdAtMs),
+    createdAt: resolveTimestampMs(data.createdAt, data.createdAtMs),
   };
 }
 
 // ---------- Real-time onSnapshot listeners ----------
 
+export interface FollowEdge {
+  id: string;
+  followerId: string;
+  targetId: string;
+}
+
+export function subscribeFollows(
+  onChange: (edges: FollowEdge[]) => void,
+  onError?: (msg: string) => void
+): Unsubscribe {
+  const q = query(collection(db, 'follows'), limit(1000));
+  return onSnapshot(
+    q,
+    (snap) => {
+      const edges: FollowEdge[] = snap.docs
+        .map((d) => {
+          const data = d.data();
+          return {
+            id: String(data.id || d.id),
+            followerId: String(data.followerId || ''),
+            targetId: String(data.targetId || ''),
+          };
+        })
+        .filter((e) => Boolean(e.followerId && e.targetId && e.followerId !== e.targetId));
+      onChange(edges);
+    },
+    (err) => {
+      onError?.(formatFirestoreWriteError(err));
+    }
+  );
+}
+
 export function subscribePublicProfiles(
   onChange: (profiles: UserProfile[]) => void,
   onError?: (msg: string) => void
 ): Unsubscribe {
-  const q = query(collection(db, 'publicProfiles'), limit(200));
+  const q = query(collection(db, 'publicProfiles'), limit(350));
   return onSnapshot(
     q,
     (snap) => {
@@ -623,8 +682,8 @@ export function subscribeUserMessages(
     onChange(list);
   };
 
-  const sentQ = query(collection(db, 'messages'), where('senderId', '==', uid), limit(150));
-  const recvQ = query(collection(db, 'messages'), where('receiverId', '==', uid), limit(150));
+  const sentQ = query(collection(db, 'messages'), where('senderId', '==', uid), limit(350));
+  const recvQ = query(collection(db, 'messages'), where('receiverId', '==', uid), limit(350));
 
   const unsubSent = onSnapshot(
     sentQ,
@@ -683,31 +742,46 @@ export function subscribeAllMessagesForAdmin(
  * combination, avatar, or cover photo! It only touches lastActiveMs (and
  * auto-promotes kwitondaapacifique@gmail.com to verified official Lycée).
  */
+const inflightEnsureProfile = new Map<string, Promise<void>>();
+
 export async function ensurePublicProfileExists(user: UserProfile): Promise<void> {
   const fbUser = auth.currentUser;
   if (!fbUser || fbUser.uid !== user.id) return;
-  const admin = isAdminEmail(fbUser.email) && fbUser.emailVerified;
-  const docRef = doc(db, 'publicProfiles', user.id);
-  const snap = await getDoc(docRef);
 
-  if (!snap.exists()) {
-    await syncPublicProfileToFirestore(user);
-    return;
+  const existingPromise = inflightEnsureProfile.get(user.id);
+  if (existingPromise) {
+    return existingPromise;
   }
 
-  const data = snap.data();
-  const patch: Record<string, unknown> = {
-    lastActiveMs: Math.round(Date.now()),
-    updatedAt: serverTimestamp(),
-  };
-  if (admin) {
-    if (data.verified !== true) patch.verified = true;
-    if (String(data.name || '') !== 'Lycée de Ruhango') patch.name = 'Lycée de Ruhango';
-    if (String(data.username || '').toLowerCase() !== 'lycee_de_ruhango') {
-      patch.username = 'lycee_de_ruhango';
+  const run = (async () => {
+    const admin = isAdminEmail(fbUser.email) && fbUser.emailVerified;
+    const docRef = doc(db, 'publicProfiles', user.id);
+    const snap = await getDoc(docRef);
+
+    if (!snap.exists()) {
+      await syncPublicProfileToFirestore(user);
+      return;
     }
-  }
-  await updateDoc(docRef, patch).catch(() => {});
+
+    const data = snap.data();
+    const patch: Record<string, unknown> = {
+      lastActiveMs: Math.round(Date.now()),
+      updatedAt: serverTimestamp(),
+    };
+    if (admin) {
+      if (data.verified !== true) patch.verified = true;
+      if (String(data.name || '') !== 'Lycée de Ruhango') patch.name = 'Lycée de Ruhango';
+      if (String(data.username || '').toLowerCase() !== 'lycee_de_ruhango') {
+        patch.username = 'lycee_de_ruhango';
+      }
+    }
+    await updateDoc(docRef, patch).catch(() => {});
+  })().finally(() => {
+    inflightEnsureProfile.delete(user.id);
+  });
+
+  inflightEnsureProfile.set(user.id, run);
+  return run;
 }
 
 export async function syncPublicProfileToFirestore(user: UserProfile): Promise<void> {
@@ -748,9 +822,10 @@ export async function syncPublicProfileToFirestore(user: UserProfile): Promise<v
       combination: safeCombo,
       avatarUrl,
       coverPhotoUrl,
-      followers: (user.followers || []).slice(0, 500),
-      following: (user.following || []).slice(0, 500),
+      followers: cleanStringList(user.followers, 500),
+      following: cleanStringList(user.following, 500),
       verified: admin,
+      monetized: false,
       lastActiveMs: Math.round(Date.now()),
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
@@ -798,50 +873,38 @@ export async function touchUserLastActive(uid: string): Promise<void> {
   }
 }
 
-export async function updateFollowRelationInFirestore(
+export async function setFollowRelationInFirestore(
   meId: string,
   targetId: string,
-  willFollow: boolean,
-  meFallback?: UserProfile
+  willFollow: boolean
 ): Promise<void> {
   if (!canWriteFirestore() || auth.currentUser?.uid !== meId) {
     throw new Error('Please sign in to follow classmates.');
   }
-  const meRef = doc(db, 'publicProfiles', meId);
-  const targetRef = doc(db, 'publicProfiles', targetId);
-
-  let meSnap = await getDoc(meRef);
-  if (!meSnap.exists() && meFallback) {
-    await syncPublicProfileToFirestore(meFallback);
-    meSnap = await getDoc(meRef);
+  if (!targetId || targetId === meId) {
+    throw new Error('Cannot follow this account.');
   }
-  if (!meSnap.exists()) {
-    throw new Error('Your online profile could not be loaded. Refresh and try again.');
-  }
-
-  const targetSnap = await getDoc(targetRef);
-  if (!targetSnap.exists()) {
-    throw new Error('This account does not exist online yet.');
-  }
-
-  await updateDoc(meRef, {
-    following: willFollow ? arrayUnion(targetId) : arrayRemove(targetId),
-    updatedAt: serverTimestamp(),
-  });
-
-  try {
-    await updateDoc(targetRef, {
-      followers: willFollow ? arrayUnion(meId) : arrayRemove(meId),
-      updatedAt: serverTimestamp(),
+  const followId = `${meId}__${targetId}`;
+  const ref = doc(db, 'follows', followId);
+  if (willFollow) {
+    await setDoc(ref, {
+      id: followId,
+      followerId: meId,
+      targetId,
+      createdAt: serverTimestamp(),
     });
-  } catch (err) {
-    // Revert my following list if target followers update fails
-    await updateDoc(meRef, {
-      following: willFollow ? arrayRemove(targetId) : arrayUnion(targetId),
-      updatedAt: serverTimestamp(),
-    }).catch(() => {});
-    throw err;
+  } else {
+    await deleteDoc(ref);
   }
+}
+
+export async function updateFollowRelationInFirestore(
+  meId: string,
+  targetId: string,
+  willFollow: boolean,
+  _meFallback?: UserProfile
+): Promise<void> {
+  await setFollowRelationInFirestore(meId, targetId, willFollow);
 }
 
 // ---------- Post Writes ----------
@@ -1067,26 +1130,40 @@ export async function deleteStoryFromFirestore(
 
 export async function syncMessageToFirestore(msg: ChatMessage): Promise<void> {
   if (!canWriteFirestore() || !auth.currentUser || msg.sender !== auth.currentUser.uid) {
-    throw new Error('Please verify your email to send messages online.');
+    throw new Error('Please sign in again to send messages online.');
   }
   const mediaUrl = safeMediaField(msg.image);
   const createdAtMs = toIntMs(msg.createdAt);
-  await setDoc(doc(db, 'messages', msg.id), {
+  const payload = {
     id: msg.id,
     senderId: msg.sender,
     receiverId: msg.receiver,
-    text: (msg.text || '').slice(0, 1500),
+    text: (msg.text || '').slice(0, 1400),
     mediaUrl,
     imageExpired: Boolean(msg.imageExpired),
     storagePath: safeStoragePath(msg.storagePath),
     sticker: (msg.sticker || '').slice(0, 40),
-    replyTo: (msg.replyTo || '').slice(0, 200),
+    replyTo: (msg.replyTo || '').slice(0, 180),
     seen: false,
     createdAtMs,
     mediaExpiresAtMs: mediaUrl ? Math.round(createdAtMs + MEDIA_POST_TTL_MS) : 0,
     expiresAtMs: Math.round(createdAtMs + CHAT_TEXT_TTL_MS),
     createdAt: serverTimestamp(),
-  });
+  };
+
+  const msgRef = doc(db, 'messages', msg.id);
+  try {
+    await setDoc(msgRef, payload);
+  } catch (err) {
+    const code = (err as { code?: string })?.code || '';
+    if (code === 'unavailable' || code === 'deadline-exceeded' || code === 'aborted') {
+      await new Promise((r) => window.setTimeout(r, 450));
+      await setDoc(msgRef, payload);
+      return;
+    }
+    console.error('Message write failed:', code, err);
+    throw err;
+  }
 }
 
 export async function markMessageSeenInFirestore(messageId: string): Promise<void> {
@@ -1288,6 +1365,15 @@ export async function deleteUserAccountFromFirestore(
     if (sp) await deleteStoragePath(sp);
     await deleteDoc(d.ref);
     result.deletedMessages += 1;
+  }
+
+  // Delete follow edges involving this user
+  const [fSentSnap, fRecvSnap] = await Promise.all([
+    getDocs(query(collection(db, 'follows'), where('followerId', '==', targetUserId), limit(300))),
+    getDocs(query(collection(db, 'follows'), where('targetId', '==', targetUserId), limit(300))),
+  ]);
+  for (const d of [...fSentSnap.docs, ...fRecvSnap.docs]) {
+    await deleteDoc(d.ref).catch(() => {});
   }
 
   // Delete note, verification request, public profile, and private user metadata
