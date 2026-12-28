@@ -83,6 +83,7 @@ import {
   deleteUserAccountFromFirestore,
   ensurePublicProfileExists,
   formatFirestoreWriteError,
+  markMessageDeliveredInFirestore,
   markMessageSeenInFirestore,
   prepareMediaForCloud,
   recordPostViewInFirestore,
@@ -264,6 +265,8 @@ export default function App() {
   const cleanedDupLyceeRef = useRef<boolean>(false);
   const pendingMessagesRef = useRef<Map<string, ChatMessage>>(new Map());
   const pendingFollowRef = useRef<Set<string>>(new Set());
+  const deliveredInFlightRef = useRef<Set<string>>(new Set());
+  const seenInFlightRef = useRef<Set<string>>(new Set());
   const notifBaselineReadyRef = useRef<boolean>(false);
   const bannerTimerRef = useRef<number | null>(null);
 
@@ -431,6 +434,22 @@ export default function App() {
   useEffect(() => {
     if (!authUid) return;
 
+    // Immediately hydrate cached messages so updates/reloads never show an empty chat screen
+    try {
+      const raw = localStorage.getItem(`ikirezi_msg_cache_v2_${authUid}`);
+      if (raw) {
+        const parsed = JSON.parse(raw) as ChatMessage[];
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          setUserMessages((prev) => {
+            if (prev.length > 0) return prev;
+            return parsed.sort((a, b) => a.createdAt - b.createdAt);
+          });
+        }
+      }
+    } catch {
+      // Ignore corrupt cache
+    }
+
     const unsubs: (() => void)[] = [];
     unsubs.push(
       subscribePublicProfiles((profiles) => {
@@ -488,12 +507,14 @@ export default function App() {
       subscribeUserMessages(
         authUid,
         (msgs) => {
-          const serverIds = new Set(msgs.map((m) => m.id));
+          const serverMap = new Map<string, ChatMessage>();
+          msgs.forEach((m) => serverMap.set(m.id, m));
           const merged = [...msgs];
           pendingMessagesRef.current.forEach((pendingMsg, id) => {
-            if (serverIds.has(id)) {
+            const serverMatch = serverMap.get(id);
+            if (serverMatch && !serverMatch.deliveryPending) {
               pendingMessagesRef.current.delete(id);
-            } else {
+            } else if (!serverMatch) {
               merged.push(pendingMsg);
             }
           });
@@ -515,6 +536,20 @@ export default function App() {
     };
   }, [authUid, authIsAdmin, emailVerified, showListenerError]);
 
+  // Persist a safe read-through message cache so updates/reloads never lose visible history
+  useEffect(() => {
+    if (!authUid || userMessages.length === 0) return;
+    try {
+      const compact = userMessages.slice(-250).map((m) => ({
+        ...m,
+        image: m.image && m.image.startsWith('data:') && m.image.length > 80_000 ? null : m.image,
+      }));
+      localStorage.setItem(`ikirezi_msg_cache_v2_${authUid}`, JSON.stringify(compact));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [authUid, userMessages]);
+
   // Direct real-time two-way listener for the currently open conversation
   useEffect(() => {
     if (!authUid || activeTab !== 'messages' || !activePeerId || activePeerId === authUid) {
@@ -529,7 +564,9 @@ export default function App() {
           prev.forEach((m) => map.set(m.id, m));
           directMsgs.forEach((m) => {
             map.set(m.id, m);
-            pendingMessagesRef.current.delete(m.id);
+            if (!m.deliveryPending) {
+              pendingMessagesRef.current.delete(m.id);
+            }
           });
           return Array.from(map.values()).sort((a, b) => a.createdAt - b.createdAt);
         });
@@ -822,15 +859,48 @@ export default function App() {
     document.title = total > 0 ? `(${total}) Ikirezi App` : 'Ikirezi App';
   }, [unreadMsgCount, unreadNotifCount]);
 
-  // Mark unseen incoming messages as seen when viewing a peer's chat thread
+  // Automatically mark any incoming message as DELIVERED (double white ticks) once recipient has internet open
+  useEffect(() => {
+    if (!currentUser) return;
+    const undelivered = userMessages.filter(
+      (m) =>
+        m.receiver === currentUser.id &&
+        !m.delivered &&
+        !m.seen &&
+        !m.deliveryPending &&
+        !deliveredInFlightRef.current.has(m.id)
+    );
+    undelivered.forEach((m) => {
+      deliveredInFlightRef.current.add(m.id);
+      markMessageDeliveredInFirestore(m.id).catch(() => {
+        deliveredInFlightRef.current.delete(m.id);
+      });
+    });
+  }, [currentUser, userMessages]);
+
+  // Mark unseen incoming messages as SEEN (double green ticks) only when recipient opens that chat visibly
   useEffect(() => {
     if (!currentUser || !activePeerId || activeTab !== 'messages') return;
-    const unseen = userMessages.filter(
-      (m) => m.sender === activePeerId && m.receiver === currentUser.id && !m.seen
-    );
-    unseen.forEach((m) => {
-      markMessageSeenInFirestore(m.id).catch(() => {});
-    });
+    const markVisibleUnseen = () => {
+      if (document.hidden) return;
+      const unseen = userMessages.filter(
+        (m) =>
+          m.sender === activePeerId &&
+          m.receiver === currentUser.id &&
+          !m.seen &&
+          !m.deliveryPending &&
+          !seenInFlightRef.current.has(m.id)
+      );
+      unseen.forEach((m) => {
+        seenInFlightRef.current.add(m.id);
+        markMessageSeenInFirestore(m.id).catch(() => {
+          seenInFlightRef.current.delete(m.id);
+        });
+      });
+    };
+    markVisibleUnseen();
+    document.addEventListener('visibilitychange', markVisibleUnseen);
+    return () => document.removeEventListener('visibilitychange', markVisibleUnseen);
   }, [currentUser, activePeerId, activeTab, userMessages]);
 
   // Trigger WhatsApp-style home/lock-screen + interactive heads-up banner for new alerts
@@ -1034,7 +1104,9 @@ export default function App() {
       replyTo: payload.replyTo || null,
       time: formatClock(now),
       createdAt: now,
+      delivered: false,
       seen: false,
+      deliveryPending: true,
     };
 
     // Optimistic append + pending map so rapid back-to-back messages never flicker or get overwritten
@@ -1044,7 +1116,13 @@ export default function App() {
     );
     try {
       await syncMessageToFirestore(msg);
-      pendingMessagesRef.current.delete(msgId);
+      const sentMsg: ChatMessage = { ...msg, deliveryPending: false };
+      if (pendingMessagesRef.current.has(msgId)) {
+        pendingMessagesRef.current.set(msgId, sentMsg);
+      }
+      setUserMessages((prev) =>
+        prev.map((m) => (m.id === msgId ? { ...m, deliveryPending: false } : m))
+      );
     } catch (err) {
       pendingMessagesRef.current.delete(msgId);
       setUserMessages((prev) => prev.filter((m) => m.id !== msgId));

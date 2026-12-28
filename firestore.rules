@@ -151,7 +151,10 @@ service cloud.firestore {
         && (!('storagePath' in data) || (data.storagePath is string && data.storagePath.size() <= 400))
         && (!('sticker' in data) || (data.sticker is string && data.sticker.size() <= 40))
         && (!('replyTo' in data) || (data.replyTo is string && data.replyTo.size() <= 200))
+        && (!('delivered' in data) || data.delivered is bool)
+        && (!('deliveredAtMs' in data) || data.deliveredAtMs is int)
         && (!('seen' in data) || data.seen is bool)
+        && (!('seenAtMs' in data) || data.seenAtMs is int)
         && data.createdAtMs is int
         && (!('mediaExpiresAtMs' in data) || data.mediaExpiresAtMs is int)
         && data.expiresAtMs is int
@@ -357,7 +360,7 @@ service cloud.firestore {
       allow create: if isSignedIn()
         && isValidId(messageId)
         && incoming().keys().hasAll(['id', 'senderId', 'receiverId', 'text', 'createdAtMs', 'expiresAtMs', 'createdAt'])
-        && incoming().keys().hasOnly(['id', 'senderId', 'receiverId', 'text', 'mediaUrl', 'imageExpired', 'storagePath', 'sticker', 'replyTo', 'seen', 'createdAtMs', 'mediaExpiresAtMs', 'expiresAtMs', 'createdAt'])
+        && incoming().keys().hasOnly(['id', 'senderId', 'receiverId', 'text', 'mediaUrl', 'imageExpired', 'storagePath', 'sticker', 'replyTo', 'delivered', 'deliveredAtMs', 'seen', 'seenAtMs', 'createdAtMs', 'mediaExpiresAtMs', 'expiresAtMs', 'createdAt'])
         && isValidMessage(incoming(), messageId)
         && incoming().senderId == request.auth.uid
         && incoming().createdAt == request.time;
@@ -371,7 +374,9 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && (
           (isOwner(existing().receiverId)
-            && incoming().diff(existing()).affectedKeys().hasOnly(['seen']))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['delivered', 'deliveredAtMs', 'seen', 'seenAtMs'])
+            && (!('delivered' in existing()) || existing().delivered == false || incoming().delivered == true)
+            && (!('seen' in existing()) || existing().seen == false || incoming().seen == true))
           || (isAdmin()
             && incoming().diff(existing()).affectedKeys().hasOnly(['mediaUrl', 'storagePath', 'imageExpired']))
         );

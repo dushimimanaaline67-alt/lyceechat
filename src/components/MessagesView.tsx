@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   Check,
   CheckCheck,
+  Clock,
   Image as ImageIcon,
   Info,
   MessageSquareText,
@@ -19,6 +20,60 @@ import { UserAvatar, VerifiedBadge } from './BrandMark';
 import { getStickerById, StickerGraphic, StickerPicker, type StickerDef } from './StickerPicker';
 import { compressImage, formatLastSeen, QUICK_EMOJIS } from '../utils/media';
 import type { ChatMessage, Mailbox, UserProfile } from '../types';
+
+function MessageStatusTick({
+  message,
+  surface = 'blue',
+}: {
+  message: ChatMessage;
+  surface?: 'blue' | 'sticker' | 'list';
+}) {
+  if (message.deliveryPending) {
+    return (
+      <Clock
+        className={`w-3 h-3 shrink-0 ${
+          surface === 'list' ? 'text-slate-400' : 'text-white/75'
+        }`}
+        aria-label="Sending"
+      />
+    );
+  }
+  if (message.seen) {
+    return (
+      <CheckCheck
+        className={`w-3.5 h-3.5 shrink-0 ${
+          surface === 'blue'
+            ? 'text-[#4ADE80] drop-shadow-[0_0_2px_rgba(0,0,0,0.45)]'
+            : surface === 'sticker'
+              ? 'text-[#4ADE80]'
+              : 'text-[#22C55E]'
+        }`}
+        strokeWidth={2.75}
+        aria-label="Read"
+      />
+    );
+  }
+  if (message.delivered) {
+    return (
+      <CheckCheck
+        className={`w-3.5 h-3.5 shrink-0 ${
+          surface === 'list' ? 'text-slate-400 dark:text-slate-300' : 'text-white'
+        }`}
+        strokeWidth={2.5}
+        aria-label="Delivered"
+      />
+    );
+  }
+  return (
+    <Check
+      className={`w-3.5 h-3.5 shrink-0 ${
+        surface === 'list' ? 'text-slate-400 dark:text-slate-300' : 'text-white'
+      }`}
+      strokeWidth={2.5}
+      aria-label="Sent"
+    />
+  );
+}
 
 export function MessagesView({
   currentUserId,
@@ -362,7 +417,7 @@ export function MessagesView({
                 No contacts yet
               </p>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Open another tab and create an account to chat live with Socket.io.
+                When classmates create accounts, they will appear here for live messaging.
               </p>
             </div>
           ) : (
@@ -413,7 +468,7 @@ export function MessagesView({
                     </div>
                     <div className="flex items-center justify-between gap-2 mt-0.5">
                       <p
-                        className={`text-xs truncate ${
+                        className={`text-xs truncate flex items-center gap-1 ${
                           typing
                             ? 'text-[#0066FF] dark:text-[#60A5FA] font-medium'
                             : unread > 0
@@ -421,7 +476,10 @@ export function MessagesView({
                               : 'text-slate-500 dark:text-slate-400'
                         }`}
                       >
-                        {preview}
+                        {!typing && last && last.sender === currentUserId && (
+                          <MessageStatusTick message={last} surface="list" />
+                        )}
+                        <span className="truncate">{preview}</span>
                       </p>
                       {unread > 0 && (
                         <span className="min-w-[20px] h-5 px-1.5 rounded-full bg-[#0066FF] text-white text-[11px] font-bold flex items-center justify-center tabular-nums shrink-0">
@@ -568,14 +626,15 @@ export function MessagesView({
                               </div>
                             )}
                             <StickerGraphic stickerId={m.sticker!} size="lg" />
-                            <div className="flex items-center gap-1 mt-1 px-1 text-[10px] text-slate-400 tabular-nums">
+                            <div
+                              className={`flex items-center gap-1 mt-1 text-[10px] tabular-nums ${
+                                isMe
+                                  ? 'px-1.5 py-0.5 rounded-md bg-slate-800/75 text-white'
+                                  : 'px-1 text-slate-400'
+                              }`}
+                            >
                               <span>{m.time}</span>
-                              {isMe &&
-                                (m.seen ? (
-                                  <CheckCheck className="w-3.5 h-3.5 text-[#0066FF]" />
-                                ) : (
-                                  <Check className="w-3.5 h-3.5" />
-                                ))}
+                              {isMe && <MessageStatusTick message={m} surface="sticker" />}
                             </div>
                           </div>
                         ) : (
@@ -608,16 +667,11 @@ export function MessagesView({
                             {m.text && <p className="break-words whitespace-pre-wrap">{m.text}</p>}
                             <div
                               className={`flex items-center justify-end gap-1 mt-1 text-[10px] tabular-nums ${
-                                isMe ? 'text-blue-100' : 'text-slate-400'
+                                isMe ? 'text-white/90' : 'text-slate-400'
                               }`}
                             >
                               <span>{m.time}</span>
-                              {isMe &&
-                                (m.seen ? (
-                                  <CheckCheck className="w-3.5 h-3.5" />
-                                ) : (
-                                  <Check className="w-3.5 h-3.5" />
-                                ))}
+                              {isMe && <MessageStatusTick message={m} surface="blue" />}
                             </div>
                           </div>
                         )}

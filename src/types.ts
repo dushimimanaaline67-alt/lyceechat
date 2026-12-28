@@ -43,7 +43,11 @@ export interface ChatMessage {
   replyTo?: string | null;
   time: string;
   createdAt: number;
+  delivered?: boolean;
+  deliveredAtMs?: number;
   seen?: boolean;
+  seenAtMs?: number;
+  deliveryPending?: boolean;
 }
 
 export interface ChatThread {

@@ -452,10 +452,16 @@ function formatClock(ts: number): string {
   return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
-function mapMessageDoc(id: string, data: Record<string, unknown>): ChatMessage {
+function mapMessageDoc(
+  id: string,
+  data: Record<string, unknown>,
+  deliveryPending = false
+): ChatMessage {
   const createdAt = resolveTimestampMs(data.createdAt, data.createdAtMs);
   const rawImg = typeof data.mediaUrl === 'string' && data.mediaUrl ? data.mediaUrl : null;
   const expiredByAge = Boolean(rawImg && Date.now() - createdAt >= MEDIA_POST_TTL_MS);
+  const seen = Boolean(data.seen);
+  const delivered = seen || Boolean(data.delivered);
   return {
     id: String(data.id || id),
     sender: String(data.senderId || ''),
@@ -466,7 +472,11 @@ function mapMessageDoc(id: string, data: Record<string, unknown>): ChatMessage {
     storagePath: data.storagePath ? String(data.storagePath) : null,
     sticker: data.sticker ? String(data.sticker) : null,
     replyTo: data.replyTo ? String(data.replyTo) : null,
-    seen: Boolean(data.seen),
+    delivered,
+    deliveredAtMs: typeof data.deliveredAtMs === 'number' && data.deliveredAtMs > 0 ? data.deliveredAtMs : undefined,
+    seen,
+    seenAtMs: typeof data.seenAtMs === 'number' && data.seenAtMs > 0 ? data.seenAtMs : undefined,
+    deliveryPending,
     time: formatClock(createdAt),
     createdAt,
   };
@@ -664,6 +674,16 @@ export function subscribeVerificationRequests(
  * Listens to BOTH messages sent by `uid` and messages received by `uid`
  * so Firestore list rules are strictly satisfied for non-admin accounts.
  */
+function isHardFirestoreError(err: unknown): boolean {
+  const code = (err as { code?: string })?.code || '';
+  return (
+    code === 'permission-denied' ||
+    code === 'failed-precondition' ||
+    code === 'resource-exhausted' ||
+    code === 'unauthenticated'
+  );
+}
+
 export function subscribeUserMessages(
   uid: string,
   onChange: (messages: ChatMessage[]) => void,
@@ -688,40 +708,101 @@ export function subscribeUserMessages(
 
   const applyDocs = (
     target: Map<string, ChatMessage>,
-    docs: { id: string; data: () => Record<string, unknown> }[]
+    docs: {
+      id: string;
+      data: () => Record<string, unknown>;
+      metadata?: { hasPendingWrites?: boolean };
+    }[],
+    fromCache: boolean
   ) => {
+    // Never wipe already-loaded messages with an empty offline cache snapshot during reconnect/update
+    if (fromCache && docs.length === 0 && target.size > 0) return;
     target.clear();
     docs.forEach((d) => {
-      target.set(d.id, mapMessageDoc(d.id, d.data()));
+      target.set(d.id, mapMessageDoc(d.id, d.data(), Boolean(d.metadata?.hasPendingWrites)));
     });
     emit();
   };
 
-  // Immediately sync fresh server snapshots so stale offline cache never hides new replies
-  getDocsFromServer(sentQ)
-    .then((snap) => applyDocs(sentMap, snap.docs as { id: string; data: () => Record<string, unknown> }[]))
-    .catch(() => {});
-  getDocsFromServer(recvQ)
-    .then((snap) => applyDocs(recvMap, snap.docs as { id: string; data: () => Record<string, unknown> }[]))
-    .catch(() => {});
+  const syncFromServer = () => {
+    getDocsFromServer(sentQ)
+      .then((snap) =>
+        applyDocs(
+          sentMap,
+          snap.docs as {
+            id: string;
+            data: () => Record<string, unknown>;
+            metadata?: { hasPendingWrites?: boolean };
+          }[],
+          false
+        )
+      )
+      .catch((err) => {
+        if (isHardFirestoreError(err)) onError?.(formatFirestoreWriteError(err));
+      });
+    getDocsFromServer(recvQ)
+      .then((snap) =>
+        applyDocs(
+          recvMap,
+          snap.docs as {
+            id: string;
+            data: () => Record<string, unknown>;
+            metadata?: { hasPendingWrites?: boolean };
+          }[],
+          false
+        )
+      )
+      .catch((err) => {
+        if (isHardFirestoreError(err)) onError?.(formatFirestoreWriteError(err));
+      });
+  };
+
+  syncFromServer();
+
+  const onOnline = () => syncFromServer();
+  const onVisibility = () => {
+    if (!document.hidden) syncFromServer();
+  };
+  window.addEventListener('online', onOnline);
+  document.addEventListener('visibilitychange', onVisibility);
 
   const unsubSent = onSnapshot(
     sentQ,
+    { includeMetadataChanges: true },
     (snap) => {
-      applyDocs(sentMap, snap.docs as { id: string; data: () => Record<string, unknown> }[]);
+      applyDocs(
+        sentMap,
+        snap.docs as {
+          id: string;
+          data: () => Record<string, unknown>;
+          metadata?: { hasPendingWrites?: boolean };
+        }[],
+        snap.metadata.fromCache
+      );
     },
     (err) => onError?.(formatFirestoreWriteError(err))
   );
 
   const unsubRecv = onSnapshot(
     recvQ,
+    { includeMetadataChanges: true },
     (snap) => {
-      applyDocs(recvMap, snap.docs as { id: string; data: () => Record<string, unknown> }[]);
+      applyDocs(
+        recvMap,
+        snap.docs as {
+          id: string;
+          data: () => Record<string, unknown>;
+          metadata?: { hasPendingWrites?: boolean };
+        }[],
+        snap.metadata.fromCache
+      );
     },
     (err) => onError?.(formatFirestoreWriteError(err))
   );
 
   return () => {
+    window.removeEventListener('online', onOnline);
+    document.removeEventListener('visibilitychange', onVisibility);
     unsubSent();
     unsubRecv();
   };
@@ -729,8 +810,8 @@ export function subscribeUserMessages(
 
 /**
  * Direct two-way listener for the currently open chat pair.
- * Uses equality-only filters (no composite index needed) + periodic server refresh
- * so both users receive each other's messages even on restricted mobile networks.
+ * Uses equality-only filters (no composite index needed) + live metadata changes
+ * + periodic server refresh while visible so both users see messages & receipts reliably.
  */
 export function subscribeDirectConversation(
   myUid: string,
@@ -765,40 +846,101 @@ export function subscribeDirectConversation(
 
   const applyDocs = (
     target: Map<string, ChatMessage>,
-    docs: { id: string; data: () => Record<string, unknown> }[]
+    docs: {
+      id: string;
+      data: () => Record<string, unknown>;
+      metadata?: { hasPendingWrites?: boolean };
+    }[],
+    fromCache: boolean
   ) => {
+    if (fromCache && docs.length === 0 && target.size > 0) return;
     target.clear();
     docs.forEach((d) => {
-      target.set(d.id, mapMessageDoc(d.id, d.data()));
+      target.set(d.id, mapMessageDoc(d.id, d.data(), Boolean(d.metadata?.hasPendingWrites)));
     });
     emit();
   };
 
   const syncFromServer = () => {
     getDocsFromServer(outQ)
-      .then((snap) => applyDocs(outMap, snap.docs as { id: string; data: () => Record<string, unknown> }[]))
-      .catch(() => {});
+      .then((snap) =>
+        applyDocs(
+          outMap,
+          snap.docs as {
+            id: string;
+            data: () => Record<string, unknown>;
+            metadata?: { hasPendingWrites?: boolean };
+          }[],
+          false
+        )
+      )
+      .catch((err) => {
+        if (isHardFirestoreError(err)) onError?.(formatFirestoreWriteError(err));
+      });
     getDocsFromServer(inQ)
-      .then((snap) => applyDocs(inMap, snap.docs as { id: string; data: () => Record<string, unknown> }[]))
-      .catch(() => {});
+      .then((snap) =>
+        applyDocs(
+          inMap,
+          snap.docs as {
+            id: string;
+            data: () => Record<string, unknown>;
+            metadata?: { hasPendingWrites?: boolean };
+          }[],
+          false
+        )
+      )
+      .catch((err) => {
+        if (isHardFirestoreError(err)) onError?.(formatFirestoreWriteError(err));
+      });
   };
 
   syncFromServer();
-  const pollTimer = window.setInterval(syncFromServer, 6000);
+  const pollTimer = window.setInterval(() => {
+    if (!document.hidden) syncFromServer();
+  }, 6000);
+
+  const onOnline = () => syncFromServer();
+  const onVisibility = () => {
+    if (!document.hidden) syncFromServer();
+  };
+  window.addEventListener('online', onOnline);
+  document.addEventListener('visibilitychange', onVisibility);
 
   const unsubOut = onSnapshot(
     outQ,
-    (snap) => applyDocs(outMap, snap.docs as { id: string; data: () => Record<string, unknown> }[]),
+    { includeMetadataChanges: true },
+    (snap) =>
+      applyDocs(
+        outMap,
+        snap.docs as {
+          id: string;
+          data: () => Record<string, unknown>;
+          metadata?: { hasPendingWrites?: boolean };
+        }[],
+        snap.metadata.fromCache
+      ),
     (err) => onError?.(formatFirestoreWriteError(err))
   );
   const unsubIn = onSnapshot(
     inQ,
-    (snap) => applyDocs(inMap, snap.docs as { id: string; data: () => Record<string, unknown> }[]),
+    { includeMetadataChanges: true },
+    (snap) =>
+      applyDocs(
+        inMap,
+        snap.docs as {
+          id: string;
+          data: () => Record<string, unknown>;
+          metadata?: { hasPendingWrites?: boolean };
+        }[],
+        snap.metadata.fromCache
+      ),
     (err) => onError?.(formatFirestoreWriteError(err))
   );
 
   return () => {
     window.clearInterval(pollTimer);
+    window.removeEventListener('online', onOnline);
+    document.removeEventListener('visibilitychange', onVisibility);
     unsubOut();
     unsubIn();
   };
@@ -1233,7 +1375,10 @@ export async function syncMessageToFirestore(msg: ChatMessage): Promise<void> {
     storagePath: safeStoragePath(msg.storagePath),
     sticker: (msg.sticker || '').slice(0, 40),
     replyTo: (msg.replyTo || '').slice(0, 180),
+    delivered: false,
+    deliveredAtMs: 0,
     seen: false,
+    seenAtMs: 0,
     createdAtMs,
     mediaExpiresAtMs: mediaUrl ? Math.round(createdAtMs + MEDIA_POST_TTL_MS) : 0,
     expiresAtMs: Math.round(createdAtMs + CHAT_TEXT_TTL_MS),
@@ -1255,12 +1400,30 @@ export async function syncMessageToFirestore(msg: ChatMessage): Promise<void> {
   }
 }
 
-export async function markMessageSeenInFirestore(messageId: string): Promise<void> {
+export async function markMessageDeliveredInFirestore(messageId: string): Promise<void> {
   if (!canWriteFirestore()) return;
   try {
-    await updateDoc(doc(db, 'messages', messageId), { seen: true });
+    await updateDoc(doc(db, 'messages', messageId), {
+      delivered: true,
+      deliveredAtMs: Math.round(Date.now()),
+    });
   } catch {
-    // Ignore transient errors
+    // Ignore transient errors (will retry on next sync)
+  }
+}
+
+export async function markMessageSeenInFirestore(messageId: string): Promise<void> {
+  if (!canWriteFirestore()) return;
+  const now = Math.round(Date.now());
+  try {
+    await updateDoc(doc(db, 'messages', messageId), {
+      delivered: true,
+      deliveredAtMs: now,
+      seen: true,
+      seenAtMs: now,
+    });
+  } catch {
+    // Ignore transient errors (will retry on next sync)
   }
 }
 
