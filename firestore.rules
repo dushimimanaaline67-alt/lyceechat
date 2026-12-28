@@ -277,8 +277,9 @@ service cloud.firestore {
               )
             ))
           || (isAdmin()
-            && isValidPublicProfile(incoming(), userId)
-            && incoming().diff(existing()).affectedKeys().hasOnly(['verified', 'monetized', 'updatedAt']))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['verified', 'monetized', 'updatedAt'])
+            && (!('verified' in incoming()) || incoming().verified is bool)
+            && (!('monetized' in incoming()) || incoming().monetized is bool))
         );
 
       allow delete: if isAdmin() && isValidId(userId);
@@ -363,11 +364,15 @@ service cloud.firestore {
         && incoming().keys().hasOnly(['id', 'senderId', 'receiverId', 'text', 'mediaUrl', 'imageExpired', 'storagePath', 'sticker', 'replyTo', 'delivered', 'deliveredAtMs', 'seen', 'seenAtMs', 'createdAtMs', 'mediaExpiresAtMs', 'expiresAtMs', 'createdAt'])
         && isValidMessage(incoming(), messageId)
         && incoming().senderId == request.auth.uid
+        && incoming().receiverId != request.auth.uid
+        && (!('delivered' in incoming()) || incoming().delivered == false)
+        && (!('deliveredAtMs' in incoming()) || incoming().deliveredAtMs == 0)
+        && (!('seen' in incoming()) || incoming().seen == false)
+        && (!('seenAtMs' in incoming()) || incoming().seenAtMs == 0)
         && incoming().createdAt == request.time;
 
       allow update: if isSignedIn()
         && isValidId(messageId)
-        && isValidMessage(incoming(), messageId)
         && incoming().id == existing().id
         && incoming().senderId == existing().senderId
         && incoming().receiverId == existing().receiverId
@@ -375,9 +380,14 @@ service cloud.firestore {
         && (
           (isOwner(existing().receiverId)
             && incoming().diff(existing()).affectedKeys().hasOnly(['delivered', 'deliveredAtMs', 'seen', 'seenAtMs'])
+            && (!('delivered' in incoming()) || incoming().delivered is bool)
+            && (!('deliveredAtMs' in incoming()) || incoming().deliveredAtMs is int)
+            && (!('seen' in incoming()) || incoming().seen is bool)
+            && (!('seenAtMs' in incoming()) || incoming().seenAtMs is int)
             && (!('delivered' in existing()) || existing().delivered == false || incoming().delivered == true)
             && (!('seen' in existing()) || existing().seen == false || incoming().seen == true))
           || (isAdmin()
+            && isValidMessage(incoming(), messageId)
             && incoming().diff(existing()).affectedKeys().hasOnly(['mediaUrl', 'storagePath', 'imageExpired']))
         );
 
@@ -453,17 +463,18 @@ service cloud.firestore {
 
       allow update: if isSignedIn()
         && isValidId(userId)
-        && isValidVerificationRequest(incoming(), userId)
-        && incoming().userId == existing().userId
-        && incoming().createdAt == existing().createdAt
+        && (!('userId' in existing()) || incoming().userId == existing().userId)
+        && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
         && incoming().updatedAt == request.time
         && (
           (isOwner(userId)
+            && isValidVerificationRequest(incoming(), userId)
             && incoming().status == 'pending'
             && existing().status != 'approved'
             && incoming().diff(existing()).affectedKeys().hasOnly(['userName', 'username', 'combination', 'reason', 'status', 'updatedAt']))
           || (isAdmin()
-            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+            && incoming().status in ['pending', 'approved', 'rejected'])
         );
 
       allow delete: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());

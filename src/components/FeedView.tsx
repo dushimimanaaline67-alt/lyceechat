@@ -359,8 +359,20 @@ export function FeedView({
       ) : (
         <div className="space-y-5">
           {visiblePosts.map((post, postIdx) => {
-            const author = users[post.userId];
-            if (!author) return null;
+            const author: UserProfile = users[post.userId] || {
+              id: post.userId,
+              name: 'Ikirezi Member',
+              username: 'member',
+              verified: false,
+              avatar: '',
+              coverPhoto: null,
+              bio: '',
+              age: null,
+              combination: '',
+              followers: [],
+              following: [],
+              lastActive: post.createdAt,
+            };
             const media = post.media || [];
             const idx = Math.max(0, Math.min(carouselIdx[post.id] || 0, media.length - 1));
             const currentMedia = media[idx];

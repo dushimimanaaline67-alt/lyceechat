@@ -14,6 +14,8 @@ import {
   Search,
   Trash2,
   UserPlus,
+  Users,
+  X,
 } from 'lucide-react';
 import { UserAvatar, VerifiedBadge } from './BrandMark';
 import { formatLastSeen, timeAgo } from '../utils/media';
@@ -357,6 +359,8 @@ export function ProfileView({
   const [verifyFormOpen, setVerifyFormOpen] = useState(false);
   const [verifyReason, setVerifyReason] = useState('');
   const [verifyBusy, setVerifyBusy] = useState(false);
+  const [followModalTab, setFollowModalTab] = useState<'followers' | 'following' | null>(null);
+  const [followSearch, setFollowSearch] = useState('');
 
   const user =
     users[profileId] ||
@@ -367,6 +371,43 @@ export function ProfileView({
   const isMe = user.id === currentUserId;
   const isFollowing = user.followers.includes(currentUserId);
   const online = onlineUserIds.includes(user.id);
+  const followerIds = user.followers || [];
+  const followingIds = user.following || [];
+  const activeFollowIds =
+    followModalTab === 'followers'
+      ? followerIds
+      : followModalTab === 'following'
+        ? followingIds
+        : [];
+  const qFollow = followSearch.trim().toLowerCase();
+  const visibleFollowList = activeFollowIds
+    .map((id) => ({
+      id,
+      profile:
+        users[id] || {
+          id,
+          name: 'Ikirezi Member',
+          username: id.slice(0, 8),
+          verified: false,
+          avatar: '',
+          coverPhoto: null,
+          bio: '',
+          age: null,
+          combination: '',
+          followers: [],
+          following: [],
+          lastActive: 0,
+        },
+      isLoaded: Boolean(users[id]),
+    }))
+    .filter(({ profile }) => {
+      if (!qFollow) return true;
+      return (
+        profile.name.toLowerCase().includes(qFollow) ||
+        profile.username.toLowerCase().includes(qFollow) ||
+        (profile.combination || '').toLowerCase().includes(qFollow)
+      );
+    });
 
   async function handleVerifySubmit(e: FormEvent) {
     e.preventDefault();
@@ -591,18 +632,38 @@ export function ProfileView({
               </span>{' '}
               <span className="text-slate-500 dark:text-slate-400">Posts</span>
             </div>
-            <div>
+            <button
+              type="button"
+              onClick={() => {
+                setFollowSearch('');
+                setFollowModalTab('followers');
+              }}
+              className="hover:opacity-75 transition-opacity text-left tap-bounce cursor-pointer"
+              aria-label={`View ${followerIds.length} followers`}
+            >
               <span className="font-bold text-slate-900 dark:text-white">
-                {user.followers.length}
+                {followerIds.length}
               </span>{' '}
-              <span className="text-slate-500 dark:text-slate-400">Followers</span>
-            </div>
-            <div>
+              <span className="text-slate-500 dark:text-slate-400 underline decoration-slate-300 dark:decoration-slate-700 underline-offset-4">
+                Followers
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setFollowSearch('');
+                setFollowModalTab('following');
+              }}
+              className="hover:opacity-75 transition-opacity text-left tap-bounce cursor-pointer"
+              aria-label={`View ${followingIds.length} following`}
+            >
               <span className="font-bold text-slate-900 dark:text-white">
-                {user.following.length}
+                {followingIds.length}
               </span>{' '}
-              <span className="text-slate-500 dark:text-slate-400">Following</span>
-            </div>
+              <span className="text-slate-500 dark:text-slate-400 underline decoration-slate-300 dark:decoration-slate-700 underline-offset-4">
+                Following
+              </span>
+            </button>
           </div>
 
           {/* Posts grid */}
@@ -726,6 +787,158 @@ export function ProfileView({
           </div>
         )}
       </div>
+
+      {/* Followers / Following List Modal */}
+      {followModalTab && (
+        <div
+          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4"
+          onClick={() => setFollowModalTab(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md bg-white dark:bg-[#111622] border border-slate-200 dark:border-slate-800 rounded-3xl shadow-2xl overflow-hidden max-h-[82vh] flex flex-col modal-pop"
+          >
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <h3 className="font-display font-bold text-base text-slate-900 dark:text-white truncate">
+                  {user.name}
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  @{user.username}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setFollowModalTab(null)}
+                className="w-9 h-9 rounded-full hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center text-slate-500 tap-bounce"
+                aria-label="Close list"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900/50">
+              <button
+                type="button"
+                onClick={() => setFollowModalTab('followers')}
+                className={`py-3 text-xs font-semibold border-b-2 transition-colors tabular-nums ${
+                  followModalTab === 'followers'
+                    ? 'border-[#0066FF] text-[#0066FF] dark:text-[#60A5FA]'
+                    : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                }`}
+              >
+                Followers ({followerIds.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setFollowModalTab('following')}
+                className={`py-3 text-xs font-semibold border-b-2 transition-colors tabular-nums ${
+                  followModalTab === 'following'
+                    ? 'border-[#0066FF] text-[#0066FF] dark:text-[#60A5FA]'
+                    : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
+                }`}
+              >
+                Following ({followingIds.length})
+              </button>
+            </div>
+
+            <div className="px-4 py-3 border-b border-slate-100 dark:border-slate-800/80">
+              <div className="relative">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={followSearch}
+                  onChange={(e) => setFollowSearch(e.target.value)}
+                  placeholder={`Search ${followModalTab}...`}
+                  className="w-full pl-9 pr-3 py-2 rounded-xl bg-slate-100 dark:bg-slate-900 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#0066FF]"
+                />
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/70">
+              {visibleFollowList.length === 0 ? (
+                <div className="py-12 px-6 text-center space-y-2">
+                  <div className="w-11 h-11 rounded-2xl bg-slate-100 dark:bg-slate-800 text-slate-400 flex items-center justify-center mx-auto">
+                    <Users className="w-5 h-5" />
+                  </div>
+                  <p className="text-sm font-medium text-slate-700 dark:text-slate-300">
+                    {followSearch.trim()
+                      ? 'No matching people found'
+                      : followModalTab === 'followers'
+                        ? 'No followers yet'
+                        : 'Not following anyone yet'}
+                  </p>
+                </div>
+              ) : (
+                visibleFollowList.map(({ id, profile, isLoaded }) => {
+                  const isSelf = id === currentUserId;
+                  const iFollowThis = (users[id]?.followers || []).includes(currentUserId);
+                  return (
+                    <div
+                      key={id}
+                      className="px-4 py-3 flex items-center justify-between gap-3"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setFollowModalTab(null);
+                          onSelectProfile(id);
+                        }}
+                        className="flex items-center gap-3 min-w-0 text-left flex-1"
+                      >
+                        <UserAvatar
+                          src={profile.avatar}
+                          name={profile.name}
+                          size="md"
+                          online={onlineUserIds.includes(id)}
+                        />
+                        <div className="min-w-0">
+                          <div className="font-semibold text-sm text-slate-900 dark:text-white flex items-center gap-1 truncate">
+                            <span className="truncate">{profile.name}</span>
+                            {profile.verified && <VerifiedBadge className="w-3.5 h-3.5" />}
+                          </div>
+                          <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                            @{profile.username}
+                            {profile.combination ? ` · ${profile.combination}` : ''}
+                            {!isLoaded ? ' · Loading...' : ''}
+                          </div>
+                        </div>
+                      </button>
+
+                      {!isSelf && isLoaded && (
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setFollowModalTab(null);
+                              onOpenChat(id);
+                            }}
+                            className="w-8 h-8 rounded-full bg-blue-50 dark:bg-blue-950/50 text-[#0066FF] dark:text-[#60A5FA] hover:bg-blue-100 flex items-center justify-center tap-bounce"
+                            aria-label={`Message ${profile.name}`}
+                          >
+                            <MessageSquareText className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onToggleFollow(id)}
+                            className={`px-3 py-1.5 rounded-full text-xs font-semibold tap-bounce ${
+                              iFollowThis
+                                ? 'bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200'
+                                : 'bg-[#0066FF] hover:bg-[#1D4ED8] text-white'
+                            }`}
+                          >
+                            {iFollowThis ? 'Following' : 'Follow'}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

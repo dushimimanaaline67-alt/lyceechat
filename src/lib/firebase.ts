@@ -25,8 +25,6 @@ import {
   getFirestore,
   initializeFirestore,
   memoryLocalCache,
-  persistentLocalCache,
-  persistentMultipleTabManager,
   serverTimestamp,
   setDoc,
   updateDoc,
@@ -48,25 +46,12 @@ try {
     app,
     {
       experimentalAutoDetectLongPolling: true,
-      localCache: persistentLocalCache({
-        tabManager: persistentMultipleTabManager(),
-      }),
+      localCache: memoryLocalCache(),
     },
     firebaseConfig.firestoreDatabaseId
   );
 } catch {
-  try {
-    firestoreInstance = initializeFirestore(
-      app,
-      {
-        experimentalAutoDetectLongPolling: true,
-        localCache: memoryLocalCache(),
-      },
-      firebaseConfig.firestoreDatabaseId
-    );
-  } catch {
-    firestoreInstance = getFirestore(app, firebaseConfig.firestoreDatabaseId);
-  }
+  firestoreInstance = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 }
 
 export const db = firestoreInstance;
@@ -258,34 +243,72 @@ export function formatFirebaseAuthError(error: unknown): string | null {
   }
 }
 
+const inflightSyncUserMeta = new Map<string, Promise<void>>();
+const lastSyncedUserMeta = new Map<string, { displayName: string; combination: string }>();
+
+export function clearUserMetaSyncCache(): void {
+  inflightSyncUserMeta.clear();
+  lastSyncedUserMeta.clear();
+}
+
 export async function syncUserMetaToFirestore(
   user: User,
   combination = ''
 ): Promise<void> {
   if (!user.uid || !user.email) return;
+  const displayName = (user.displayName || user.email.split('@')[0] || 'Student').slice(0, 80);
+  const safeCombo = combination.slice(0, 60);
+
+  const cached = lastSyncedUserMeta.get(user.uid);
+  if (cached && cached.displayName === displayName && cached.combination === safeCombo) {
+    return;
+  }
+
+  const inflight = inflightSyncUserMeta.get(user.uid);
+  if (inflight) {
+    return inflight;
+  }
+
   const path = `users/${user.uid}`;
   const ref = doc(db, 'users', user.uid);
-  try {
-    const existing = await getDoc(ref);
-    const displayName = (user.displayName || user.email.split('@')[0] || 'Student').slice(0, 80);
-    const safeCombo = combination.slice(0, 60);
-    if (!existing.exists()) {
-      await setDoc(ref, {
-        uid: user.uid,
-        displayName,
-        email: user.email,
-        combination: safeCombo,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await updateDoc(ref, {
-        displayName,
-        combination: safeCombo,
-        updatedAt: serverTimestamp(),
-      });
+  const run = (async () => {
+    try {
+      const existing = await getDoc(ref);
+      if (!existing.exists()) {
+        await setDoc(ref, {
+          uid: user.uid,
+          displayName,
+          email: user.email,
+          combination: safeCombo,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        const data = existing.data();
+        const prevName = String(data.displayName || '');
+        const prevCombo = String(data.combination || '');
+        if (prevName === displayName && prevCombo === safeCombo) {
+          lastSyncedUserMeta.set(user.uid, { displayName, combination: safeCombo });
+          return;
+        }
+        const patch: Record<string, unknown> = { updatedAt: serverTimestamp() };
+        if (prevName !== displayName) patch.displayName = displayName;
+        if (prevCombo !== safeCombo) patch.combination = safeCombo;
+        await updateDoc(ref, patch);
+      }
+      lastSyncedUserMeta.set(user.uid, { displayName, combination: safeCombo });
+    } catch (error) {
+      const code = (error as { code?: string })?.code || '';
+      if (code === 'resource-exhausted') {
+        console.warn('Firestore quota exceeded while syncing user metadata.');
+        return;
+      }
+      handleFirestoreError(error, OperationType.WRITE, path);
+    } finally {
+      inflightSyncUserMeta.delete(user.uid);
     }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
+  })();
+
+  inflightSyncUserMeta.set(user.uid, run);
+  return run;
 }

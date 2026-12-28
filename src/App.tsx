@@ -68,6 +68,7 @@ import {
 } from './lib/firebase';
 import {
   cleanupDuplicateLyceeAccounts,
+  clearWriteOptimizationCaches,
   createAnnouncementInFirestore,
   createAppGuideInFirestore,
   createPayoutRecordInFirestore,
@@ -84,9 +85,11 @@ import {
   deleteUserAccountFromFirestore,
   ensurePublicProfileExists,
   formatFirestoreWriteError,
-  markMessageDeliveredInFirestore,
-  markMessageSeenInFirestore,
+  markMessagesDeliveredBatch,
+  markMessagesSeenBatch,
+  markStorySeenInFirestore,
   prepareMediaForCloud,
+  PRESENCE_MIN_INTERVAL_MS,
   recordPostViewInFirestore,
   runFirestoreRetentionCleanup,
   saveAppRulesInFirestore,
@@ -114,12 +117,14 @@ import {
   syncPostToFirestore,
   syncPublicProfileToFirestore,
   syncStoryToFirestore,
+  togglePostBookmarkInFirestore,
+  togglePostLikeInFirestore,
+  toggleStoryLikeInFirestore,
   touchUserLastActive,
   type FollowEdge,
   updatePostEngagementInFirestore,
   updatePostOwnerFieldsInFirestore,
   updateStoryCaptionInFirestore,
-  updateStoryEngagementInFirestore,
   uploadBlobToStorage,
 } from './lib/firebaseSync';
 import {
@@ -268,7 +273,16 @@ export default function App() {
   const confirmedSentIdsRef = useRef<Set<string>>(new Set());
   const pendingFollowRef = useRef<Set<string>>(new Set());
   const deliveredInFlightRef = useRef<Set<string>>(new Set());
+  const deliveredDoneRef = useRef<Set<string>>(new Set());
   const seenInFlightRef = useRef<Set<string>>(new Set());
+  const seenDoneRef = useRef<Set<string>>(new Set());
+  const retryingMsgIdsRef = useRef<Set<string>>(new Set());
+  const lastSendFingerprintRef = useRef<{ key: string; at: number }>({ key: '', at: 0 });
+  const storySeenInFlightRef = useRef<Set<string>>(new Set());
+  const storyLikeInFlightRef = useRef<Set<string>>(new Set());
+  const postEngageInFlightRef = useRef<Set<string>>(new Set());
+  const recordedPostViewsRef = useRef<Set<string>>(new Set());
+  const postsRef = useRef<PostItem[]>([]);
   const notifBaselineReadyRef = useRef<boolean>(false);
   const bannerTimerRef = useRef<number | null>(null);
 
@@ -303,6 +317,10 @@ export default function App() {
   useEffect(() => {
     currentUserRef.current = currentUser;
   }, [currentUser]);
+
+  useEffect(() => {
+    postsRef.current = posts;
+  }, [posts]);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', theme === 'dark');
@@ -379,7 +397,16 @@ export default function App() {
         confirmedSentIdsRef.current.clear();
         pendingFollowRef.current.clear();
         deliveredInFlightRef.current.clear();
+        deliveredDoneRef.current.clear();
         seenInFlightRef.current.clear();
+        seenDoneRef.current.clear();
+        retryingMsgIdsRef.current.clear();
+        lastSendFingerprintRef.current = { key: '', at: 0 };
+        storySeenInFlightRef.current.clear();
+        storyLikeInFlightRef.current.clear();
+        postEngageInFlightRef.current.clear();
+        recordedPostViewsRef.current.clear();
+        clearWriteOptimizationCaches();
         setBooting(false);
         return;
       }
@@ -418,7 +445,10 @@ export default function App() {
             }
           }
         })
-        .catch(() => {});
+        .catch((err) => {
+          console.error('Public profile sync failed:', err);
+          showToast(formatFirestoreWriteError(err));
+        });
       syncUserMetaToFirestore(fbUser, profile.combination || '').catch(() => {});
       if (profile.isAdmin && fbUser.emailVerified && !cleanedDupLyceeRef.current) {
         cleanedDupLyceeRef.current = true;
@@ -603,15 +633,30 @@ export default function App() {
     );
   }, [authUid, activeTab, activePeerId, showListenerError]);
 
-  // Keep presence timestamp updated every 2 minutes (quota efficient)
+  // Keep presence timestamp updated only when visible & online, at most every 3 minutes
   useEffect(() => {
     if (!authUid) return;
-    touchUserLastActive(authUid).catch(() => {});
+    const pingIfVisible = () => {
+      if (document.hidden || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+        return;
+      }
+      touchUserLastActive(authUid).catch(() => {});
+    };
     const timer = window.setInterval(() => {
       setNowTick(Date.now());
-      touchUserLastActive(authUid).catch(() => {});
-    }, 120_000);
-    return () => window.clearInterval(timer);
+      pingIfVisible();
+    }, PRESENCE_MIN_INTERVAL_MS);
+    const onVisibilityChange = () => {
+      if (!document.hidden) {
+        setNowTick(Date.now());
+        pingIfVisible();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
   }, [authUid]);
 
   // Combined user directory (strictly real online Firestore profiles + live /follows graph)
@@ -929,48 +974,74 @@ export default function App() {
     return () => navigator.serviceWorker.removeEventListener('message', onSwMessage);
   }, [currentUser?.id]);
 
-  // Automatically mark any incoming message as DELIVERED (double white ticks) once recipient has internet open
+  // Batch delivery & read receipts cleanly: visible messages go straight to SEEN (1 write instead of 2)
   useEffect(() => {
     if (!currentUser) return;
-    const undelivered = userMessages.filter(
-      (m) =>
-        m.receiver === currentUser.id &&
-        !m.delivered &&
-        !m.seen &&
-        !m.deliveryPending &&
-        !deliveredInFlightRef.current.has(m.id)
-    );
-    undelivered.forEach((m) => {
-      deliveredInFlightRef.current.add(m.id);
-      markMessageDeliveredInFirestore(m.id).catch(() => {
-        deliveredInFlightRef.current.delete(m.id);
-      });
-    });
-  }, [currentUser, userMessages]);
+    const myId = currentUser.id;
+    const chatVisible = activeTab === 'messages' && Boolean(activePeerId) && !document.hidden;
 
-  // Mark unseen incoming messages as SEEN (double green ticks) only when recipient opens that chat visibly
-  useEffect(() => {
-    if (!currentUser || !activePeerId || activeTab !== 'messages') return;
-    const markVisibleUnseen = () => {
-      if (document.hidden) return;
-      const unseen = userMessages.filter(
-        (m) =>
-          m.sender === activePeerId &&
-          m.receiver === currentUser.id &&
+    const flushReceipts = () => {
+      const canSeeActive = activeTab === 'messages' && Boolean(activePeerId) && !document.hidden;
+      const toMarkSeen: string[] = [];
+      const toMarkDelivered: string[] = [];
+
+      for (const m of userMessages) {
+        if (m.receiver !== myId || m.deliveryPending || m.deliveryFailed) continue;
+        const isVisibleInOpenChat = canSeeActive && m.sender === activePeerId;
+
+        if (isVisibleInOpenChat) {
+          if (!m.seen && !seenInFlightRef.current.has(m.id) && !seenDoneRef.current.has(m.id)) {
+            seenInFlightRef.current.add(m.id);
+            toMarkSeen.push(m.id);
+          }
+        } else if (
+          !m.delivered &&
           !m.seen &&
-          !m.deliveryPending &&
-          !seenInFlightRef.current.has(m.id)
-      );
-      unseen.forEach((m) => {
-        seenInFlightRef.current.add(m.id);
-        markMessageSeenInFirestore(m.id).catch(() => {
-          seenInFlightRef.current.delete(m.id);
-        });
-      });
+          !deliveredInFlightRef.current.has(m.id) &&
+          !deliveredDoneRef.current.has(m.id) &&
+          !seenInFlightRef.current.has(m.id) &&
+          !seenDoneRef.current.has(m.id)
+        ) {
+          deliveredInFlightRef.current.add(m.id);
+          toMarkDelivered.push(m.id);
+        }
+      }
+
+      if (toMarkSeen.length > 0) {
+        markMessagesSeenBatch(toMarkSeen)
+          .then((committed) => {
+            committed.forEach((id) => {
+              seenDoneRef.current.add(id);
+              deliveredDoneRef.current.add(id);
+            });
+          })
+          .catch(() => {
+            // Transient errors are eligible on the next update; quota errors stay deduped in batch helper
+          })
+          .finally(() => {
+            toMarkSeen.forEach((id) => seenInFlightRef.current.delete(id));
+          });
+      }
+
+      if (toMarkDelivered.length > 0) {
+        markMessagesDeliveredBatch(toMarkDelivered)
+          .then((committed) => {
+            committed.forEach((id) => deliveredDoneRef.current.add(id));
+          })
+          .catch(() => {
+            // Transient errors are eligible on the next update
+          })
+          .finally(() => {
+            toMarkDelivered.forEach((id) => deliveredInFlightRef.current.delete(id));
+          });
+      }
     };
-    markVisibleUnseen();
-    document.addEventListener('visibilitychange', markVisibleUnseen);
-    return () => document.removeEventListener('visibilitychange', markVisibleUnseen);
+
+    flushReceipts();
+    if (chatVisible || activeTab === 'messages') {
+      document.addEventListener('visibilitychange', flushReceipts);
+      return () => document.removeEventListener('visibilitychange', flushReceipts);
+    }
   }, [currentUser, activePeerId, activeTab, userMessages]);
 
   // Trigger WhatsApp-style home/lock-screen + interactive heads-up banner for new alerts
@@ -1068,18 +1139,7 @@ export default function App() {
     } catch {
       // Ignore
     }
-    if (auth.currentUser) {
-      ensurePublicProfileExists(user)
-        .then(() => {
-          try {
-            localStorage.removeItem(PENDING_PROFILE_KEY);
-          } catch {
-            // Ignore
-          }
-        })
-        .catch(() => {});
-      syncUserMetaToFirestore(auth.currentUser, user.combination || '').catch(() => {});
-    }
+    // AuthView and onAuthStateChanged already synchronize user meta and public profile (deduped)
     if (message) showToast(message);
   }
 
@@ -1117,12 +1177,7 @@ export default function App() {
 
   function handleSelectPeer(peerId: string | null) {
     setActivePeerId(peerId);
-    if (!peerId || !currentUser) return;
-    userMessages
-      .filter((m) => m.sender === peerId && m.receiver === currentUser.id && !m.seen)
-      .forEach((m) => {
-        markMessageSeenInFirestore(m.id).catch(() => {});
-      });
+    // Read receipts are committed in one batched pass by the visibility-aware receipt effect
   }
 
   function handleOpenChat(peerId: string) {
@@ -1145,6 +1200,19 @@ export default function App() {
     isStoryReply?: boolean;
   }) {
     if (!currentUser) return;
+
+    const trimmedText = (payload.text || '').trim().slice(0, 1500);
+    if (!payload.image) {
+      const fingerprint = `${payload.receiverId}|${trimmedText}|${payload.sticker || ''}|${payload.replyTo || ''}`;
+      const nowCheck = Date.now();
+      if (
+        lastSendFingerprintRef.current.key === fingerprint &&
+        nowCheck - lastSendFingerprintRef.current.at < 1200
+      ) {
+        return;
+      }
+      lastSendFingerprintRef.current = { key: fingerprint, at: nowCheck };
+    }
 
     const now = Date.now();
     const msgId = makeId('m');
@@ -1212,11 +1280,12 @@ export default function App() {
   }
 
   async function handleRetryMessage(messageId: string) {
-    if (!currentUser) return;
+    if (!currentUser || retryingMsgIdsRef.current.has(messageId)) return;
     const target =
       pendingMessagesRef.current.get(messageId) ||
       userMessages.find((m) => m.id === messageId);
     if (!target || target.sender !== currentUser.id) return;
+    retryingMsgIdsRef.current.add(messageId);
     const retrying: ChatMessage = { ...target, deliveryPending: true, deliveryFailed: false };
     pendingMessagesRef.current.set(messageId, retrying);
     setUserMessages((prev) => prev.map((m) => (m.id === messageId ? retrying : m)));
@@ -1232,6 +1301,8 @@ export default function App() {
       pendingMessagesRef.current.set(messageId, failedMsg);
       setUserMessages((prev) => prev.map((m) => (m.id === messageId ? failedMsg : m)));
       showToast(formatFirestoreWriteError(err));
+    } finally {
+      retryingMsgIdsRef.current.delete(messageId);
     }
   }
 
@@ -1314,15 +1385,17 @@ export default function App() {
   async function handleSaveNote(text: string) {
     if (!currentUser) return;
     const prevText = notes[currentUser.id] || '';
+    const trimmed = text.trim();
+    if (trimmed === prevText.trim()) return;
     setNotes((prev) => {
       const next = { ...prev };
-      if (text.trim()) next[currentUser.id] = text.trim();
+      if (trimmed) next[currentUser.id] = trimmed;
       else delete next[currentUser.id];
       return next;
     });
     try {
-      await saveNoteInFirestore(currentUser.id, text);
-      showToast(text.trim() ? 'Note updated online.' : 'Note cleared.');
+      await saveNoteInFirestore(currentUser.id, trimmed);
+      showToast(trimmed ? 'Note updated online.' : 'Note cleared.');
     } catch (err) {
       setNotes((prev) => {
         const next = { ...prev };
@@ -1417,27 +1490,39 @@ export default function App() {
   }
 
   async function handleMarkStorySeen(storyId: string) {
-    if (!currentUser) return;
+    if (!currentUser || storySeenInFlightRef.current.has(storyId)) return;
     const target = stories.find((s) => s.id === storyId);
     if (!target || target.seenBy.includes(currentUser.id)) return;
+    storySeenInFlightRef.current.add(storyId);
     const seenBy = [...target.seenBy, currentUser.id];
     setStories((prev) => prev.map((s) => (s.id === storyId ? { ...s, seenBy } : s)));
-    updateStoryEngagementInFirestore(storyId, { seenBy }).catch(() => {});
+    try {
+      await markStorySeenInFirestore(storyId, currentUser.id);
+    } finally {
+      storySeenInFlightRef.current.delete(storyId);
+    }
   }
 
   async function handleToggleStoryLike(storyId: string) {
-    if (!currentUser) return;
+    if (!currentUser || storyLikeInFlightRef.current.has(storyId)) return;
     const target = stories.find((s) => s.id === storyId);
     if (!target) return;
+    storyLikeInFlightRef.current.add(storyId);
     const liked = target.likedBy.includes(currentUser.id);
+    const willLike = !liked;
     const likedBy = liked
       ? target.likedBy.filter((id) => id !== currentUser.id)
       : [...target.likedBy, currentUser.id];
     setStories((prev) => prev.map((s) => (s.id === storyId ? { ...s, likedBy } : s)));
     try {
-      await updateStoryEngagementInFirestore(storyId, { likedBy });
+      await toggleStoryLikeInFirestore(storyId, currentUser.id, willLike);
     } catch (err) {
+      setStories((prev) =>
+        prev.map((s) => (s.id === storyId ? { ...s, likedBy: target.likedBy } : s))
+      );
       showToast(formatFirestoreWriteError(err));
+    } finally {
+      storyLikeInFlightRef.current.delete(storyId);
     }
   }
 
@@ -1445,11 +1530,16 @@ export default function App() {
     if (!currentUser) return;
     const target = stories.find((s) => s.id === storyId);
     if (!target || (target.userId !== currentUser.id && !currentUser.isAdmin)) return;
-    setStories((prev) => prev.map((s) => (s.id === storyId ? { ...s, caption } : s)));
+    const trimmed = caption.trim();
+    if (trimmed === (target.caption || '').trim()) return;
+    setStories((prev) => prev.map((s) => (s.id === storyId ? { ...s, caption: trimmed } : s)));
     try {
-      await updateStoryCaptionInFirestore(storyId, caption);
+      await updateStoryCaptionInFirestore(storyId, trimmed);
       showToast('Story caption updated.');
     } catch (err) {
+      setStories((prev) =>
+        prev.map((s) => (s.id === storyId ? { ...s, caption: target.caption } : s))
+      );
       showToast(formatFirestoreWriteError(err));
     }
   }
@@ -1539,46 +1629,68 @@ export default function App() {
       showToast('Post published online! Media auto-removes after 10 days.');
     } catch (err) {
       setPosts((prev) => prev.filter((p) => p.id !== postId));
-      showToast(formatFirestoreWriteError(err));
+      const friendly = formatFirestoreWriteError(err);
+      throw new Error(friendly);
     }
   }
 
   async function handleToggleLike(postId: string) {
     if (!currentUser) return;
+    const lockKey = `like:${postId}`;
+    if (postEngageInFlightRef.current.has(lockKey)) return;
     const target = posts.find((p) => p.id === postId);
     if (!target) return;
+    postEngageInFlightRef.current.add(lockKey);
     const liked = target.likedBy.includes(currentUser.id);
+    const willLike = !liked;
     const likedBy = liked
       ? target.likedBy.filter((id) => id !== currentUser.id)
       : [...target.likedBy, currentUser.id];
     setPosts((prev) => prev.map((p) => (p.id === postId ? { ...p, likedBy } : p)));
     try {
-      await updatePostEngagementInFirestore(postId, { likedBy });
+      await togglePostLikeInFirestore(postId, currentUser.id, willLike);
     } catch (err) {
+      setPosts((prev) =>
+        prev.map((p) => (p.id === postId ? { ...p, likedBy: target.likedBy } : p))
+      );
       showToast(formatFirestoreWriteError(err));
+    } finally {
+      postEngageInFlightRef.current.delete(lockKey);
     }
   }
 
   async function handleToggleBookmark(postId: string) {
     if (!currentUser) return;
+    const lockKey = `bookmark:${postId}`;
+    if (postEngageInFlightRef.current.has(lockKey)) return;
     const target = posts.find((p) => p.id === postId);
     if (!target) return;
+    postEngageInFlightRef.current.add(lockKey);
     const saved = target.bookmarkedBy.includes(currentUser.id);
+    const willBookmark = !saved;
     const bookmarkedBy = saved
       ? target.bookmarkedBy.filter((id) => id !== currentUser.id)
       : [...target.bookmarkedBy, currentUser.id];
     setPosts((prev) => prev.map((p) => (p.id === postId ? { ...p, bookmarkedBy } : p)));
     try {
-      await updatePostEngagementInFirestore(postId, { bookmarkedBy });
+      await togglePostBookmarkInFirestore(postId, currentUser.id, willBookmark);
     } catch (err) {
+      setPosts((prev) =>
+        prev.map((p) => (p.id === postId ? { ...p, bookmarkedBy: target.bookmarkedBy } : p))
+      );
       showToast(formatFirestoreWriteError(err));
+    } finally {
+      postEngageInFlightRef.current.delete(lockKey);
     }
   }
 
   async function handleReact(postId: string, emoji: string) {
     if (!currentUser) return;
+    const lockKey = `react:${postId}:${emoji}`;
+    if (postEngageInFlightRef.current.has(lockKey)) return;
     const target = posts.find((p) => p.id === postId);
     if (!target) return;
+    postEngageInFlightRef.current.add(lockKey);
     const list = target.reactions[emoji] || [];
     const has = list.includes(currentUser.id);
     const reactions = {
@@ -1591,14 +1703,28 @@ export default function App() {
     try {
       await updatePostEngagementInFirestore(postId, { reactions });
     } catch (err) {
+      setPosts((prev) =>
+        prev.map((p) => (p.id === postId ? { ...p, reactions: target.reactions } : p))
+      );
       showToast(formatFirestoreWriteError(err));
+    } finally {
+      postEngageInFlightRef.current.delete(lockKey);
     }
   }
 
   const handleRecordPostView = useCallback(
     (postId: string) => {
-      if (!currentUserRef.current) return;
-      const uid = currentUserRef.current.id;
+      const user = currentUserRef.current;
+      if (!user || !postId) return;
+      const uid = user.id;
+      const viewKey = `${uid}__${postId}`;
+      if (recordedPostViewsRef.current.has(viewKey)) return;
+      const existing = postsRef.current.find((p) => p.id === postId);
+      if (existing && (existing.viewedBy || []).includes(uid)) {
+        recordedPostViewsRef.current.add(viewKey);
+        return;
+      }
+      recordedPostViewsRef.current.add(viewKey);
       setPosts((prev) =>
         prev.map((p) => {
           if (p.id !== postId) return p;
@@ -1614,8 +1740,11 @@ export default function App() {
 
   async function handleRepost(postId: string) {
     if (!currentUser) return;
+    const lockKey = `repost:${postId}`;
+    if (postEngageInFlightRef.current.has(lockKey)) return;
     const target = posts.find((p) => p.id === postId);
     if (!target) return;
+    postEngageInFlightRef.current.add(lockKey);
     const currentList = target.repostedBy || [];
     const already = currentList.includes(currentUser.id);
     const nextList = already
@@ -1649,13 +1778,18 @@ export default function App() {
         )
       );
       showToast(formatFirestoreWriteError(err));
+    } finally {
+      postEngageInFlightRef.current.delete(lockKey);
     }
   }
 
   async function handleVotePoll(postId: string, optionIndex: number) {
     if (!currentUser) return;
+    const lockKey = `poll:${postId}`;
+    if (postEngageInFlightRef.current.has(lockKey)) return;
     const target = posts.find((p) => p.id === postId);
     if (!target || !target.poll || target.poll.votedBy[currentUser.id] !== undefined) return;
+    postEngageInFlightRef.current.add(lockKey);
     const poll = {
       ...target.poll,
       options: target.poll.options.map((o, i) =>
@@ -1667,7 +1801,12 @@ export default function App() {
     try {
       await updatePostEngagementInFirestore(postId, { poll });
     } catch (err) {
+      setPosts((prev) =>
+        prev.map((p) => (p.id === postId ? { ...p, poll: target.poll } : p))
+      );
       showToast(formatFirestoreWriteError(err));
+    } finally {
+      postEngageInFlightRef.current.delete(lockKey);
     }
   }
 
@@ -1700,24 +1839,39 @@ export default function App() {
     if (!currentUser) return;
     const target = posts.find((p) => p.id === postId);
     if (!target || (target.userId !== currentUser.id && !currentUser.isAdmin)) return;
+    const nextCaption = payload.caption.trim();
+    const nextLocation = payload.location.trim();
+    if (
+      nextCaption === (target.caption || '').trim() &&
+      nextLocation === (target.location || '').trim()
+    ) {
+      return;
+    }
     setPosts((prev) =>
       prev.map((p) =>
         p.id === postId
           ? {
               ...p,
-              caption: payload.caption,
-              location: payload.location,
+              caption: nextCaption,
+              location: nextLocation,
             }
           : p
       )
     );
     try {
       await updatePostOwnerFieldsInFirestore(postId, {
-        caption: payload.caption,
-        location: payload.location,
+        caption: nextCaption,
+        location: nextLocation,
       });
       showToast('Post updated online.');
     } catch (err) {
+      setPosts((prev) =>
+        prev.map((p) =>
+          p.id === postId
+            ? { ...p, caption: target.caption, location: target.location }
+            : p
+        )
+      );
       showToast(formatFirestoreWriteError(err));
     }
   }
@@ -1903,10 +2057,23 @@ export default function App() {
 
   async function handleDecideVerification(userId: string, status: 'approved' | 'rejected') {
     if (!currentUser?.isAdmin) return;
+    const prevUser = cloudUsers[userId];
+    const prevReqs = verificationRequests;
+    const nextVerified = status === 'approved';
+    if (prevUser) {
+      setCloudUsers((prev) => ({ ...prev, [userId]: { ...prevUser, verified: nextVerified } }));
+    }
+    setVerificationRequests((prev) =>
+      prev.map((r) => (r.userId === userId ? { ...r, status } : r))
+    );
     try {
       await decideVerificationInFirestore(userId, status);
       showToast(status === 'approved' ? 'User verified!' : 'Verification request declined.');
     } catch (err) {
+      if (prevUser) {
+        setCloudUsers((prev) => ({ ...prev, [userId]: prevUser }));
+      }
+      setVerificationRequests(prevReqs);
       showToast(formatFirestoreWriteError(err));
     }
   }
@@ -1915,11 +2082,18 @@ export default function App() {
     if (!currentUser?.isAdmin) return;
     const target = users[userId];
     if (!target) return;
+    const prevUser = cloudUsers[userId];
     const nextVerified = !target.verified;
+    if (prevUser) {
+      setCloudUsers((prev) => ({ ...prev, [userId]: { ...prevUser, verified: nextVerified } }));
+    }
     try {
       await setVerifiedInFirestore(userId, nextVerified);
       showToast(nextVerified ? 'Verified badge granted.' : 'Verified badge removed.');
     } catch (err) {
+      if (prevUser) {
+        setCloudUsers((prev) => ({ ...prev, [userId]: prevUser }));
+      }
       showToast(formatFirestoreWriteError(err));
     }
   }
@@ -1928,7 +2102,11 @@ export default function App() {
     if (!currentUser?.isAdmin) return;
     const target = users[userId];
     if (!target) return;
+    const prevUser = cloudUsers[userId];
     const nextMonetized = !target.monetized;
+    if (prevUser) {
+      setCloudUsers((prev) => ({ ...prev, [userId]: { ...prevUser, monetized: nextMonetized } }));
+    }
     try {
       await setMonetizedInFirestore(userId, nextMonetized);
       showToast(
@@ -1937,6 +2115,9 @@ export default function App() {
           : `Monetization disabled for ${target.name}.`
       );
     } catch (err) {
+      if (prevUser) {
+        setCloudUsers((prev) => ({ ...prev, [userId]: prevUser }));
+      }
       showToast(formatFirestoreWriteError(err));
     }
   }

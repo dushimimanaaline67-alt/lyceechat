@@ -1,4 +1,5 @@
 import {
+  arrayRemove,
   arrayUnion,
   collection,
   deleteDoc,
@@ -14,6 +15,7 @@ import {
   setDoc,
   updateDoc,
   where,
+  writeBatch,
   type Unsubscribe,
 } from 'firebase/firestore';
 import {
@@ -23,7 +25,7 @@ import {
   uploadBytes,
   uploadString,
 } from 'firebase/storage';
-import { auth, db, isAdminEmail, storage } from './firebase';
+import { auth, clearUserMetaSyncCache, db, isAdminEmail, storage } from './firebase';
 import type {
   AnnouncementItem,
   AppGuideItem,
@@ -307,7 +309,7 @@ export async function deleteStoragePath(path?: string | null): Promise<void> {
 
 function mapPublicProfile(id: string, data: Record<string, unknown>): UserProfile {
   return {
-    id: String(data.uid || id),
+    id,
     name: String(data.name || 'Student'),
     username: String(data.username || 'student'),
     bio: String(data.bio || ''),
@@ -527,25 +529,45 @@ export function subscribeFollows(
   onError?: (msg: string) => void
 ): Unsubscribe {
   const q = query(collection(db, 'follows'), limit(1000));
-  return onSnapshot(
+  const mapSnap = (docs: { id: string; data: () => Record<string, unknown> }[]) => {
+    const edges: FollowEdge[] = docs
+      .map((d) => {
+        const data = d.data();
+        return {
+          id: String(data.id || d.id),
+          followerId: String(data.followerId || ''),
+          targetId: String(data.targetId || ''),
+        };
+      })
+      .filter((e) => Boolean(e.followerId && e.targetId && e.followerId !== e.targetId));
+    onChange(edges);
+  };
+  const syncFromServer = () => {
+    getDocsFromServer(q)
+      .then((snap) => mapSnap(snap.docs as { id: string; data: () => Record<string, unknown> }[]))
+      .catch((err) => {
+        if (isHardFirestoreError(err)) onError?.(formatFirestoreWriteError(err));
+      });
+  };
+  syncFromServer();
+  const onOnline = () => syncFromServer();
+  const onVisibility = () => {
+    if (!document.hidden) syncFromServer();
+  };
+  window.addEventListener('online', onOnline);
+  document.addEventListener('visibilitychange', onVisibility);
+  const unsub = onSnapshot(
     q,
-    (snap) => {
-      const edges: FollowEdge[] = snap.docs
-        .map((d) => {
-          const data = d.data();
-          return {
-            id: String(data.id || d.id),
-            followerId: String(data.followerId || ''),
-            targetId: String(data.targetId || ''),
-          };
-        })
-        .filter((e) => Boolean(e.followerId && e.targetId && e.followerId !== e.targetId));
-      onChange(edges);
-    },
+    (snap) => mapSnap(snap.docs as { id: string; data: () => Record<string, unknown> }[]),
     (err) => {
       onError?.(formatFirestoreWriteError(err));
     }
   );
+  return () => {
+    window.removeEventListener('online', onOnline);
+    document.removeEventListener('visibilitychange', onVisibility);
+    unsub();
+  };
 }
 
 export function subscribePublicProfiles(
@@ -553,15 +575,35 @@ export function subscribePublicProfiles(
   onError?: (msg: string) => void
 ): Unsubscribe {
   const q = query(collection(db, 'publicProfiles'), limit(350));
-  return onSnapshot(
+  const mapSnap = (docs: { id: string; data: () => Record<string, unknown> }[]) => {
+    onChange(docs.map((d) => mapPublicProfile(d.id, d.data())));
+  };
+  const syncFromServer = () => {
+    getDocsFromServer(q)
+      .then((snap) => mapSnap(snap.docs as { id: string; data: () => Record<string, unknown> }[]))
+      .catch((err) => {
+        if (isHardFirestoreError(err)) onError?.(formatFirestoreWriteError(err));
+      });
+  };
+  syncFromServer();
+  const onOnline = () => syncFromServer();
+  const onVisibility = () => {
+    if (!document.hidden) syncFromServer();
+  };
+  window.addEventListener('online', onOnline);
+  document.addEventListener('visibilitychange', onVisibility);
+  const unsub = onSnapshot(
     q,
-    (snap) => {
-      onChange(snap.docs.map((d) => mapPublicProfile(d.id, d.data() as Record<string, unknown>)));
-    },
+    (snap) => mapSnap(snap.docs as { id: string; data: () => Record<string, unknown> }[]),
     (err) => {
       onError?.(formatFirestoreWriteError(err));
     }
   );
+  return () => {
+    window.removeEventListener('online', onOnline);
+    document.removeEventListener('visibilitychange', onVisibility);
+    unsub();
+  };
 }
 
 export function subscribePosts(
@@ -569,19 +611,39 @@ export function subscribePosts(
   onError?: (msg: string) => void
 ): Unsubscribe {
   const q = query(collection(db, 'posts'), orderBy('createdAtMs', 'desc'), limit(100));
-  return onSnapshot(
+  const mapSnap = (docs: { id: string; data: () => Record<string, unknown> }[]) => {
+    const now = Date.now();
+    const items = docs
+      .map((d) => mapPostDoc(d.id, d.data()))
+      .filter((p) => p.pinned || now - p.createdAt < MEDIA_POST_TTL_MS);
+    onChange(items);
+  };
+  const syncFromServer = () => {
+    getDocsFromServer(q)
+      .then((snap) => mapSnap(snap.docs as { id: string; data: () => Record<string, unknown> }[]))
+      .catch((err) => {
+        if (isHardFirestoreError(err)) onError?.(formatFirestoreWriteError(err));
+      });
+  };
+  syncFromServer();
+  const onOnline = () => syncFromServer();
+  const onVisibility = () => {
+    if (!document.hidden) syncFromServer();
+  };
+  window.addEventListener('online', onOnline);
+  document.addEventListener('visibilitychange', onVisibility);
+  const unsub = onSnapshot(
     q,
-    (snap) => {
-      const now = Date.now();
-      const items = snap.docs
-        .map((d) => mapPostDoc(d.id, d.data() as Record<string, unknown>))
-        .filter((p) => p.pinned || now - p.createdAt < MEDIA_POST_TTL_MS);
-      onChange(items);
-    },
+    (snap) => mapSnap(snap.docs as { id: string; data: () => Record<string, unknown> }[]),
     (err) => {
       onError?.(formatFirestoreWriteError(err));
     }
   );
+  return () => {
+    window.removeEventListener('online', onOnline);
+    document.removeEventListener('visibilitychange', onVisibility);
+    unsub();
+  };
 }
 
 export function subscribeStories(
@@ -892,16 +954,104 @@ export function subscribeAllMessagesForAdmin(
   );
 }
 
+// ---------- Write Optimization Helpers ----------
+
+export const PRESENCE_MIN_INTERVAL_MS = 3 * 60 * 1000; // 3 minutes (inside 5-min online window)
+
+const inflightEnsureProfile = new Map<string, Promise<void>>();
+const lastPresenceWriteMs = new Map<string, number>();
+const inflightPostWrites = new Map<string, Promise<void>>();
+const inflightMessageWrites = new Map<string, Promise<void>>();
+const recordedPostViews = new Set<string>();
+const recordedStoryViews = new Set<string>();
+const lastReceiptBatchCheck = new Set<string>();
+
+export function clearWriteOptimizationCaches(): void {
+  inflightEnsureProfile.clear();
+  lastPresenceWriteMs.clear();
+  inflightPostWrites.clear();
+  inflightMessageWrites.clear();
+  recordedPostViews.clear();
+  recordedStoryViews.clear();
+  lastReceiptBatchCheck.clear();
+  clearUserMetaSyncCache();
+}
+
+function isNonRetryableWriteError(err: unknown): boolean {
+  const code = String((err as { code?: string })?.code || '').toLowerCase();
+  const message = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+  if (
+    code === 'resource-exhausted' ||
+    code === 'invalid-argument' ||
+    code === 'failed-precondition' ||
+    code === 'not-found' ||
+    code === 'already-exists' ||
+    code === 'out-of-range' ||
+    code === 'data-loss'
+  ) {
+    return true;
+  }
+  return message.includes('quota') || message.includes('resource-exhausted');
+}
+
+function isAuthWriteError(err: unknown): boolean {
+  const code = String((err as { code?: string })?.code || '').toLowerCase();
+  return code === 'permission-denied' || code === 'unauthenticated';
+}
+
+function isTransientWriteError(err: unknown): boolean {
+  const code = String((err as { code?: string })?.code || '').toLowerCase();
+  const message = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+  return (
+    code === 'unavailable' ||
+    code === 'deadline-exceeded' ||
+    code === 'aborted' ||
+    code === 'internal' ||
+    message.includes('timeout') ||
+    message.includes('network')
+  );
+}
+
+async function writeWithBackoff<T>(
+  op: () => Promise<T>,
+  options?: { maxRetries?: number; baseDelayMs?: number; timeoutMs?: number }
+): Promise<T> {
+  const maxRetries = options?.maxRetries ?? 2;
+  const baseDelayMs = options?.baseDelayMs ?? 450;
+  const timeoutMs = options?.timeoutMs ?? 12_000;
+  let refreshedAuth = false;
+
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await withTimeout(op(), timeoutMs);
+    } catch (err) {
+      if (isNonRetryableWriteError(err)) {
+        throw err;
+      }
+      if (isAuthWriteError(err) && !refreshedAuth && auth.currentUser) {
+        refreshedAuth = true;
+        await auth.currentUser.getIdToken(true).catch(() => {});
+        continue;
+      }
+      if (attempt < maxRetries && isTransientWriteError(err)) {
+        const jitter = Math.floor(Math.random() * 180);
+        const delay = baseDelayMs * Math.pow(2, attempt) + jitter;
+        await new Promise((resolve) => window.setTimeout(resolve, delay));
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
 // ---------- Profile & Follow Writes ----------
 
 /**
  * Safe boot/login sync: creates the user's Firestore profile ONLY if missing.
  * If the profile already exists, it NEVER overwrites saved name, bio, age,
- * combination, avatar, or cover photo! It only touches lastActiveMs (and
- * auto-promotes kwitondaapacifique@gmail.com to verified official Lycée).
+ * combination, avatar, or cover photo! It only touches lastActiveMs when the
+ * presence throttle window elapsed (or auto-promotes kwitondaapacifique@gmail.com).
  */
-const inflightEnsureProfile = new Map<string, Promise<void>>();
-
 export async function ensurePublicProfileExists(user: UserProfile): Promise<void> {
   const fbUser = auth.currentUser;
   if (!fbUser || fbUser.uid !== user.id) return;
@@ -922,18 +1072,48 @@ export async function ensurePublicProfileExists(user: UserProfile): Promise<void
     }
 
     const data = snap.data();
-    const patch: Record<string, unknown> = {
-      lastActiveMs: Math.round(Date.now()),
-      updatedAt: serverTimestamp(),
-    };
+    const now = Math.round(Date.now());
+    const lastServerActive = toIntMs(data.lastActiveMs || 0);
+    const lastClientWrite = lastPresenceWriteMs.get(user.id) || 0;
+    const shouldTouchPresence = now - Math.max(lastServerActive, lastClientWrite) >= PRESENCE_MIN_INTERVAL_MS;
+
+    const patch: Record<string, unknown> = {};
+    let hasChanges = false;
+
     if (admin) {
-      if (data.verified !== true) patch.verified = true;
-      if (String(data.name || '') !== 'Lycée de Ruhango') patch.name = 'Lycée de Ruhango';
+      if (data.verified !== true) {
+        patch.verified = true;
+        hasChanges = true;
+      }
+      if (String(data.name || '') !== 'Lycée de Ruhango') {
+        patch.name = 'Lycée de Ruhango';
+        hasChanges = true;
+      }
       if (String(data.username || '').toLowerCase() !== 'lycee_de_ruhango') {
         patch.username = 'lycee_de_ruhango';
+        hasChanges = true;
       }
     }
-    await updateDoc(docRef, patch).catch(() => {});
+
+    if (shouldTouchPresence) {
+      patch.lastActiveMs = now;
+      hasChanges = true;
+    } else if (lastServerActive > lastClientWrite) {
+      lastPresenceWriteMs.set(user.id, lastServerActive);
+    }
+
+    if (!hasChanges) {
+      return;
+    }
+
+    patch.updatedAt = serverTimestamp();
+    await updateDoc(docRef, patch).catch((err) => {
+      if (isNonRetryableWriteError(err)) return;
+      throw err;
+    });
+    if (shouldTouchPresence) {
+      lastPresenceWriteMs.set(user.id, now);
+    }
   })().finally(() => {
     inflightEnsureProfile.delete(user.id);
   });
@@ -969,6 +1149,7 @@ export async function syncPublicProfileToFirestore(user: UserProfile): Promise<v
       ? user.age
       : null;
 
+  const now = Math.round(Date.now());
   const snap = await getDoc(docRef);
   if (!snap.exists()) {
     await setDoc(docRef, {
@@ -984,50 +1165,93 @@ export async function syncPublicProfileToFirestore(user: UserProfile): Promise<v
       following: cleanStringList(user.following, 500),
       verified: admin,
       monetized: false,
-      lastActiveMs: Math.round(Date.now()),
+      lastActiveMs: now,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
+    lastPresenceWriteMs.set(user.id, now);
   } else {
     const existing = snap.data();
-    const patch: Record<string, unknown> = {
-      name: safeName,
-      username: safeUsername,
-      bio: safeBio,
-      age: safeAge,
-      combination: safeCombo,
-      lastActiveMs: Math.round(Date.now()),
-      updatedAt: serverTimestamp(),
-    };
+    const patch: Record<string, unknown> = {};
+    let changed = false;
+
+    if (String(existing.name || '') !== safeName) {
+      patch.name = safeName;
+      changed = true;
+    }
+    if (String(existing.username || '') !== safeUsername) {
+      patch.username = safeUsername;
+      changed = true;
+    }
+    if (String(existing.bio || '') !== safeBio) {
+      patch.bio = safeBio;
+      changed = true;
+    }
+    const existingAge = typeof existing.age === 'number' ? existing.age : null;
+    if (existingAge !== safeAge) {
+      patch.age = safeAge;
+      changed = true;
+    }
+    if (String(existing.combination || '') !== safeCombo) {
+      patch.combination = safeCombo;
+      changed = true;
+    }
     // NEVER wipe existing avatarUrl with '' when encoding failed or field wasn't replaced
-    if (avatarUrl) {
+    if (avatarUrl && String(existing.avatarUrl || '') !== avatarUrl) {
       patch.avatarUrl = avatarUrl;
-    } else if (!existing.avatarUrl && user.avatar === '') {
+      changed = true;
+    } else if (!existing.avatarUrl && user.avatar === '' && existing.avatarUrl !== '') {
       patch.avatarUrl = '';
+      changed = true;
     }
     // Only clear coverPhotoUrl when user explicitly removed it (null)
-    if (coverPhotoUrl) {
+    if (coverPhotoUrl && String(existing.coverPhotoUrl || '') !== coverPhotoUrl) {
       patch.coverPhotoUrl = coverPhotoUrl;
-    } else if (user.coverPhoto === null) {
+      changed = true;
+    } else if (user.coverPhoto === null && String(existing.coverPhotoUrl || '') !== '') {
       patch.coverPhotoUrl = '';
+      changed = true;
     }
-    if (admin) {
+    if (admin && existing.verified !== true) {
       patch.verified = true;
+      changed = true;
     }
+
+    if (!changed) {
+      return;
+    }
+
+    patch.lastActiveMs = now;
+    patch.updatedAt = serverTimestamp();
     await updateDoc(docRef, patch);
+    lastPresenceWriteMs.set(user.id, now);
   }
 }
 
 export async function touchUserLastActive(uid: string): Promise<void> {
   const fbUser = auth.currentUser;
   if (!fbUser || fbUser.uid !== uid) return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  if (typeof document !== 'undefined' && document.hidden) return;
+
+  const now = Math.round(Date.now());
+  const lastWrite = lastPresenceWriteMs.get(uid) || 0;
+  if (now - lastWrite < PRESENCE_MIN_INTERVAL_MS) {
+    return;
+  }
+
+  // Optimistically advance timestamp to avoid concurrent/duplicate heartbeats
+  lastPresenceWriteMs.set(uid, now);
   try {
     await updateDoc(doc(db, 'publicProfiles', uid), {
-      lastActiveMs: Math.round(Date.now()),
+      lastActiveMs: now,
       updatedAt: serverTimestamp(),
     });
-  } catch {
-    // Profile may not exist yet on first frame
+  } catch (err) {
+    // Allow retry on next cycle only for transient errors, never loop on quota exhaustion
+    if (!isNonRetryableWriteError(err)) {
+      lastPresenceWriteMs.set(uid, lastWrite);
+    }
   }
 }
 
@@ -1069,7 +1293,10 @@ export async function updateFollowRelationInFirestore(
 
 export async function syncPostToFirestore(post: PostItem): Promise<void> {
   if (!canWriteFirestore() || !auth.currentUser || post.userId !== auth.currentUser.uid) {
-    throw new Error('Please verify your email to publish posts online.');
+    throw new Error('Please sign in again to publish posts online.');
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error('No internet connection. Please connect and try posting again.');
   }
   const mediaUrls: string[] = [];
   const mediaTypes: string[] = [];
@@ -1091,7 +1318,8 @@ export async function syncPostToFirestore(post: PostItem): Promise<void> {
   const audioUrl = safeMediaField(post.audio?.src);
   const createdAtMs = toIntMs(post.createdAt);
 
-  await setDoc(doc(db, 'posts', post.id), {
+  const postRef = doc(db, 'posts', post.id);
+  const payload = {
     id: post.id,
     userId: post.userId,
     location: (post.location || '').slice(0, 80),
@@ -1118,7 +1346,29 @@ export async function syncPostToFirestore(post: PostItem): Promise<void> {
     createdAtMs,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
-  });
+  };
+
+  const existingWrite = inflightPostWrites.get(post.id);
+  if (existingWrite) {
+    return existingWrite;
+  }
+
+  const run = writeWithBackoff(() => setDoc(postRef, payload), {
+    maxRetries: 2,
+    baseDelayMs: 500,
+    timeoutMs: 12_000,
+  })
+    .catch((err) => {
+      const code = (err as { code?: string })?.code || '';
+      console.error('Post write failed:', code, err);
+      throw err;
+    })
+    .finally(() => {
+      inflightPostWrites.delete(post.id);
+    });
+
+  inflightPostWrites.set(post.id, run);
+  return run;
 }
 
 export async function updatePostOwnerFieldsInFirestore(
@@ -1179,15 +1429,49 @@ export async function updatePostEngagementInFirestore(
   await updateDoc(doc(db, 'posts', postId), data);
 }
 
+export async function togglePostLikeInFirestore(
+  postId: string,
+  userId: string,
+  willLike: boolean
+): Promise<void> {
+  if (!canWriteFirestore() || !userId) {
+    throw new Error('Please verify your email to react or comment.');
+  }
+  await updateDoc(doc(db, 'posts', postId), {
+    likedBy: willLike ? arrayUnion(userId) : arrayRemove(userId),
+    updatedAt: serverTimestamp(),
+  });
+}
+
+export async function togglePostBookmarkInFirestore(
+  postId: string,
+  userId: string,
+  willBookmark: boolean
+): Promise<void> {
+  if (!canWriteFirestore() || !userId) {
+    throw new Error('Please verify your email to save posts.');
+  }
+  await updateDoc(doc(db, 'posts', postId), {
+    bookmarkedBy: willBookmark ? arrayUnion(userId) : arrayRemove(userId),
+    updatedAt: serverTimestamp(),
+  });
+}
+
 export async function recordPostViewInFirestore(postId: string, userId: string): Promise<void> {
-  if (!canWriteFirestore() || !userId) return;
+  if (!canWriteFirestore() || !userId || !postId) return;
+  const key = `${userId}__${postId}`;
+  if (recordedPostViews.has(key)) return;
+  recordedPostViews.add(key);
   try {
     await updateDoc(doc(db, 'posts', postId), {
       viewedBy: arrayUnion(userId),
       updatedAt: serverTimestamp(),
     });
-  } catch {
-    // Ignore transient viewer write errors
+  } catch (err) {
+    // Allow retry later only for transient errors, never loop on quota exhaustion
+    if (!isNonRetryableWriteError(err)) {
+      recordedPostViews.delete(key);
+    }
   }
 }
 
@@ -1259,6 +1543,33 @@ export async function updateStoryEngagementInFirestore(
   await updateDoc(doc(db, 'stories', storyId), data);
 }
 
+export async function markStorySeenInFirestore(storyId: string, userId: string): Promise<void> {
+  if (!canWriteFirestore() || !storyId || !userId) return;
+  const key = `${userId}__${storyId}`;
+  if (recordedStoryViews.has(key)) return;
+  recordedStoryViews.add(key);
+  try {
+    await updateDoc(doc(db, 'stories', storyId), {
+      seenBy: arrayUnion(userId),
+    });
+  } catch (err) {
+    if (!isNonRetryableWriteError(err)) {
+      recordedStoryViews.delete(key);
+    }
+  }
+}
+
+export async function toggleStoryLikeInFirestore(
+  storyId: string,
+  userId: string,
+  willLike: boolean
+): Promise<void> {
+  if (!canWriteFirestore() || !storyId || !userId) return;
+  await updateDoc(doc(db, 'stories', storyId), {
+    likedBy: willLike ? arrayUnion(userId) : arrayRemove(userId),
+  });
+}
+
 export async function updateStoryCaptionInFirestore(
   storyId: string,
   caption: string
@@ -1318,52 +1629,117 @@ export async function syncMessageToFirestore(msg: ChatMessage): Promise<void> {
     createdAt: serverTimestamp(),
   };
 
-  const msgRef = doc(db, 'messages', msg.id);
-  try {
-    await withTimeout(setDoc(msgRef, payload), 10_000);
-  } catch (err) {
-    const code = (err as { code?: string })?.code || '';
-    const message = err instanceof Error ? err.message : '';
-    if (
-      code === 'unavailable' ||
-      code === 'deadline-exceeded' ||
-      code === 'aborted' ||
-      message.includes('timeout')
-    ) {
-      await new Promise((r) => window.setTimeout(r, 450));
-      await withTimeout(setDoc(msgRef, payload), 10_000);
-      return;
-    }
-    console.error('Message write failed:', code, err);
-    throw err;
+  const existingWrite = inflightMessageWrites.get(msg.id);
+  if (existingWrite) {
+    return existingWrite;
   }
+
+  const msgRef = doc(db, 'messages', msg.id);
+  const run = writeWithBackoff(() => setDoc(msgRef, payload), {
+    maxRetries: 2,
+    baseDelayMs: 450,
+    timeoutMs: 12_000,
+  })
+    .catch((err) => {
+      const code = (err as { code?: string })?.code || '';
+      console.error('Message write failed:', code, err);
+      throw err;
+    })
+    .finally(() => {
+      inflightMessageWrites.delete(msg.id);
+    });
+
+  inflightMessageWrites.set(msg.id, run);
+  return run;
+}
+
+const RECEIPT_BATCH_LIMIT = 400;
+
+/**
+ * Commits delivery receipts in Firestore writeBatch chunks (<= 400 docs/batch).
+ * Note: Batching improves atomicity and reduces roundtrips, though Firestore
+ * still bills one document write per updated message.
+ */
+export async function markMessagesDeliveredBatch(messageIds: string[]): Promise<string[]> {
+  if (!canWriteFirestore() || messageIds.length === 0) return [];
+  const uniqueIds = Array.from(new Set(messageIds)).filter(
+    (id) => id && !lastReceiptBatchCheck.has(`d:${id}`)
+  );
+  if (uniqueIds.length === 0) return [];
+  const now = Math.round(Date.now());
+  const committed: string[] = [];
+
+  for (let i = 0; i < uniqueIds.length; i += RECEIPT_BATCH_LIMIT) {
+    const chunk = uniqueIds.slice(i, i + RECEIPT_BATCH_LIMIT);
+    const batch = writeBatch(db);
+    chunk.forEach((id) => {
+      lastReceiptBatchCheck.add(`d:${id}`);
+      batch.update(doc(db, 'messages', id), {
+        delivered: true,
+        deliveredAtMs: now,
+      });
+    });
+    try {
+      await batch.commit();
+      committed.push(...chunk);
+    } catch (err) {
+      if (!isNonRetryableWriteError(err)) {
+        chunk.forEach((id) => lastReceiptBatchCheck.delete(`d:${id}`));
+      }
+      throw err;
+    }
+  }
+  return committed;
+}
+
+/**
+ * Commits read receipts in Firestore writeBatch chunks (<= 400 docs/batch).
+ * Marks both delivered and seen in a single write per message when unread.
+ */
+export async function markMessagesSeenBatch(messageIds: string[]): Promise<string[]> {
+  if (!canWriteFirestore() || messageIds.length === 0) return [];
+  const uniqueIds = Array.from(new Set(messageIds)).filter(
+    (id) => id && !lastReceiptBatchCheck.has(`s:${id}`)
+  );
+  if (uniqueIds.length === 0) return [];
+  const now = Math.round(Date.now());
+  const committed: string[] = [];
+
+  for (let i = 0; i < uniqueIds.length; i += RECEIPT_BATCH_LIMIT) {
+    const chunk = uniqueIds.slice(i, i + RECEIPT_BATCH_LIMIT);
+    const batch = writeBatch(db);
+    chunk.forEach((id) => {
+      lastReceiptBatchCheck.add(`d:${id}`);
+      lastReceiptBatchCheck.add(`s:${id}`);
+      batch.update(doc(db, 'messages', id), {
+        delivered: true,
+        deliveredAtMs: now,
+        seen: true,
+        seenAtMs: now,
+      });
+    });
+    try {
+      await batch.commit();
+      committed.push(...chunk);
+    } catch (err) {
+      if (!isNonRetryableWriteError(err)) {
+        chunk.forEach((id) => {
+          lastReceiptBatchCheck.delete(`d:${id}`);
+          lastReceiptBatchCheck.delete(`s:${id}`);
+        });
+      }
+      throw err;
+    }
+  }
+  return committed;
 }
 
 export async function markMessageDeliveredInFirestore(messageId: string): Promise<void> {
-  if (!canWriteFirestore()) return;
-  try {
-    await updateDoc(doc(db, 'messages', messageId), {
-      delivered: true,
-      deliveredAtMs: Math.round(Date.now()),
-    });
-  } catch {
-    // Ignore transient errors (will retry on next sync)
-  }
+  await markMessagesDeliveredBatch([messageId]).catch(() => {});
 }
 
 export async function markMessageSeenInFirestore(messageId: string): Promise<void> {
-  if (!canWriteFirestore()) return;
-  const now = Math.round(Date.now());
-  try {
-    await updateDoc(doc(db, 'messages', messageId), {
-      delivered: true,
-      deliveredAtMs: now,
-      seen: true,
-      seenAtMs: now,
-    });
-  } catch {
-    // Ignore transient errors (will retry on next sync)
-  }
+  await markMessagesSeenBatch([messageId]).catch(() => {});
 }
 
 export async function deleteMessageFromFirestore(
@@ -1458,25 +1834,54 @@ export async function submitVerificationRequestToFirestore(
   }
 }
 
+async function ensureAdminTokenReady(): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !isAdminEmail(user.email)) {
+    throw new Error('Admin sign-in is required.');
+  }
+  if (!user.emailVerified) {
+    await user.reload().catch(() => {});
+    if (!auth.currentUser?.emailVerified) {
+      throw new Error('Please verify your admin email first, then tap "I Verified".');
+    }
+  }
+  await user.getIdToken(true).catch(() => {});
+}
+
 export async function decideVerificationInFirestore(
   userId: string,
   status: 'approved' | 'rejected'
 ): Promise<void> {
-  if (!canWriteAsAdmin()) {
-    throw new Error('Admin sign-in with verified email is required.');
-  }
+  await ensureAdminTokenReady();
   const reqRef = doc(db, 'verificationRequests', userId);
   const reqSnap = await getDoc(reqRef);
-  if (reqSnap.exists()) {
-    await updateDoc(reqRef, { status, updatedAt: serverTimestamp() });
-  }
   const profRef = doc(db, 'publicProfiles', userId);
   const profSnap = await getDoc(profRef);
-  if (profSnap.exists()) {
-    await updateDoc(profRef, {
-      verified: status === 'approved',
+  const targetVerified = status === 'approved';
+  if (!profSnap.exists()) {
+    if (targetVerified) {
+      throw new Error('This user profile is not synced in Firestore yet. Ask them to sign in once and retry.');
+    }
+    if (reqSnap.exists() && reqSnap.data().status !== status) {
+      await updateDoc(reqRef, { status, updatedAt: serverTimestamp() });
+    }
+    return;
+  }
+  const batch = writeBatch(db);
+  let hasWrites = false;
+  if (reqSnap.exists() && reqSnap.data().status !== status) {
+    batch.update(reqRef, { status, updatedAt: serverTimestamp() });
+    hasWrites = true;
+  }
+  if (profSnap.data().verified !== targetVerified) {
+    batch.update(profRef, {
+      verified: targetVerified,
       updatedAt: serverTimestamp(),
     });
+    hasWrites = true;
+  }
+  if (hasWrites) {
+    await batch.commit();
   }
 }
 
@@ -1484,16 +1889,35 @@ export async function setVerifiedInFirestore(
   userId: string,
   verified: boolean
 ): Promise<void> {
-  if (!canWriteAsAdmin()) {
-    throw new Error('Admin sign-in with verified email is required.');
-  }
+  await ensureAdminTokenReady();
   const profRef = doc(db, 'publicProfiles', userId);
   const profSnap = await getDoc(profRef);
-  if (profSnap.exists()) {
-    await updateDoc(profRef, {
-      verified,
+  if (!profSnap.exists()) {
+    throw new Error('This user profile is not synced in Firestore yet. Ask them to sign in once and retry.');
+  }
+  const targetVerified = Boolean(verified);
+  const targetReqStatus = targetVerified ? 'approved' : 'rejected';
+  const reqRef = doc(db, 'verificationRequests', userId);
+  const reqSnap = await getDoc(reqRef).catch(() => null);
+
+  const batch = writeBatch(db);
+  let hasWrites = false;
+  if (profSnap.data().verified !== targetVerified) {
+    batch.update(profRef, {
+      verified: targetVerified,
       updatedAt: serverTimestamp(),
     });
+    hasWrites = true;
+  }
+  if (reqSnap && reqSnap.exists() && reqSnap.data().status !== targetReqStatus) {
+    batch.update(reqRef, {
+      status: targetReqStatus,
+      updatedAt: serverTimestamp(),
+    });
+    hasWrites = true;
+  }
+  if (hasWrites) {
+    await batch.commit();
   }
 }
 
@@ -1908,11 +2332,18 @@ export async function setMonetizedInFirestore(
   userId: string,
   monetized: boolean
 ): Promise<void> {
-  if (!canWriteAsAdmin()) {
-    throw new Error('Admin sign-in with verified email is required.');
+  await ensureAdminTokenReady();
+  const profRef = doc(db, 'publicProfiles', userId);
+  const profSnap = await getDoc(profRef);
+  if (!profSnap.exists()) {
+    throw new Error('This user profile is not synced in Firestore yet. Ask them to sign in once and retry.');
   }
-  await updateDoc(doc(db, 'publicProfiles', userId), {
-    monetized: Boolean(monetized),
+  const targetMonetized = Boolean(monetized);
+  if (profSnap.data().monetized === targetMonetized) {
+    return;
+  }
+  await updateDoc(profRef, {
+    monetized: targetMonetized,
     updatedAt: serverTimestamp(),
   });
 }
