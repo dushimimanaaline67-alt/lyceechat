@@ -194,6 +194,19 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "mediaType", "title", "mediaUrl", "createdAtMs", "createdAt"]
+    },
+    "ConversationCursor": {
+      "title": "ConversationCursor",
+      "description": "Monotonic conversation-level delivery and read receipt timestamps per participant (keeps messages write-once immutable).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 3, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "participants": { "type": "array" },
+        "deliveredAtMs": { "type": "object" },
+        "seenAtMs": { "type": "object" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "participants", "deliveredAtMs", "seenAtMs", "updatedAt"]
     }
   },
   "firestore": {
@@ -201,7 +214,8 @@
     "/publicProfiles/{userId}": { "schema": { "$ref": "#/entities/PublicProfile" }, "description": "Permanent public profiles synced live; admin can verify or delete accounts." },
     "/posts/{postId}": { "schema": { "$ref": "#/entities/PostDocument" }, "description": "Real-time campus posts (10-day TTL); owner or admin edits/deletes; verified users engage." },
     "/stories/{storyId}": { "schema": { "$ref": "#/entities/StoryDocument" }, "description": "Real-time stories (24h photo+audio, 12h video max 10 MB); owner or admin edits/deletes." },
-    "/messages/{messageId}": { "schema": { "$ref": "#/entities/ChatMessageDocument" }, "description": "Real-time direct messages (20d text, 10d media); sender/receiver/admin read & delete." },
+    "/messages/{messageId}": { "schema": { "$ref": "#/entities/ChatMessageDocument" }, "description": "Real-time direct messages (write-once; 20d text, 10d media); sender/receiver/admin read & delete." },
+    "/conversationCursors/{pairId}": { "schema": { "$ref": "#/entities/ConversationCursor" }, "description": "Conversation-level delivery & read cursors per participant." },
     "/notes/{userId}": { "schema": { "$ref": "#/entities/CampusNote" }, "description": "Real-time campus status notes." },
     "/announcements/{announcementId}": { "schema": { "$ref": "#/entities/Announcement" }, "description": "Real-time broadcast announcements; admin writes." },
     "/verificationRequests/{userId}": { "schema": { "$ref": "#/entities/VerificationRequest" }, "description": "Real-time verification requests; owner creates, admin approves/rejects." },

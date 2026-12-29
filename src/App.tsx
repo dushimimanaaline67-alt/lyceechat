@@ -85,11 +85,10 @@ import {
   deleteUserAccountFromFirestore,
   ensurePublicProfileExists,
   formatFirestoreWriteError,
-  markMessagesDeliveredBatch,
-  markMessagesSeenBatch,
-  markStorySeenInFirestore,
+  getPairId,
+  isNonRetryableWriteError,
+  loadOlderConversationMessages,
   prepareMediaForCloud,
-  PRESENCE_MIN_INTERVAL_MS,
   recordPostViewInFirestore,
   runFirestoreRetentionCleanup,
   saveAppRulesInFirestore,
@@ -103,6 +102,7 @@ import {
   subscribeAnnouncements,
   subscribeAppGuides,
   subscribeAppRules,
+  subscribeConversationCursors,
   subscribeDirectConversation,
   subscribeFollows,
   subscribeMonetizationConfig,
@@ -120,13 +120,36 @@ import {
   togglePostBookmarkInFirestore,
   togglePostLikeInFirestore,
   toggleStoryLikeInFirestore,
-  touchUserLastActive,
+  type ConversationCursorDoc,
   type FollowEdge,
+  updateConversationCursor,
   updatePostEngagementInFirestore,
   updatePostOwnerFieldsInFirestore,
   updateStoryCaptionInFirestore,
   uploadBlobToStorage,
 } from './lib/firebaseSync';
+import {
+  clearRealtimeTypingTimers,
+  isRealtimeDatabaseConfigured,
+  setRealtimeTyping,
+  startRealtimePresence,
+  subscribeConnectionStatus,
+  subscribePeerTyping,
+  subscribeRealtimePresence,
+  type RealtimePresenceEntry,
+} from './lib/realtimePresence';
+import {
+  enqueueOutboxMessage,
+  loadCachedMessages,
+  loadLocalViewedPosts,
+  loadLocalViewedStories,
+  loadOutboxQueue,
+  markOutboxAttemptFailed,
+  recordLocalViewedPost,
+  recordLocalViewedStory,
+  removeOutboxMessage,
+  saveCachedMessages,
+} from './lib/offlineChatCache';
 import {
   buildUserProfileFromFirebase,
   sanitizeAge,
@@ -198,6 +221,16 @@ export default function App() {
   const [verificationRequests, setVerificationRequests] = useState<VerificationRequestItem[]>([]);
   const [userMessages, setUserMessages] = useState<ChatMessage[]>([]);
   const [adminAllMessages, setAdminAllMessages] = useState<ChatMessage[]>([]);
+  const [conversationCursors, setConversationCursors] = useState<Record<string, ConversationCursorDoc>>({});
+  const [rtdbPresence, setRtdbPresence] = useState<Record<string, RealtimePresenceEntry>>({});
+  const [peerTyping, setPeerTyping] = useState<boolean>(false);
+  const [rtdbConnected, setRtdbConnected] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine !== false : true
+  );
+  const [loadingOlderByPeer, setLoadingOlderByPeer] = useState<Record<string, boolean>>({});
+  const [hasMoreOlderByPeer, setHasMoreOlderByPeer] = useState<Record<string, boolean>>({});
+  const [localViewedStories, setLocalViewedStories] = useState<Set<string>>(() => new Set());
+  const [localViewedPosts, setLocalViewedPosts] = useState<Set<string>>(() => new Set());
 
   const [dismissedAnnIds, setDismissedAnnIds] = useState<string[]>(() => {
     try {
@@ -217,7 +250,6 @@ export default function App() {
     }
   });
 
-  const [typingUserIds] = useState<string[]>([]);
   const [activeTab, setActiveTab] = useState<AppTab>(() => {
     try {
       const saved = localStorage.getItem(LAST_TAB_KEY) as AppTab | null;
@@ -233,6 +265,10 @@ export default function App() {
       return null;
     }
   });
+  const typingUserIds = useMemo(
+    () => (peerTyping && activePeerId ? [activePeerId] : []),
+    [peerTyping, activePeerId]
+  );
   const [profileId, setProfileId] = useState<string>('');
   const [exploreSearch, setExploreSearch] = useState('');
 
@@ -272,17 +308,17 @@ export default function App() {
   const pendingMessagesRef = useRef<Map<string, ChatMessage>>(new Map());
   const confirmedSentIdsRef = useRef<Set<string>>(new Set());
   const pendingFollowRef = useRef<Set<string>>(new Set());
-  const deliveredInFlightRef = useRef<Set<string>>(new Set());
-  const deliveredDoneRef = useRef<Set<string>>(new Set());
-  const seenInFlightRef = useRef<Set<string>>(new Set());
-  const seenDoneRef = useRef<Set<string>>(new Set());
   const retryingMsgIdsRef = useRef<Set<string>>(new Set());
   const lastSendFingerprintRef = useRef<{ key: string; at: number }>({ key: '', at: 0 });
-  const storySeenInFlightRef = useRef<Set<string>>(new Set());
   const storyLikeInFlightRef = useRef<Set<string>>(new Set());
   const postEngageInFlightRef = useRef<Set<string>>(new Set());
+  const deletingPostIdsRef = useRef<Set<string>>(new Set());
+  const verifyingUserIdsRef = useRef<Set<string>>(new Set());
   const recordedPostViewsRef = useRef<Set<string>>(new Set());
   const postsRef = useRef<PostItem[]>([]);
+  const usersRef = useRef<Record<string, UserProfile>>({});
+  const flushingOutboxRef = useRef<boolean>(false);
+  const cursorFlushTimerRef = useRef<number | null>(null);
   const notifBaselineReadyRef = useRef<boolean>(false);
   const bannerTimerRef = useRef<number | null>(null);
 
@@ -390,22 +426,30 @@ export default function App() {
         setVerificationRequests([]);
         setUserMessages([]);
         setAdminAllMessages([]);
+        setConversationCursors({});
+        setRtdbPresence({});
+        setPeerTyping(false);
+        setLoadingOlderByPeer({});
+        setHasMoreOlderByPeer({});
+        setLocalViewedStories(new Set());
+        setLocalViewedPosts(new Set());
         setPayoutRecords([]);
         setMonetizeOpen(false);
         setActivePeerId(null);
         pendingMessagesRef.current.clear();
         confirmedSentIdsRef.current.clear();
         pendingFollowRef.current.clear();
-        deliveredInFlightRef.current.clear();
-        deliveredDoneRef.current.clear();
-        seenInFlightRef.current.clear();
-        seenDoneRef.current.clear();
         retryingMsgIdsRef.current.clear();
         lastSendFingerprintRef.current = { key: '', at: 0 };
-        storySeenInFlightRef.current.clear();
         storyLikeInFlightRef.current.clear();
         postEngageInFlightRef.current.clear();
         recordedPostViewsRef.current.clear();
+        flushingOutboxRef.current = false;
+        if (cursorFlushTimerRef.current) {
+          window.clearTimeout(cursorFlushTimerRef.current);
+          cursorFlushTimerRef.current = null;
+        }
+        clearRealtimeTypingTimers();
         clearWriteOptimizationCaches();
         setBooting(false);
         return;
@@ -471,27 +515,35 @@ export default function App() {
   useEffect(() => {
     if (!authUid) return;
 
-    // Immediately hydrate cached messages so updates/reloads never show an empty chat screen
-    try {
-      const raw = localStorage.getItem(`ikirezi_msg_cache_v2_${authUid}`);
-      if (raw) {
-        const parsed = JSON.parse(raw) as ChatMessage[];
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          const cleaned = parsed
-            .map((m) => ({
-              ...m,
-              deliveryPending: false,
-            }))
-            .sort((a, b) => a.createdAt - b.createdAt);
-          setUserMessages((prev) => {
-            if (prev.length > 0) return prev;
-            return cleaned;
-          });
-        }
-      }
-    } catch {
-      // Ignore corrupt cache
+    // Hydrate local read-through cache (v3 with automatic v2 migration) + offline outbox queue
+    const cachedMsgs = loadCachedMessages(authUid);
+    const outboxItems = loadOutboxQueue(authUid);
+    if (outboxItems.length > 0) {
+      outboxItems.forEach((item) => {
+        pendingMessagesRef.current.set(item.message.id, {
+          ...item.message,
+          deliveryPending: false,
+          deliveryFailed: true,
+        });
+      });
     }
+    if (cachedMsgs.length > 0 || outboxItems.length > 0) {
+      const merged = new Map<string, ChatMessage>();
+      cachedMsgs.forEach((m) => merged.set(m.id, m));
+      outboxItems.forEach((item) => {
+        merged.set(item.message.id, {
+          ...item.message,
+          deliveryPending: false,
+          deliveryFailed: true,
+        });
+      });
+      const initialList = Array.from(merged.values()).sort((a, b) => a.createdAt - b.createdAt);
+      setUserMessages((prev) => (prev.length > 0 ? prev : initialList));
+    }
+
+    // Hydrate local-only viewed sets so feed/story state survives reloads with zero Firestore writes
+    setLocalViewedStories(loadLocalViewedStories(authUid));
+    setLocalViewedPosts(loadLocalViewedPosts(authUid));
 
     const unsubs: (() => void)[] = [];
     unsubs.push(
@@ -575,6 +627,14 @@ export default function App() {
       )
     );
 
+    // Subscribe to conversation-level read/delivery cursors (keeps message docs write-once immutable)
+    unsubs.push(subscribeConversationCursors(authUid, setConversationCursors, showListenerError));
+
+    // Ephemeral online presence & connection status live in Firebase RTDB (ZERO Firestore writes)
+    unsubs.push(startRealtimePresence(authUid));
+    unsubs.push(subscribeRealtimePresence(setRtdbPresence));
+    unsubs.push(subscribeConnectionStatus(setRtdbConnected));
+
     if (authIsAdmin && emailVerified) {
       unsubs.push(subscribeAllMessagesForAdmin(setAdminAllMessages, showListenerError));
     } else {
@@ -586,25 +646,13 @@ export default function App() {
     };
   }, [authUid, authIsAdmin, emailVerified, showListenerError]);
 
-  // Persist a safe read-through message cache so updates/reloads never lose visible history
+  // Persist a safe LRU read-through message cache so updates/reloads never lose visible history
   useEffect(() => {
     if (!authUid || userMessages.length === 0) return;
-    try {
-      const compact = userMessages
-        .filter((m) => !m.deliveryPending)
-        .slice(-250)
-        .map((m) => ({
-          ...m,
-          deliveryPending: false,
-          image: m.image && m.image.startsWith('data:') && m.image.length > 80_000 ? null : m.image,
-        }));
-      localStorage.setItem(`ikirezi_msg_cache_v2_${authUid}`, JSON.stringify(compact));
-    } catch {
-      // Ignore storage quota errors
-    }
+    saveCachedMessages(authUid, userMessages);
   }, [authUid, userMessages]);
 
-  // Direct real-time two-way listener for the currently open conversation
+  // Direct real-time two-way listener for the currently open conversation (no polling interval)
   useEffect(() => {
     if (!authUid || activeTab !== 'messages' || !activePeerId || activePeerId === authUid) {
       return;
@@ -613,6 +661,9 @@ export default function App() {
       authUid,
       activePeerId,
       (directMsgs) => {
+        if (directMsgs.length >= 120) {
+          setHasMoreOlderByPeer((prev) => (prev[activePeerId] === false ? prev : { ...prev, [activePeerId]: true }));
+        }
         setUserMessages((prev) => {
           const map = new Map<string, ChatMessage>();
           prev.forEach((m) => map.set(m.id, m));
@@ -624,6 +675,7 @@ export default function App() {
             if (!m.deliveryPending) {
               pendingMessagesRef.current.delete(m.id);
               confirmedSentIdsRef.current.add(m.id);
+              removeOutboxMessage(authUid, m.id);
             }
           });
           return Array.from(map.values()).sort((a, b) => a.createdAt - b.createdAt);
@@ -633,24 +685,23 @@ export default function App() {
     );
   }, [authUid, activeTab, activePeerId, showListenerError]);
 
-  // Keep presence timestamp updated only when visible & online, at most every 3 minutes
+  // Live typing indicator in Firebase RTDB for the currently open peer (ZERO Firestore writes)
+  useEffect(() => {
+    if (!authUid || activeTab !== 'messages' || !activePeerId || activePeerId === authUid) {
+      setPeerTyping(false);
+      return;
+    }
+    return subscribePeerTyping(authUid, activePeerId, setPeerTyping);
+  }, [authUid, activeTab, activePeerId]);
+
+  // Local-only minute clock for relative "last seen" labels (ZERO Firestore writes)
   useEffect(() => {
     if (!authUid) return;
-    const pingIfVisible = () => {
-      if (document.hidden || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
-        return;
-      }
-      touchUserLastActive(authUid).catch(() => {});
-    };
     const timer = window.setInterval(() => {
       setNowTick(Date.now());
-      pingIfVisible();
-    }, PRESENCE_MIN_INTERVAL_MS);
+    }, 60_000);
     const onVisibilityChange = () => {
-      if (!document.hidden) {
-        setNowTick(Date.now());
-        pingIfVisible();
-      }
+      if (!document.hidden) setNowTick(Date.now());
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
@@ -658,6 +709,82 @@ export default function App() {
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, [authUid]);
+
+  // Automatically flush queued offline outgoing messages when connectivity returns
+  useEffect(() => {
+    if (!authUid || !rtdbConnected) return;
+    const flushOutbox = async () => {
+      if (flushingOutboxRef.current) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      const queue = loadOutboxQueue(authUid);
+      if (queue.length === 0) return;
+
+      flushingOutboxRef.current = true;
+      try {
+        const now = Date.now();
+        for (const item of queue) {
+          if (item.nextRetryAt > now) continue;
+          if (typeof navigator !== 'undefined' && navigator.onLine === false) break;
+          const msgId = item.message.id;
+          if (confirmedSentIdsRef.current.has(msgId)) {
+            removeOutboxMessage(authUid, msgId);
+            continue;
+          }
+          const attemptMsg: ChatMessage = {
+            ...item.message,
+            deliveryPending: true,
+            deliveryFailed: false,
+          };
+          pendingMessagesRef.current.set(msgId, attemptMsg);
+          setUserMessages((prev) =>
+            prev.some((m) => m.id === msgId)
+              ? prev.map((m) => (m.id === msgId ? attemptMsg : m))
+              : [...prev, attemptMsg].sort((a, b) => a.createdAt - b.createdAt)
+          );
+          try {
+            await syncMessageToFirestore(attemptMsg);
+            confirmedSentIdsRef.current.add(msgId);
+            removeOutboxMessage(authUid, msgId);
+            const sentMsg: ChatMessage = {
+              ...attemptMsg,
+              deliveryPending: false,
+              deliveryFailed: false,
+            };
+            pendingMessagesRef.current.set(msgId, sentMsg);
+            setUserMessages((prev) => prev.map((m) => (m.id === msgId ? sentMsg : m)));
+          } catch (err) {
+            const permanent = isNonRetryableWriteError(err);
+            markOutboxAttemptFailed(authUid, msgId, formatFirestoreWriteError(err), permanent);
+            const failedMsg: ChatMessage = {
+              ...attemptMsg,
+              deliveryPending: false,
+              deliveryFailed: true,
+            };
+            pendingMessagesRef.current.set(msgId, failedMsg);
+            setUserMessages((prev) => prev.map((m) => (m.id === msgId ? failedMsg : m)));
+            if (permanent) {
+              // Never loop on quota-exceeded or invalid-argument errors
+              break;
+            }
+          }
+        }
+      } finally {
+        flushingOutboxRef.current = false;
+      }
+    };
+
+    const runTimer = window.setTimeout(() => {
+      flushOutbox().catch(() => {});
+    }, 800);
+    const onOnline = () => {
+      flushOutbox().catch(() => {});
+    };
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.clearTimeout(runTimer);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [authUid, rtdbConnected]);
 
   // Combined user directory (strictly real online Firestore profiles + live /follows graph)
   const users = useMemo<Record<string, UserProfile>>(() => {
@@ -706,6 +833,10 @@ export default function App() {
     return map;
   }, [cloudUsers, currentUser, followEdges]);
 
+  useEffect(() => {
+    usersRef.current = users;
+  }, [users]);
+
   // Single official Lycée de Ruhango account (Kwitonda's admin account)
   const officialProfileId = useMemo<string | null>(() => {
     if (currentUser && (currentUser.isAdmin || isAdminEmail(currentUser.email))) {
@@ -721,13 +852,19 @@ export default function App() {
   const onlineUserIds = useMemo(() => {
     const ids = new Set<string>();
     if (currentUser) ids.add(currentUser.id);
-    Object.values(cloudUsers).forEach((u) => {
-      if (nowTick - (u.lastActive || 0) < ONLINE_WINDOW_MS) {
-        ids.add(u.id);
-      }
-    });
+    if (isRealtimeDatabaseConfigured()) {
+      Object.entries(rtdbPresence).forEach(([uid, entry]) => {
+        if (entry?.online) ids.add(uid);
+      });
+    } else {
+      Object.values(cloudUsers).forEach((u) => {
+        if (nowTick - (u.lastActive || 0) < ONLINE_WINDOW_MS) {
+          ids.add(u.id);
+        }
+      });
+    }
     return Array.from(ids);
-  }, [cloudUsers, currentUser, nowTick]);
+  }, [cloudUsers, currentUser, nowTick, rtdbPresence]);
 
   // Load persisted blocked users per account
   useEffect(() => {
@@ -781,13 +918,49 @@ export default function App() {
       const prev = userLatest.get(s.userId) || 0;
       if (s.createdAt > prev) userLatest.set(s.userId, s.createdAt);
     });
-    return [...allowed].sort((a, b) => {
-      if (a.userId === b.userId) return a.createdAt - b.createdAt;
-      if (a.userId === currentUser.id) return -1;
-      if (b.userId === currentUser.id) return 1;
-      return (userLatest.get(b.userId) || 0) - (userLatest.get(a.userId) || 0);
+    return [...allowed]
+      .map((s) =>
+        localViewedStories.has(s.id) && !s.seenBy.includes(currentUser.id)
+          ? { ...s, seenBy: [...s.seenBy, currentUser.id] }
+          : s
+      )
+      .sort((a, b) => {
+        if (a.userId === b.userId) return a.createdAt - b.createdAt;
+        if (a.userId === currentUser.id) return -1;
+        if (b.userId === currentUser.id) return 1;
+        return (userLatest.get(b.userId) || 0) - (userLatest.get(a.userId) || 0);
+      });
+  }, [stories, currentUser, blockedUserIds, localViewedStories]);
+
+  // Merge local-only viewed posts into FeedView (raw `posts` stays exact for monetization payouts)
+  const postsForFeed = useMemo<PostItem[]>(() => {
+    if (!currentUser || localViewedPosts.size === 0) return posts;
+    const uid = currentUser.id;
+    return posts.map((p) => {
+      if (!localViewedPosts.has(p.id) || (p.viewedBy || []).includes(uid)) return p;
+      return { ...p, viewedBy: [...(p.viewedBy || []), uid] };
     });
-  }, [stories, currentUser, blockedUserIds]);
+  }, [posts, currentUser, localViewedPosts]);
+
+  // Derive monotonic delivery & read status from write-once messages + conversationCursors
+  // (Backward compatible with legacy messages that already carry delivered: true / seen: true)
+  const effectiveMessages = useMemo<ChatMessage[]>(() => {
+    if (userMessages.length === 0) return userMessages;
+    return userMessages.map((m) => {
+      if (m.deliveryPending || m.deliveryFailed) return m;
+      const pairId = getPairId(m.sender, m.receiver);
+      const cursor = conversationCursors[pairId];
+      if (!cursor) return m;
+      const receiverSeenAt = cursor.seenAtMs[m.receiver] || 0;
+      const receiverDeliveredAt = cursor.deliveredAtMs[m.receiver] || 0;
+      const seen = Boolean(m.seen) || m.createdAt <= receiverSeenAt;
+      const delivered = seen || Boolean(m.delivered) || m.createdAt <= receiverDeliveredAt;
+      if (seen === Boolean(m.seen) && delivered === Boolean(m.delivered)) {
+        return m;
+      }
+      return { ...m, delivered, seen };
+    });
+  }, [userMessages, conversationCursors]);
 
   // Build real-time Mailbox for currentUser from Firestore messages + announcements + verification
   const mailbox = useMemo<Mailbox>(() => {
@@ -795,7 +968,7 @@ export default function App() {
     const chats: Mailbox['chats'] = {};
     const readSet = new Set(readNotifIds);
 
-    userMessages.forEach((m) => {
+    effectiveMessages.forEach((m) => {
       const peerId = m.sender === currentUser.id ? m.receiver : m.sender;
       if (!peerId) return;
       if (!chats[peerId]) {
@@ -810,7 +983,7 @@ export default function App() {
     const notifications: AppNotification[] = [];
 
     // Incoming unread messages as notifications
-    userMessages
+    effectiveMessages
       .filter((m) => m.receiver === currentUser.id && !m.seen)
       .slice(-20)
       .reverse()
@@ -896,7 +1069,7 @@ export default function App() {
 
     notifications.sort((a, b) => b.createdAt - a.createdAt);
     return { chats, notifications: notifications.slice(0, 60) };
-  }, [currentUser, userMessages, posts, announcements, verificationRequests, activePeerId, readNotifIds, officialProfileId]);
+  }, [currentUser, effectiveMessages, posts, announcements, verificationRequests, activePeerId, readNotifIds, officialProfileId]);
 
   // Build mailboxes map for Admin Dashboard from real-time adminAllMessages
   const adminMailboxes = useMemo<Record<string, Mailbox>>(() => {
@@ -974,75 +1147,58 @@ export default function App() {
     return () => navigator.serviceWorker.removeEventListener('message', onSwMessage);
   }, [currentUser?.id]);
 
-  // Batch delivery & read receipts cleanly: visible messages go straight to SEEN (1 write instead of 2)
+  // Debounced conversation-level delivery & read cursor updates (1 doc write per conversation batch,
+  // ZERO updates to individual message documents!)
   useEffect(() => {
     if (!currentUser) return;
     const myId = currentUser.id;
-    const chatVisible = activeTab === 'messages' && Boolean(activePeerId) && !document.hidden;
 
-    const flushReceipts = () => {
-      const canSeeActive = activeTab === 'messages' && Boolean(activePeerId) && !document.hidden;
-      const toMarkSeen: string[] = [];
-      const toMarkDelivered: string[] = [];
+    const scheduleFlush = () => {
+      if (cursorFlushTimerRef.current) {
+        window.clearTimeout(cursorFlushTimerRef.current);
+      }
+      cursorFlushTimerRef.current = window.setTimeout(() => {
+        cursorFlushTimerRef.current = null;
+        const canSeeActive = activeTab === 'messages' && Boolean(activePeerId) && !document.hidden;
+        const maxByPeer = new Map<string, number>();
 
-      for (const m of userMessages) {
-        if (m.receiver !== myId || m.deliveryPending || m.deliveryFailed) continue;
-        const isVisibleInOpenChat = canSeeActive && m.sender === activePeerId;
-
-        if (isVisibleInOpenChat) {
-          if (!m.seen && !seenInFlightRef.current.has(m.id) && !seenDoneRef.current.has(m.id)) {
-            seenInFlightRef.current.add(m.id);
-            toMarkSeen.push(m.id);
-          }
-        } else if (
-          !m.delivered &&
-          !m.seen &&
-          !deliveredInFlightRef.current.has(m.id) &&
-          !deliveredDoneRef.current.has(m.id) &&
-          !seenInFlightRef.current.has(m.id) &&
-          !seenDoneRef.current.has(m.id)
-        ) {
-          deliveredInFlightRef.current.add(m.id);
-          toMarkDelivered.push(m.id);
+        for (const m of userMessages) {
+          if (m.receiver !== myId || m.deliveryPending || m.deliveryFailed) continue;
+          const prevMax = maxByPeer.get(m.sender) || 0;
+          if (m.createdAt > prevMax) maxByPeer.set(m.sender, m.createdAt);
         }
-      }
 
-      if (toMarkSeen.length > 0) {
-        markMessagesSeenBatch(toMarkSeen)
-          .then((committed) => {
-            committed.forEach((id) => {
-              seenDoneRef.current.add(id);
-              deliveredDoneRef.current.add(id);
-            });
-          })
-          .catch(() => {
-            // Transient errors are eligible on the next update; quota errors stay deduped in batch helper
-          })
-          .finally(() => {
-            toMarkSeen.forEach((id) => seenInFlightRef.current.delete(id));
-          });
-      }
+        maxByPeer.forEach((maxTs, peerId) => {
+          const pairId = getPairId(myId, peerId);
+          const existing = conversationCursors[pairId];
+          const prevSeen = existing?.seenAtMs[myId] || 0;
+          const prevDelivered = existing?.deliveredAtMs[myId] || 0;
+          const isOpen = canSeeActive && peerId === activePeerId;
 
-      if (toMarkDelivered.length > 0) {
-        markMessagesDeliveredBatch(toMarkDelivered)
-          .then((committed) => {
-            committed.forEach((id) => deliveredDoneRef.current.add(id));
-          })
-          .catch(() => {
-            // Transient errors are eligible on the next update
-          })
-          .finally(() => {
-            toMarkDelivered.forEach((id) => deliveredInFlightRef.current.delete(id));
-          });
-      }
+          if (isOpen && maxTs > prevSeen) {
+            updateConversationCursor(myId, peerId, { deliveredAtMs: maxTs, seenAtMs: maxTs }).catch(
+              () => {}
+            );
+          } else if (!isOpen && maxTs > prevDelivered) {
+            updateConversationCursor(myId, peerId, { deliveredAtMs: maxTs }).catch(() => {});
+          }
+        });
+      }, 600);
     };
 
-    flushReceipts();
-    if (chatVisible || activeTab === 'messages') {
-      document.addEventListener('visibilitychange', flushReceipts);
-      return () => document.removeEventListener('visibilitychange', flushReceipts);
-    }
-  }, [currentUser, activePeerId, activeTab, userMessages]);
+    scheduleFlush();
+    const onVisibility = () => {
+      if (!document.hidden) scheduleFlush();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      if (cursorFlushTimerRef.current) {
+        window.clearTimeout(cursorFlushTimerRef.current);
+        cursorFlushTimerRef.current = null;
+      }
+    };
+  }, [currentUser, activePeerId, activeTab, userMessages, conversationCursors]);
 
   // Trigger WhatsApp-style home/lock-screen + interactive heads-up banner for new alerts
   useEffect(() => {
@@ -1251,6 +1407,20 @@ export default function App() {
       deliveryPending: true,
     };
 
+    // If currently offline, queue safely in local outbox without blocking on network timeout
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      const offlineMsg: ChatMessage = { ...msg, deliveryPending: false, deliveryFailed: true };
+      pendingMessagesRef.current.set(msgId, offlineMsg);
+      enqueueOutboxMessage(currentUser.id, offlineMsg, 'Offline — queued to send when online.');
+      setUserMessages((prev) =>
+        prev.some((m) => m.id === msgId)
+          ? prev
+          : [...prev, offlineMsg].sort((a, b) => a.createdAt - b.createdAt)
+      );
+      showToast('Saved offline — will send automatically when connected.');
+      return;
+    }
+
     // Optimistic append + pending map so rapid back-to-back messages never flicker or get overwritten
     pendingMessagesRef.current.set(msgId, msg);
     setUserMessages((prev) =>
@@ -1259,6 +1429,7 @@ export default function App() {
     try {
       await syncMessageToFirestore(msg);
       confirmedSentIdsRef.current.add(msgId);
+      removeOutboxMessage(currentUser.id, msgId);
       const sentMsg: ChatMessage = { ...msg, deliveryPending: false, deliveryFailed: false };
       if (pendingMessagesRef.current.has(msgId)) {
         pendingMessagesRef.current.set(msgId, sentMsg);
@@ -1275,6 +1446,9 @@ export default function App() {
         prev.map((m) => (m.id === msgId ? failedMsg : m))
       );
       const friendly = formatFirestoreWriteError(err);
+      if (!isNonRetryableWriteError(err)) {
+        enqueueOutboxMessage(currentUser.id, failedMsg, friendly);
+      }
       showToast(friendly);
     }
   }
@@ -1292,6 +1466,7 @@ export default function App() {
     try {
       await syncMessageToFirestore(retrying);
       confirmedSentIdsRef.current.add(messageId);
+      removeOutboxMessage(currentUser.id, messageId);
       const sentMsg: ChatMessage = { ...retrying, deliveryPending: false, deliveryFailed: false };
       pendingMessagesRef.current.set(messageId, sentMsg);
       setUserMessages((prev) => prev.map((m) => (m.id === messageId ? sentMsg : m)));
@@ -1300,7 +1475,9 @@ export default function App() {
       const failedMsg: ChatMessage = { ...retrying, deliveryPending: false, deliveryFailed: true };
       pendingMessagesRef.current.set(messageId, failedMsg);
       setUserMessages((prev) => prev.map((m) => (m.id === messageId ? failedMsg : m)));
-      showToast(formatFirestoreWriteError(err));
+      const friendly = formatFirestoreWriteError(err);
+      markOutboxAttemptFailed(currentUser.id, messageId, friendly, isNonRetryableWriteError(err));
+      showToast(friendly);
     } finally {
       retryingMsgIdsRef.current.delete(messageId);
     }
@@ -1314,6 +1491,7 @@ export default function App() {
       mailbox.chats[peerId]?.messages.find((m) => m.id === messageId);
     pendingMessagesRef.current.delete(messageId);
     confirmedSentIdsRef.current.delete(messageId);
+    removeOutboxMessage(currentUser.id, messageId);
     setUserMessages((prev) => prev.filter((m) => m.id !== messageId));
     if (found?.deliveryFailed) {
       return;
@@ -1341,8 +1519,43 @@ export default function App() {
     }
   }
 
-  function handleTyping(_peerId: string, _isTyping: boolean) {
-    // Keep typing lightweight in static hosting mode
+  function handleTyping(peerId: string, isTyping: boolean) {
+    if (!currentUser) return;
+    setRealtimeTyping(currentUser.id, peerId, isTyping);
+  }
+
+  async function handleLoadOlderMessages(peerId: string) {
+    if (!currentUser || !peerId || loadingOlderByPeer[peerId]) return;
+    const existing = mailbox.chats[peerId]?.messages || [];
+    const oldestTs = existing.length > 0 ? existing[0].createdAt : 0;
+    if (!oldestTs) {
+      setHasMoreOlderByPeer((prev) => ({ ...prev, [peerId]: false }));
+      return;
+    }
+    setLoadingOlderByPeer((prev) => ({ ...prev, [peerId]: true }));
+    try {
+      const { messages: older, hasMore } = await loadOlderConversationMessages(
+        currentUser.id,
+        peerId,
+        oldestTs,
+        40
+      );
+      setHasMoreOlderByPeer((prev) => ({ ...prev, [peerId]: hasMore }));
+      if (older.length > 0) {
+        setUserMessages((prev) => {
+          const map = new Map<string, ChatMessage>();
+          prev.forEach((m) => map.set(m.id, m));
+          older.forEach((m) => {
+            if (!map.has(m.id)) map.set(m.id, m);
+          });
+          return Array.from(map.values()).sort((a, b) => a.createdAt - b.createdAt);
+        });
+      }
+    } catch (err) {
+      showToast(formatFirestoreWriteError(err));
+    } finally {
+      setLoadingOlderByPeer((prev) => ({ ...prev, [peerId]: false }));
+    }
   }
 
   async function handleToggleFollow(targetId: string) {
@@ -1490,17 +1703,15 @@ export default function App() {
   }
 
   async function handleMarkStorySeen(storyId: string) {
-    if (!currentUser || storySeenInFlightRef.current.has(storyId)) return;
-    const target = stories.find((s) => s.id === storyId);
-    if (!target || target.seenBy.includes(currentUser.id)) return;
-    storySeenInFlightRef.current.add(storyId);
-    const seenBy = [...target.seenBy, currentUser.id];
-    setStories((prev) => prev.map((s) => (s.id === storyId ? { ...s, seenBy } : s)));
-    try {
-      await markStorySeenInFirestore(storyId, currentUser.id);
-    } finally {
-      storySeenInFlightRef.current.delete(storyId);
-    }
+    if (!currentUser || !storyId) return;
+    const newlyAdded = recordLocalViewedStory(currentUser.id, storyId);
+    if (!newlyAdded) return;
+    setLocalViewedStories((prev) => {
+      if (prev.has(storyId)) return prev;
+      const next = new Set(prev);
+      next.add(storyId);
+      return next;
+    });
   }
 
   async function handleToggleStoryLike(storyId: string) {
@@ -1725,15 +1936,31 @@ export default function App() {
         return;
       }
       recordedPostViewsRef.current.add(viewKey);
-      setPosts((prev) =>
-        prev.map((p) => {
-          if (p.id !== postId) return p;
-          const viewed = p.viewedBy || [];
-          if (viewed.includes(uid)) return p;
-          return { ...p, viewedBy: [...viewed, uid] };
-        })
-      );
-      recordPostViewInFirestore(postId, uid).catch(() => {});
+      // Track ALL post views locally for feed ranking (0 Firestore writes!)
+      if (recordLocalViewedPost(uid, postId)) {
+        setLocalViewedPosts((prev) => {
+          if (prev.has(postId)) return prev;
+          const next = new Set(prev);
+          next.add(postId);
+          return next;
+        });
+      }
+      // Persist to Firestore ONLY when the author is monetized so creator payouts stay exact
+      if (
+        existing &&
+        existing.userId !== uid &&
+        usersRef.current[existing.userId]?.monetized === true
+      ) {
+        setPosts((prev) =>
+          prev.map((p) => {
+            if (p.id !== postId) return p;
+            const viewed = p.viewedBy || [];
+            if (viewed.includes(uid)) return p;
+            return { ...p, viewedBy: [...viewed, uid] };
+          })
+        );
+        recordPostViewInFirestore(postId, uid).catch(() => {});
+      }
     },
     []
   );
@@ -1877,17 +2104,20 @@ export default function App() {
   }
 
   async function handleDeletePost(postId: string) {
-    if (!currentUser) return;
-    const target = posts.find((p) => p.id === postId);
+    if (!currentUser || deletingPostIdsRef.current.has(postId)) return;
+    const target = postsRef.current.find((p) => p.id === postId);
     if (!target || (target.userId !== currentUser.id && !currentUser.isAdmin)) return;
-    setPosts((prev) => prev.filter((p) => p.id !== postId));
+    deletingPostIdsRef.current.add(postId);
     const paths = target.media.map((m) => m.storagePath || '').filter(Boolean);
     try {
       await deletePostFromFirestore(postId, paths);
-      showToast('Post deleted online.');
+      setPosts((prev) => prev.filter((p) => p.id !== postId));
+      setViewerPostId((prev) => (prev === postId ? null : prev));
+      showToast('Post deleted for everyone.');
     } catch (err) {
-      setPosts((prev) => [target, ...prev].sort((a, b) => b.createdAt - a.createdAt));
       showToast(formatFirestoreWriteError(err));
+    } finally {
+      deletingPostIdsRef.current.delete(postId);
     }
   }
 
@@ -2056,45 +2286,44 @@ export default function App() {
   }
 
   async function handleDecideVerification(userId: string, status: 'approved' | 'rejected') {
-    if (!currentUser?.isAdmin) return;
-    const prevUser = cloudUsers[userId];
-    const prevReqs = verificationRequests;
-    const nextVerified = status === 'approved';
-    if (prevUser) {
-      setCloudUsers((prev) => ({ ...prev, [userId]: { ...prevUser, verified: nextVerified } }));
-    }
-    setVerificationRequests((prev) =>
-      prev.map((r) => (r.userId === userId ? { ...r, status } : r))
-    );
+    if (!currentUser?.isAdmin || verifyingUserIdsRef.current.has(userId)) return;
+    verifyingUserIdsRef.current.add(userId);
     try {
-      await decideVerificationInFirestore(userId, status);
-      showToast(status === 'approved' ? 'User verified!' : 'Verification request declined.');
+      const persisted = await decideVerificationInFirestore(userId, status);
+      setCloudUsers((prev) => {
+        const existing = prev[userId];
+        if (!existing) return prev;
+        return { ...prev, [userId]: { ...existing, verified: persisted } };
+      });
+      setVerificationRequests((prev) =>
+        prev.map((r) => (r.userId === userId ? { ...r, status } : r))
+      );
+      showToast(status === 'approved' ? 'User verified for everyone!' : 'Verification request declined.');
     } catch (err) {
-      if (prevUser) {
-        setCloudUsers((prev) => ({ ...prev, [userId]: prevUser }));
-      }
-      setVerificationRequests(prevReqs);
       showToast(formatFirestoreWriteError(err));
+    } finally {
+      verifyingUserIdsRef.current.delete(userId);
     }
   }
 
   async function handleToggleUserVerified(userId: string) {
-    if (!currentUser?.isAdmin) return;
+    if (!currentUser?.isAdmin || verifyingUserIdsRef.current.has(userId)) return;
     const target = users[userId];
     if (!target) return;
-    const prevUser = cloudUsers[userId];
+    verifyingUserIdsRef.current.add(userId);
     const nextVerified = !target.verified;
-    if (prevUser) {
-      setCloudUsers((prev) => ({ ...prev, [userId]: { ...prevUser, verified: nextVerified } }));
-    }
     try {
-      await setVerifiedInFirestore(userId, nextVerified);
-      showToast(nextVerified ? 'Verified badge granted.' : 'Verified badge removed.');
+      const persisted = await setVerifiedInFirestore(userId, nextVerified);
+      setCloudUsers((prev) => {
+        const existing = prev[userId];
+        if (!existing) return prev;
+        return { ...prev, [userId]: { ...existing, verified: persisted } };
+      });
+      showToast(persisted ? 'Verified badge granted for everyone!' : 'Verified badge removed.');
     } catch (err) {
-      if (prevUser) {
-        setCloudUsers((prev) => ({ ...prev, [userId]: prevUser }));
-      }
       showToast(formatFirestoreWriteError(err));
+    } finally {
+      verifyingUserIdsRef.current.delete(userId);
     }
   }
 
@@ -2709,7 +2938,7 @@ export default function App() {
             currentUserId={currentUser.id}
             isAdmin={Boolean(currentUser.isAdmin)}
             users={users}
-            posts={posts}
+            posts={postsForFeed}
             stories={visibleStories}
             notes={notes}
             announcements={announcements}
@@ -2765,6 +2994,9 @@ export default function App() {
             onOpenProfile={handleOpenProfile}
             onOpenLightbox={setLightboxSrc}
             onToast={showToast}
+            hasMoreOlder={Boolean(activePeerId && hasMoreOlderByPeer[activePeerId])}
+            loadingOlder={Boolean(activePeerId && loadingOlderByPeer[activePeerId])}
+            onLoadOlder={activePeerId ? () => handleLoadOlderMessages(activePeerId) : undefined}
           />
         )}
 

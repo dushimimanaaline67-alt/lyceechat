@@ -5,6 +5,7 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
   getDocsFromServer,
   limit,
@@ -299,9 +300,9 @@ export async function prepareMediaForCloud(
 export async function deleteStoragePath(path?: string | null): Promise<void> {
   if (!path || !canWriteFirestore()) return;
   try {
-    await deleteObject(storageRef(storage, path));
+    await withTimeout(deleteObject(storageRef(storage, path)), 5_000);
   } catch {
-    // Ignore missing object or Storage permission errors
+    // Ignore missing object, timeout, or Storage permission errors
   }
 }
 
@@ -774,8 +775,8 @@ export function subscribeUserMessages(
     onChange(list);
   };
 
-  const sentQ = query(collection(db, 'messages'), where('senderId', '==', uid), limit(500));
-  const recvQ = query(collection(db, 'messages'), where('receiverId', '==', uid), limit(500));
+  const sentQ = query(collection(db, 'messages'), where('senderId', '==', uid), limit(200));
+  const recvQ = query(collection(db, 'messages'), where('receiverId', '==', uid), limit(200));
 
   const applyDocs = (
     target: Map<string, ChatMessage>,
@@ -867,12 +868,14 @@ export function subscribeDirectConversation(
   const outQ = query(
     collection(db, 'messages'),
     where('senderId', '==', myUid),
-    where('receiverId', '==', peerUid)
+    where('receiverId', '==', peerUid),
+    limit(120)
   );
   const inQ = query(
     collection(db, 'messages'),
     where('senderId', '==', peerUid),
-    where('receiverId', '==', myUid)
+    where('receiverId', '==', myUid),
+    limit(120)
   );
 
   const applyDocs = (
@@ -904,9 +907,6 @@ export function subscribeDirectConversation(
   };
 
   syncFromServer();
-  const pollTimer = window.setInterval(() => {
-    if (!document.hidden) syncFromServer();
-  }, 5000);
 
   const onOnline = () => syncFromServer();
   const onVisibility = () => {
@@ -927,12 +927,260 @@ export function subscribeDirectConversation(
   );
 
   return () => {
-    window.clearInterval(pollTimer);
     window.removeEventListener('online', onOnline);
     document.removeEventListener('visibilitychange', onVisibility);
     unsubOut();
     unsubIn();
   };
+}
+
+/**
+ * Cursor-based pagination for loading older messages in a direct conversation.
+ * Falls back gracefully if a composite index is not yet deployed.
+ */
+export async function loadOlderConversationMessages(
+  myUid: string,
+  peerUid: string,
+  beforeCreatedAtMs: number,
+  pageSize = 40
+): Promise<{ messages: ChatMessage[]; hasMore: boolean }> {
+  if (!myUid || !peerUid || !Number.isFinite(beforeCreatedAtMs) || beforeCreatedAtMs <= 0) {
+    return { messages: [], hasMore: false };
+  }
+  const safeLimit = Math.max(10, Math.min(100, Math.round(pageSize)));
+  try {
+    const outQ = query(
+      collection(db, 'messages'),
+      where('senderId', '==', myUid),
+      where('receiverId', '==', peerUid),
+      orderBy('createdAtMs', 'desc'),
+      where('createdAtMs', '<', Math.round(beforeCreatedAtMs)),
+      limit(safeLimit)
+    );
+    const inQ = query(
+      collection(db, 'messages'),
+      where('senderId', '==', peerUid),
+      where('receiverId', '==', myUid),
+      orderBy('createdAtMs', 'desc'),
+      where('createdAtMs', '<', Math.round(beforeCreatedAtMs)),
+      limit(safeLimit)
+    );
+    const [outSnap, inSnap] = await Promise.all([getDocs(outQ), getDocs(inQ)]);
+    const merged = new Map<string, ChatMessage>();
+    outSnap.docs.forEach((d) => merged.set(d.id, mapMessageDoc(d.id, d.data(), false)));
+    inSnap.docs.forEach((d) => merged.set(d.id, mapMessageDoc(d.id, d.data(), false)));
+    const messages = Array.from(merged.values()).sort((a, b) => a.createdAt - b.createdAt);
+    return {
+      messages,
+      hasMore: outSnap.size >= safeLimit || inSnap.size >= safeLimit,
+    };
+  } catch (err) {
+    // Graceful fallback when composite index on (senderId, receiverId, createdAtMs) isn't built yet
+    const code = String((err as { code?: string })?.code || '');
+    if (code === 'failed-precondition') {
+      const [outSnap, inSnap] = await Promise.all([
+        getDocs(
+          query(
+            collection(db, 'messages'),
+            where('senderId', '==', myUid),
+            where('receiverId', '==', peerUid),
+            limit(300)
+          )
+        ),
+        getDocs(
+          query(
+            collection(db, 'messages'),
+            where('senderId', '==', peerUid),
+            where('receiverId', '==', myUid),
+            limit(300)
+          )
+        ),
+      ]);
+      const older: ChatMessage[] = [];
+      [...outSnap.docs, ...inSnap.docs].forEach((d) => {
+        const mapped = mapMessageDoc(d.id, d.data(), false);
+        if (mapped.createdAt < beforeCreatedAtMs) older.push(mapped);
+      });
+      older.sort((a, b) => b.createdAt - a.createdAt);
+      const page = older.slice(0, safeLimit).sort((a, b) => a.createdAt - b.createdAt);
+      return {
+        messages: page,
+        hasMore: older.length > safeLimit,
+      };
+    }
+    throw err;
+  }
+}
+
+// ---------- Conversation-Level Delivery & Read Cursors ----------
+
+export interface ConversationCursorDoc {
+  id: string;
+  participants: string[];
+  deliveredAtMs: Record<string, number>;
+  seenAtMs: Record<string, number>;
+}
+
+const lastCommittedCursor = new Map<string, { deliveredAtMs: number; seenAtMs: number }>();
+const knownCursorDocIds = new Set<string>();
+const inflightCursorWrites = new Map<string, Promise<void>>();
+
+export function getPairId(uidA: string, uidB: string): string {
+  return [uidA, uidB].sort().join('__');
+}
+
+export function subscribeConversationCursors(
+  uid: string,
+  onChange: (cursors: Record<string, ConversationCursorDoc>) => void,
+  onError?: (msg: string) => void
+): Unsubscribe {
+  const q = query(
+    collection(db, 'conversationCursors'),
+    where('participants', 'array-contains', uid),
+    limit(200)
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const next: Record<string, ConversationCursorDoc> = {};
+      snap.docs.forEach((d) => {
+        const data = d.data() as Record<string, unknown>;
+        const id = String(data.id || d.id);
+        knownCursorDocIds.add(id);
+        const rawDel =
+          data.deliveredAtMs && typeof data.deliveredAtMs === 'object'
+            ? (data.deliveredAtMs as Record<string, unknown>)
+            : {};
+        const rawSeen =
+          data.seenAtMs && typeof data.seenAtMs === 'object'
+            ? (data.seenAtMs as Record<string, unknown>)
+            : {};
+        const deliveredAtMs: Record<string, number> = {};
+        const seenAtMs: Record<string, number> = {};
+        Object.entries(rawDel).forEach(([k, v]) => {
+          deliveredAtMs[k] = toIntMs(v);
+        });
+        Object.entries(rawSeen).forEach(([k, v]) => {
+          seenAtMs[k] = toIntMs(v);
+        });
+        next[id] = {
+          id,
+          participants: Array.isArray(data.participants) ? data.participants.map(String) : [],
+          deliveredAtMs,
+          seenAtMs,
+        };
+        const myDel = deliveredAtMs[uid] || 0;
+        const mySeen = seenAtMs[uid] || 0;
+        const prev = lastCommittedCursor.get(id) || { deliveredAtMs: 0, seenAtMs: 0 };
+        if (myDel > prev.deliveredAtMs || mySeen > prev.seenAtMs) {
+          lastCommittedCursor.set(id, {
+            deliveredAtMs: Math.max(prev.deliveredAtMs, myDel),
+            seenAtMs: Math.max(prev.seenAtMs, mySeen),
+          });
+        }
+      });
+      onChange(next);
+    },
+    (err) => onError?.(formatFirestoreWriteError(err))
+  );
+}
+
+/**
+ * Advances the caller's monotonic delivery/read cursor for a conversation in a
+ * SINGLE Firestore document write — messages themselves remain write-once immutable.
+ */
+export async function updateConversationCursor(
+  myUid: string,
+  peerUid: string,
+  patch: { deliveredAtMs?: number; seenAtMs?: number }
+): Promise<boolean> {
+  if (!canWriteFirestore() || auth.currentUser?.uid !== myUid) return false;
+  if (!peerUid || peerUid === myUid) return false;
+  const pairId = getPairId(myUid, peerUid);
+  const participants = [myUid, peerUid].sort();
+
+  const prev = lastCommittedCursor.get(pairId) || { deliveredAtMs: 0, seenAtMs: 0 };
+  const nextSeen = Math.max(prev.seenAtMs, Math.round(patch.seenAtMs || 0));
+  const nextDelivered = Math.max(prev.deliveredAtMs, nextSeen, Math.round(patch.deliveredAtMs || 0));
+
+  if (nextSeen <= prev.seenAtMs && nextDelivered <= prev.deliveredAtMs) {
+    return false;
+  }
+
+  // Wait for any overlapping cursor write for this exact conversation, then re-check
+  const pending = inflightCursorWrites.get(pairId);
+  if (pending) {
+    await pending.catch(() => {});
+  }
+
+  const latest = lastCommittedCursor.get(pairId) || { deliveredAtMs: 0, seenAtMs: 0 };
+  const finalSeen = Math.max(latest.seenAtMs, nextSeen);
+  const finalDelivered = Math.max(latest.deliveredAtMs, nextDelivered, finalSeen);
+  if (finalSeen <= latest.seenAtMs && finalDelivered <= latest.deliveredAtMs) {
+    return false;
+  }
+
+  const cursorRef = doc(db, 'conversationCursors', pairId);
+  let wrote = false;
+  const run = (async () => {
+    try {
+      if (knownCursorDocIds.has(pairId)) {
+        const updatePayload: Record<string, unknown> = {
+          updatedAt: serverTimestamp(),
+        };
+        if (finalDelivered > latest.deliveredAtMs) {
+          updatePayload[`deliveredAtMs.${myUid}`] = finalDelivered;
+        }
+        if (finalSeen > latest.seenAtMs) {
+          updatePayload[`seenAtMs.${myUid}`] = finalSeen;
+        }
+        await updateDoc(cursorRef, updatePayload);
+      } else {
+        await setDoc(
+          cursorRef,
+          {
+            id: pairId,
+            participants,
+            deliveredAtMs: { [myUid]: finalDelivered },
+            seenAtMs: { [myUid]: finalSeen },
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
+        knownCursorDocIds.add(pairId);
+      }
+      lastCommittedCursor.set(pairId, { deliveredAtMs: finalDelivered, seenAtMs: finalSeen });
+      wrote = true;
+    } catch (err) {
+      const code = String((err as { code?: string })?.code || '');
+      if (code === 'not-found') {
+        knownCursorDocIds.delete(pairId);
+        await setDoc(
+          cursorRef,
+          {
+            id: pairId,
+            participants,
+            deliveredAtMs: { [myUid]: finalDelivered },
+            seenAtMs: { [myUid]: finalSeen },
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
+        knownCursorDocIds.add(pairId);
+        lastCommittedCursor.set(pairId, { deliveredAtMs: finalDelivered, seenAtMs: finalSeen });
+        wrote = true;
+      } else if (isNonRetryableWriteError(err)) {
+        // Never retry quota-exceeded or invalid-argument errors indefinitely
+        lastCommittedCursor.set(pairId, { deliveredAtMs: finalDelivered, seenAtMs: finalSeen });
+      }
+    }
+  })().finally(() => {
+    inflightCursorWrites.delete(pairId);
+  });
+
+  inflightCursorWrites.set(pairId, run);
+  await run;
+  return wrote;
 }
 
 export function subscribeAllMessagesForAdmin(
@@ -974,10 +1222,13 @@ export function clearWriteOptimizationCaches(): void {
   recordedPostViews.clear();
   recordedStoryViews.clear();
   lastReceiptBatchCheck.clear();
+  lastCommittedCursor.clear();
+  knownCursorDocIds.clear();
+  inflightCursorWrites.clear();
   clearUserMetaSyncCache();
 }
 
-function isNonRetryableWriteError(err: unknown): boolean {
+export function isNonRetryableWriteError(err: unknown): boolean {
   const code = String((err as { code?: string })?.code || '').toLowerCase();
   const message = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
   if (
@@ -1072,14 +1323,10 @@ export async function ensurePublicProfileExists(user: UserProfile): Promise<void
     }
 
     const data = snap.data();
-    const now = Math.round(Date.now());
-    const lastServerActive = toIntMs(data.lastActiveMs || 0);
-    const lastClientWrite = lastPresenceWriteMs.get(user.id) || 0;
-    const shouldTouchPresence = now - Math.max(lastServerActive, lastClientWrite) >= PRESENCE_MIN_INTERVAL_MS;
-
     const patch: Record<string, unknown> = {};
     let hasChanges = false;
 
+    // Presence is now handled exclusively via Firebase RTDB (zero Firestore presence writes)
     if (admin) {
       if (data.verified !== true) {
         patch.verified = true;
@@ -1095,13 +1342,6 @@ export async function ensurePublicProfileExists(user: UserProfile): Promise<void
       }
     }
 
-    if (shouldTouchPresence) {
-      patch.lastActiveMs = now;
-      hasChanges = true;
-    } else if (lastServerActive > lastClientWrite) {
-      lastPresenceWriteMs.set(user.id, lastServerActive);
-    }
-
     if (!hasChanges) {
       return;
     }
@@ -1111,9 +1351,6 @@ export async function ensurePublicProfileExists(user: UserProfile): Promise<void
       if (isNonRetryableWriteError(err)) return;
       throw err;
     });
-    if (shouldTouchPresence) {
-      lastPresenceWriteMs.set(user.id, now);
-    }
   })().finally(() => {
     inflightEnsureProfile.delete(user.id);
   });
@@ -1479,13 +1716,31 @@ export async function deletePostFromFirestore(
   postId: string,
   storagePaths?: string[]
 ): Promise<void> {
-  if (!canWriteFirestore()) {
-    throw new Error('Please verify your email to delete posts.');
+  const user = auth.currentUser;
+  if (!user) {
+    throw new Error('Please sign in to delete posts.');
   }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error('No internet connection. Connect and try deleting again.');
+  }
+  if (isAdminEmail(user.email)) {
+    await ensureAdminTokenReady();
+  }
+  const postRef = doc(db, 'posts', postId);
+  await writeWithBackoff(() => deleteDoc(postRef), {
+    maxRetries: 2,
+    baseDelayMs: 450,
+    timeoutMs: 12_000,
+  });
+  // Confirm deletion on the server so UI never claims success when the post still exists
+  const checkSnap = await getDocFromServer(postRef).catch(() => null);
+  if (checkSnap && checkSnap.exists()) {
+    throw new Error('Post could not be deleted from Firebase. Please retry.');
+  }
+  // Best-effort Storage cleanup AFTER Firestore deletion so disabled/slow Storage never blocks deleteDoc
   if (storagePaths?.length) {
-    await Promise.all(storagePaths.filter(Boolean).map((p) => deleteStoragePath(p)));
+    Promise.all(storagePaths.filter(Boolean).map((p) => deleteStoragePath(p))).catch(() => {});
   }
-  await deleteDoc(doc(db, 'posts', postId));
 }
 
 // ---------- Story Writes ----------
@@ -1839,86 +2094,122 @@ async function ensureAdminTokenReady(): Promise<void> {
   if (!user || !isAdminEmail(user.email)) {
     throw new Error('Admin sign-in is required.');
   }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error('No internet connection. Connect and try again.');
+  }
   if (!user.emailVerified) {
-    await user.reload().catch(() => {});
+    await withTimeout(user.reload(), 8_000).catch(() => {});
     if (!auth.currentUser?.emailVerified) {
       throw new Error('Please verify your admin email first, then tap "I Verified".');
     }
   }
-  await user.getIdToken(true).catch(() => {});
+  await withTimeout(user.getIdToken(true), 8_000);
 }
 
 export async function decideVerificationInFirestore(
   userId: string,
   status: 'approved' | 'rejected'
-): Promise<void> {
+): Promise<boolean> {
   await ensureAdminTokenReady();
-  const reqRef = doc(db, 'verificationRequests', userId);
-  const reqSnap = await getDoc(reqRef);
-  const profRef = doc(db, 'publicProfiles', userId);
-  const profSnap = await getDoc(profRef);
   const targetVerified = status === 'approved';
+  const profRef = doc(db, 'publicProfiles', userId);
+  const profSnap = await withTimeout(getDocFromServer(profRef), 10_000);
+
   if (!profSnap.exists()) {
     if (targetVerified) {
       throw new Error('This user profile is not synced in Firestore yet. Ask them to sign in once and retry.');
     }
+    const reqRef = doc(db, 'verificationRequests', userId);
+    const reqSnap = await getDocFromServer(reqRef).catch(() => null);
+    if (reqSnap && reqSnap.exists() && reqSnap.data().status !== status) {
+      await writeWithBackoff(() => updateDoc(reqRef, { status, updatedAt: serverTimestamp() }), {
+        maxRetries: 2,
+        timeoutMs: 10_000,
+      });
+    }
+    return false;
+  }
+
+  // Update publicProfiles independently so a stale/malformed verificationRequests doc can never roll it back
+  if (profSnap.data().verified !== targetVerified) {
+    await writeWithBackoff(
+      () =>
+        updateDoc(profRef, {
+          verified: targetVerified,
+          updatedAt: serverTimestamp(),
+        }),
+      { maxRetries: 2, baseDelayMs: 450, timeoutMs: 12_000 }
+    );
+  }
+
+  // Confirm persisted state directly from Firestore server
+  const verifySnap = await withTimeout(getDocFromServer(profRef), 10_000);
+  const persisted = Boolean(verifySnap.exists() && verifySnap.data().verified);
+  if (persisted !== targetVerified) {
+    throw new Error('Verification update was not saved on the server. Please retry.');
+  }
+
+  // Best-effort sync of the matching request document
+  try {
+    const reqRef = doc(db, 'verificationRequests', userId);
+    const reqSnap = await getDocFromServer(reqRef);
     if (reqSnap.exists() && reqSnap.data().status !== status) {
       await updateDoc(reqRef, { status, updatedAt: serverTimestamp() });
     }
-    return;
+  } catch (err) {
+    console.warn('Could not sync verificationRequests status:', err);
   }
-  const batch = writeBatch(db);
-  let hasWrites = false;
-  if (reqSnap.exists() && reqSnap.data().status !== status) {
-    batch.update(reqRef, { status, updatedAt: serverTimestamp() });
-    hasWrites = true;
-  }
-  if (profSnap.data().verified !== targetVerified) {
-    batch.update(profRef, {
-      verified: targetVerified,
-      updatedAt: serverTimestamp(),
-    });
-    hasWrites = true;
-  }
-  if (hasWrites) {
-    await batch.commit();
-  }
+
+  return persisted;
 }
 
 export async function setVerifiedInFirestore(
   userId: string,
   verified: boolean
-): Promise<void> {
+): Promise<boolean> {
   await ensureAdminTokenReady();
   const profRef = doc(db, 'publicProfiles', userId);
-  const profSnap = await getDoc(profRef);
+  const profSnap = await withTimeout(getDocFromServer(profRef), 10_000);
   if (!profSnap.exists()) {
     throw new Error('This user profile is not synced in Firestore yet. Ask them to sign in once and retry.');
   }
   const targetVerified = Boolean(verified);
   const targetReqStatus = targetVerified ? 'approved' : 'rejected';
-  const reqRef = doc(db, 'verificationRequests', userId);
-  const reqSnap = await getDoc(reqRef).catch(() => null);
 
-  const batch = writeBatch(db);
-  let hasWrites = false;
+  // Update publicProfiles independently so a stale/malformed verificationRequests doc can never roll it back
   if (profSnap.data().verified !== targetVerified) {
-    batch.update(profRef, {
-      verified: targetVerified,
-      updatedAt: serverTimestamp(),
-    });
-    hasWrites = true;
+    await writeWithBackoff(
+      () =>
+        updateDoc(profRef, {
+          verified: targetVerified,
+          updatedAt: serverTimestamp(),
+        }),
+      { maxRetries: 2, baseDelayMs: 450, timeoutMs: 12_000 }
+    );
   }
-  if (reqSnap && reqSnap.exists() && reqSnap.data().status !== targetReqStatus) {
-    batch.update(reqRef, {
-      status: targetReqStatus,
-      updatedAt: serverTimestamp(),
-    });
-    hasWrites = true;
+
+  // Confirm persisted state directly from Firestore server
+  const verifySnap = await withTimeout(getDocFromServer(profRef), 10_000);
+  const persisted = Boolean(verifySnap.exists() && verifySnap.data().verified);
+  if (persisted !== targetVerified) {
+    throw new Error('Verification update was not saved on the server. Please retry.');
   }
-  if (hasWrites) {
-    await batch.commit();
+
+  // Best-effort sync of any existing verification request doc
+  try {
+    const reqRef = doc(db, 'verificationRequests', userId);
+    const reqSnap = await getDocFromServer(reqRef);
+    if (reqSnap.exists() && reqSnap.data().status !== targetReqStatus) {
+      await updateDoc(reqRef, {
+        status: targetReqStatus,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    console.warn('Could not sync verificationRequests status:', err);
   }
+
+  return persisted;
 }
 
 // ---------- Admin Cascading Account Deletion ----------

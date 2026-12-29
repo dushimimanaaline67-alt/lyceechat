@@ -32,7 +32,9 @@ service cloud.firestore {
 
     function isAdmin() {
       return isVerified()
-        && request.auth.token.email == 'kwitondaapacifique@gmail.com';
+        && 'email' in request.auth.token
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() == 'kwitondaapacifique@gmail.com';
     }
 
     function isValidStringList(arr, maxLen) {
@@ -578,6 +580,74 @@ service cloud.firestore {
       allow delete: if isSignedIn()
         && isValidId(followId)
         && (existing().followerId == request.auth.uid || isAdmin());
+    }
+
+    // 13. Conversation-level delivery & read cursors (keeps message docs write-once immutable)
+    match /conversationCursors/{pairId} {
+      function isValidPairId(id) {
+        return id is string
+          && id.size() >= 3
+          && id.size() <= 258
+          && id.matches('^[a-zA-Z0-9_\\-]+__[a-zA-Z0-9_\\-]+$');
+      }
+
+      function isCursorPairValid(data, id) {
+        return data.id is string
+          && data.id == id
+          && data.participants is list
+          && data.participants.size() == 2
+          && data.participants[0] is string
+          && data.participants[1] is string
+          && isValidId(data.participants[0])
+          && isValidId(data.participants[1])
+          && data.participants[0] < data.participants[1]
+          && id == data.participants[0] + '__' + data.participants[1]
+          && data.deliveredAtMs is map
+          && data.seenAtMs is map
+          && data.updatedAt is timestamp;
+      }
+
+      allow get: if isSignedIn()
+        && isValidPairId(pairId)
+        && (pairId.matches('^' + request.auth.uid + '__[a-zA-Z0-9_\\-]+$')
+            || pairId.matches('^[a-zA-Z0-9_\\-]+__' + request.auth.uid + '$')
+            || isAdmin());
+
+      allow list: if isSignedIn()
+        && request.auth.uid in resource.data.participants;
+
+      allow create: if isSignedIn()
+        && isValidPairId(pairId)
+        && incoming().keys().hasAll(['id', 'participants', 'deliveredAtMs', 'seenAtMs', 'updatedAt'])
+        && incoming().keys().hasOnly(['id', 'participants', 'deliveredAtMs', 'seenAtMs', 'updatedAt'])
+        && isCursorPairValid(incoming(), pairId)
+        && request.auth.uid in incoming().participants
+        && incoming().deliveredAtMs.keys().hasOnly([request.auth.uid])
+        && incoming().seenAtMs.keys().hasOnly([request.auth.uid])
+        && (!(request.auth.uid in incoming().deliveredAtMs) || (incoming().deliveredAtMs[request.auth.uid] is int && incoming().deliveredAtMs[request.auth.uid] >= 0))
+        && (!(request.auth.uid in incoming().seenAtMs) || (incoming().seenAtMs[request.auth.uid] is int && incoming().seenAtMs[request.auth.uid] >= 0))
+        && incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn()
+        && isValidPairId(pairId)
+        && request.auth.uid in existing().participants
+        && isCursorPairValid(incoming(), pairId)
+        && incoming().id == existing().id
+        && incoming().participants == existing().participants
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['deliveredAtMs', 'seenAtMs', 'updatedAt'])
+        && incoming().deliveredAtMs.diff(existing().deliveredAtMs).affectedKeys().hasOnly([request.auth.uid])
+        && incoming().seenAtMs.diff(existing().seenAtMs).affectedKeys().hasOnly([request.auth.uid])
+        && (!(request.auth.uid in incoming().deliveredAtMs)
+            || (incoming().deliveredAtMs[request.auth.uid] is int
+                && (!(request.auth.uid in existing().deliveredAtMs)
+                    || incoming().deliveredAtMs[request.auth.uid] >= existing().deliveredAtMs[request.auth.uid])))
+        && (!(request.auth.uid in incoming().seenAtMs)
+            || (incoming().seenAtMs[request.auth.uid] is int
+                && (!(request.auth.uid in existing().seenAtMs)
+                    || incoming().seenAtMs[request.auth.uid] >= existing().seenAtMs[request.auth.uid])));
+
+      allow delete: if isAdmin() && isValidPairId(pairId);
     }
   }
 }

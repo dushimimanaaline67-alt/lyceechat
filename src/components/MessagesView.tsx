@@ -21,6 +21,7 @@ import {
 import { UserAvatar, VerifiedBadge } from './BrandMark';
 import { getStickerById, StickerGraphic, StickerPicker, type StickerDef } from './StickerPicker';
 import { compressImage, formatLastSeen, QUICK_EMOJIS } from '../utils/media';
+import { loadDraft, saveDraft } from '../lib/offlineChatCache';
 import type { ChatMessage, Mailbox, UserProfile } from '../types';
 
 function MessageStatusTick({
@@ -103,6 +104,9 @@ export function MessagesView({
   onOpenProfile,
   onOpenLightbox,
   onToast,
+  hasMoreOlder = false,
+  loadingOlder = false,
+  onLoadOlder,
 }: {
   currentUserId: string;
   users: Record<string, UserProfile>;
@@ -125,6 +129,9 @@ export function MessagesView({
   onOpenProfile: (userId: string) => void;
   onOpenLightbox: (src: string) => void;
   onToast: (msg: string) => void;
+  hasMoreOlder?: boolean;
+  loadingOlder?: boolean;
+  onLoadOlder?: () => void;
 }) {
   const [search, setSearch] = useState('');
   const [draft, setDraft] = useState('');
@@ -235,13 +242,7 @@ export function MessagesView({
       setDraft('');
       return;
     }
-    try {
-      const raw = localStorage.getItem('ikirezi_msg_drafts_v1');
-      const map = raw ? (JSON.parse(raw) as Record<string, string>) : {};
-      setDraft(map[`${currentUserId}__${activePeerId}`] || '');
-    } catch {
-      setDraft('');
-    }
+    setDraft(loadDraft(currentUserId, activePeerId));
   }, [activePeerId, currentUserId]);
 
   const otherUsers = useMemo(() => {
@@ -292,16 +293,7 @@ export function MessagesView({
   }, []);
 
   function persistDraft(peerId: string, val: string) {
-    try {
-      const raw = localStorage.getItem('ikirezi_msg_drafts_v1');
-      const map = raw ? (JSON.parse(raw) as Record<string, string>) : {};
-      const key = `${currentUserId}__${peerId}`;
-      if (val) map[key] = val;
-      else delete map[key];
-      localStorage.setItem('ikirezi_msg_drafts_v1', JSON.stringify(map));
-    } catch {
-      // Ignore storage errors
-    }
+    saveDraft(currentUserId, peerId, val);
   }
 
   function handleDraftChange(val: string) {
@@ -586,6 +578,18 @@ export function MessagesView({
 
             {/* Messages area */}
             <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5 space-y-3">
+              {hasMoreOlder && onLoadOlder && activeMessages.length > 0 && (
+                <div className="flex justify-center pb-1">
+                  <button
+                    type="button"
+                    onClick={onLoadOlder}
+                    disabled={loadingOlder}
+                    className="px-3.5 py-1.5 rounded-full text-xs font-medium bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 transition-colors disabled:opacity-60"
+                  >
+                    {loadingOlder ? 'Loading...' : 'Load earlier messages'}
+                  </button>
+                </div>
+              )}
               {activeMessages.length === 0 ? (
                 <div className="h-full flex flex-col items-center justify-center text-center py-12">
                   <UserAvatar src={activePeer.avatar} name={activePeer.name} size="lg" />

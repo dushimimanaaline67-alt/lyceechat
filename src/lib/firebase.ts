@@ -33,7 +33,7 @@ import {
 import { getStorage } from 'firebase/storage';
 import firebaseConfig from '../../firebase-applet-config.json';
 
-const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
+export const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
 
 export const ADMIN_EMAIL = 'kwitondaapacifique@gmail.com';
 export function isAdminEmail(email?: string | null): boolean {

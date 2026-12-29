@@ -1,0 +1,37 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "presence": {
+      ".read": "auth != null",
+      "$uid": {
+        ".write": "auth != null && auth.uid === $uid",
+        ".validate": "newData.hasChildren(['online', 'lastChanged']) && newData.child('online').isBoolean() && newData.child('lastChanged').isNumber()",
+        "$other": {
+          ".validate": false
+        }
+      }
+    },
+    "connections": {
+      "$uid": {
+        ".read": "auth != null && auth.uid === $uid",
+        "$connId": {
+          ".write": "auth != null && auth.uid === $uid && $connId.length <= 64",
+          ".validate": "newData.isBoolean()"
+        }
+      }
+    },
+    "typing": {
+      "$pairId": {
+        ".read": "auth != null && ($pairId.beginsWith(auth.uid + '__') || $pairId.endsWith('__' + auth.uid))",
+        "$uid": {
+          ".write": "auth != null && auth.uid === $uid && ($pairId.beginsWith(auth.uid + '__') || $pairId.endsWith('__' + auth.uid))",
+          ".validate": "!newData.exists() || (newData.hasChildren(['typing', 'updatedAt']) && newData.child('typing').isBoolean() && newData.child('updatedAt').isNumber())",
+          "$other": {
+            ".validate": false
+          }
+        }
+      }
+    }
+  }
+}
