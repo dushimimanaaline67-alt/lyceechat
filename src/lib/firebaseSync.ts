@@ -186,25 +186,35 @@ async function shrinkImageDataUrl(dataUrl: string, maxChars: number): Promise<st
   return new Promise((resolve) => {
     const img = new Image();
     img.onload = () => {
+      if (!img.width || !img.height) {
+        resolve(null);
+        return;
+      }
       const steps: [number, number][] = [
         [720, 0.7],
         [560, 0.62],
         [440, 0.55],
         [340, 0.48],
         [240, 0.42],
+        [200, 0.36],
+        [160, 0.32],
       ];
       for (const [maxW, q] of steps) {
-        const canvas = document.createElement('canvas');
-        const scale = Math.min(1, maxW / img.width);
-        canvas.width = Math.max(1, Math.round(img.width * scale));
-        canvas.height = Math.max(1, Math.round(img.height * scale));
-        const ctx = canvas.getContext('2d');
-        if (!ctx) continue;
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        const next = canvas.toDataURL('image/jpeg', q);
-        if (next.length <= maxChars) {
-          resolve(next);
-          return;
+        try {
+          const canvas = document.createElement('canvas');
+          const scale = Math.min(1, maxW / img.width);
+          canvas.width = Math.max(1, Math.round(img.width * scale));
+          canvas.height = Math.max(1, Math.round(img.height * scale));
+          const ctx = canvas.getContext('2d');
+          if (!ctx) continue;
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          const next = canvas.toDataURL('image/jpeg', q);
+          if (next.length <= maxChars) {
+            resolve(next);
+            return;
+          }
+        } catch {
+          // Continue trying smaller resolution
         }
       }
       resolve(null);
@@ -228,17 +238,43 @@ async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   }
 }
 
+let storageUnavailableUntilMs = 0;
+
+export function isStorageUnavailable(): boolean {
+  return Date.now() < storageUnavailableUntilMs;
+}
+
+function isStorageFatalError(err: unknown): boolean {
+  const code = String((err as { code?: string })?.code || '').toLowerCase();
+  const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+  return (
+    code === 'storage/unauthorized' ||
+    code === 'storage/unauthenticated' ||
+    code === 'storage/bucket-not-found' ||
+    code === 'storage/project-not-found' ||
+    code === 'storage/quota-exceeded' ||
+    code === 'storage/retry-limit-exceeded' ||
+    code === 'storage/unknown' ||
+    code === 'storage/canceled' ||
+    msg.includes('storage upload timeout')
+  );
+}
+
 export async function uploadDataUrlToStorage(
   path: string,
   dataUrl: string
 ): Promise<{ url: string; storagePath: string } | null> {
   if (!canWriteFirestore() || !dataUrl.startsWith('data:')) return null;
+  if (Date.now() < storageUnavailableUntilMs) return null;
   try {
     const fileRef = storageRef(storage, path);
-    await withTimeout(uploadString(fileRef, dataUrl, 'data_url'), 8000);
-    const url = await withTimeout(getDownloadURL(fileRef), 6000);
+    await withTimeout(uploadString(fileRef, dataUrl, 'data_url'), 6000);
+    const url = await withTimeout(getDownloadURL(fileRef), 5000);
     return { url, storagePath: path };
-  } catch {
+  } catch (err) {
+    if (isStorageFatalError(err)) {
+      storageUnavailableUntilMs = Date.now() + 5 * 60 * 1000;
+    }
     return null;
   }
 }
@@ -248,15 +284,19 @@ export async function uploadBlobToStorage(
   blob: Blob
 ): Promise<{ url: string; storagePath: string } | null> {
   if (!canWriteFirestore() || !blob.size) return null;
+  if (Date.now() < storageUnavailableUntilMs) return null;
   try {
     const fileRef = storageRef(storage, path);
     await withTimeout(
       uploadBytes(fileRef, blob, { contentType: blob.type || 'application/octet-stream' }),
-      20000
+      16000
     );
-    const url = await withTimeout(getDownloadURL(fileRef), 8000);
+    const url = await withTimeout(getDownloadURL(fileRef), 6000);
     return { url, storagePath: path };
-  } catch {
+  } catch (err) {
+    if (isStorageFatalError(err)) {
+      storageUnavailableUntilMs = Date.now() + 5 * 60 * 1000;
+    }
     return null;
   }
 }
@@ -290,7 +330,10 @@ export async function prepareMediaForCloud(
     return null;
   }
 
-  if (kind === 'audio' && rawSrc.length <= Math.min(maxInlineChars, 330_000)) {
+  if (
+    (kind === 'audio' || kind === 'video') &&
+    rawSrc.length <= Math.min(maxInlineChars, FIRESTORE_MEDIA_CHAR_LIMIT)
+  ) {
     return { url: rawSrc, storagePath: '', fallbackInline: true };
   }
 
@@ -1209,6 +1252,7 @@ export const PRESENCE_MIN_INTERVAL_MS = 3 * 60 * 1000; // 3 minutes (inside 5-mi
 const inflightEnsureProfile = new Map<string, Promise<void>>();
 const lastPresenceWriteMs = new Map<string, number>();
 const inflightPostWrites = new Map<string, Promise<void>>();
+const inflightStoryWrites = new Map<string, Promise<void>>();
 const inflightMessageWrites = new Map<string, Promise<void>>();
 const recordedPostViews = new Set<string>();
 const recordedStoryViews = new Set<string>();
@@ -1218,6 +1262,7 @@ export function clearWriteOptimizationCaches(): void {
   inflightEnsureProfile.clear();
   lastPresenceWriteMs.clear();
   inflightPostWrites.clear();
+  inflightStoryWrites.clear();
   inflightMessageWrites.clear();
   recordedPostViews.clear();
   recordedStoryViews.clear();
@@ -1315,7 +1360,10 @@ export async function ensurePublicProfileExists(user: UserProfile): Promise<void
   const run = (async () => {
     const admin = isAdminEmail(fbUser.email) && fbUser.emailVerified;
     const docRef = doc(db, 'publicProfiles', user.id);
-    const snap = await getDoc(docRef);
+    const snap = await withTimeout(
+      getDocFromServer(docRef).catch(() => getDoc(docRef)),
+      10_000
+    );
 
     if (!snap.exists()) {
       await syncPublicProfileToFirestore(user);
@@ -1347,7 +1395,11 @@ export async function ensurePublicProfileExists(user: UserProfile): Promise<void
     }
 
     patch.updatedAt = serverTimestamp();
-    await updateDoc(docRef, patch).catch((err) => {
+    await writeWithBackoff(() => updateDoc(docRef, patch), {
+      maxRetries: 2,
+      baseDelayMs: 450,
+      timeoutMs: 12_000,
+    }).catch((err) => {
       if (isNonRetryableWriteError(err)) return;
       throw err;
     });
@@ -1387,25 +1439,32 @@ export async function syncPublicProfileToFirestore(user: UserProfile): Promise<v
       : null;
 
   const now = Math.round(Date.now());
-  const snap = await getDoc(docRef);
+  const snap = await withTimeout(
+    getDocFromServer(docRef).catch(() => getDoc(docRef)),
+    10_000
+  );
   if (!snap.exists()) {
-    await setDoc(docRef, {
-      uid: user.id,
-      name: safeName,
-      username: safeUsername,
-      bio: safeBio,
-      age: safeAge,
-      combination: safeCombo,
-      avatarUrl,
-      coverPhotoUrl,
-      followers: cleanStringList(user.followers, 500),
-      following: cleanStringList(user.following, 500),
-      verified: admin,
-      monetized: false,
-      lastActiveMs: now,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    await writeWithBackoff(
+      () =>
+        setDoc(docRef, {
+          uid: user.id,
+          name: safeName,
+          username: safeUsername,
+          bio: safeBio,
+          age: safeAge,
+          combination: safeCombo,
+          avatarUrl,
+          coverPhotoUrl,
+          followers: cleanStringList(user.followers, 500),
+          following: cleanStringList(user.following, 500),
+          verified: admin,
+          monetized: false,
+          lastActiveMs: now,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+      { maxRetries: 2, baseDelayMs: 450, timeoutMs: 12_000 }
+    );
     lastPresenceWriteMs.set(user.id, now);
   } else {
     const existing = snap.data();
@@ -1547,6 +1606,10 @@ export async function syncPostToFirestore(post: PostItem): Promise<void> {
     storagePaths.push(safeStoragePath(m.storagePath));
   }
 
+  if (post.media.length > 0 && mediaUrls.length === 0) {
+    throw new Error('Could not prepare post photo for cloud sync. Try a smaller image.');
+  }
+
   const hasImg = mediaTypes.includes('image');
   const hasVid = mediaTypes.includes('video');
   const mediaType: 'image' | 'video' | 'mixed' | 'none' =
@@ -1590,11 +1653,17 @@ export async function syncPostToFirestore(post: PostItem): Promise<void> {
     return existingWrite;
   }
 
-  const run = writeWithBackoff(() => setDoc(postRef, payload), {
-    maxRetries: 2,
-    baseDelayMs: 500,
-    timeoutMs: 12_000,
-  })
+  const run = (async () => {
+    await writeWithBackoff(() => setDoc(postRef, payload), {
+      maxRetries: 2,
+      baseDelayMs: 450,
+      timeoutMs: 15_000,
+    });
+    const confirmSnap = await getDocFromServer(postRef).catch(() => null);
+    if (confirmSnap && !confirmSnap.exists()) {
+      throw new Error('Post could not be confirmed on the server. Please retry.');
+    }
+  })()
     .catch((err) => {
       const code = (err as { code?: string })?.code || '';
       console.error('Post write failed:', code, err);
@@ -1747,7 +1816,10 @@ export async function deletePostFromFirestore(
 
 export async function syncStoryToFirestore(story: StoryItem): Promise<void> {
   if (!canWriteFirestore() || !auth.currentUser || story.userId !== auth.currentUser.uid) {
-    throw new Error('Please sign in to publish stories online.');
+    throw new Error('Please sign in again to publish stories online.');
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error('No internet connection. Please connect and try publishing your story again.');
   }
   const mediaUrl = safeMediaField(story.src);
   if (!mediaUrl) {
@@ -1755,10 +1827,17 @@ export async function syncStoryToFirestore(story: StoryItem): Promise<void> {
   }
   const createdAtMs = toIntMs(story.createdAt);
   const musicUrl = safeMediaField(story.musicUrl);
-  const durationSec = Math.max(1, Math.min(60, Number(story.durationSec || 6)));
-  const musicStartSec = Math.max(0, Math.min(3600, Number(story.musicStartSec || 0)));
-  const musicDurationSec = Math.max(1, Math.min(60, Number(story.musicDurationSec || durationSec)));
+  const rawDur = Number(story.durationSec);
+  const durationSec = Math.max(1, Math.min(60, Number.isFinite(rawDur) && rawDur > 0 ? rawDur : 6));
+  const rawMusicStart = Number(story.musicStartSec);
+  const musicStartSec = Math.max(0, Math.min(3600, Number.isFinite(rawMusicStart) ? rawMusicStart : 0));
+  const rawMusicDur = Number(story.musicDurationSec);
+  const musicDurationSec = Math.max(
+    1,
+    Math.min(60, Number.isFinite(rawMusicDur) && rawMusicDur > 0 ? rawMusicDur : durationSec)
+  );
   const ttlMs = story.mediaType === 'video' ? STORY_VIDEO_TTL_MS : STORY_TTL_MS;
+  const storyRef = doc(db, 'stories', story.id);
   const payload: Record<string, unknown> = {
     id: story.id,
     userId: story.userId,
@@ -1766,12 +1845,12 @@ export async function syncStoryToFirestore(story: StoryItem): Promise<void> {
     mediaUrl,
     storagePath: safeStoragePath(story.storagePath),
     caption: (story.caption || '').slice(0, 240),
-    seenBy: (story.seenBy || []).slice(0, 500),
-    likedBy: (story.likedBy || []).slice(0, 500),
+    seenBy: cleanStringList(story.seenBy, 500),
+    likedBy: cleanStringList(story.likedBy, 500),
     durationSec,
     privacy: story.privacy || 'contacts',
-    allowedUserIds: (story.allowedUserIds || []).slice(0, 500),
-    excludedUserIds: (story.excludedUserIds || []).slice(0, 500),
+    allowedUserIds: cleanStringList(story.allowedUserIds, 500),
+    excludedUserIds: cleanStringList(story.excludedUserIds, 500),
     bgStyle: (story.bgStyle || '').slice(0, 120),
     musicLabel: (story.musicLabel || '').slice(0, 120),
     musicUrl,
@@ -1783,7 +1862,34 @@ export async function syncStoryToFirestore(story: StoryItem): Promise<void> {
     createdAtMs,
     createdAt: serverTimestamp(),
   };
-  await setDoc(doc(db, 'stories', story.id), payload);
+
+  const existingWrite = inflightStoryWrites.get(story.id);
+  if (existingWrite) {
+    return existingWrite;
+  }
+
+  const run = (async () => {
+    await writeWithBackoff(() => setDoc(storyRef, payload), {
+      maxRetries: 2,
+      baseDelayMs: 450,
+      timeoutMs: 15_000,
+    });
+    const confirmSnap = await getDocFromServer(storyRef).catch(() => null);
+    if (confirmSnap && !confirmSnap.exists()) {
+      throw new Error('Story could not be confirmed on the server. Please retry.');
+    }
+  })()
+    .catch((err) => {
+      const code = (err as { code?: string })?.code || '';
+      console.error('Story write failed:', code, err);
+      throw err;
+    })
+    .finally(() => {
+      inflightStoryWrites.delete(story.id);
+    });
+
+  inflightStoryWrites.set(story.id, run);
+  return run;
 }
 
 export async function updateStoryEngagementInFirestore(
@@ -1845,9 +1951,21 @@ export async function deleteStoryFromFirestore(
   if (!canWriteFirestore()) {
     throw new Error('Please sign in to delete stories.');
   }
-  if (storagePath) await deleteStoragePath(storagePath);
-  if (musicStoragePath) await deleteStoragePath(musicStoragePath);
-  await deleteDoc(doc(db, 'stories', storyId));
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error('No internet connection. Please connect and try deleting again.');
+  }
+  const storyRef = doc(db, 'stories', storyId);
+  await writeWithBackoff(() => deleteDoc(storyRef), {
+    maxRetries: 2,
+    baseDelayMs: 450,
+    timeoutMs: 12_000,
+  });
+  const check = await getDocFromServer(storyRef).catch(() => null);
+  if (check && check.exists()) {
+    throw new Error('Story deletion could not be confirmed by the server.');
+  }
+  if (storagePath) void deleteStoragePath(storagePath);
+  if (musicStoragePath) void deleteStoragePath(musicStoragePath);
 }
 
 // ---------- Message Writes ----------
@@ -2622,21 +2740,79 @@ export async function deleteAppGuideFromFirestore(
 export async function setMonetizedInFirestore(
   userId: string,
   monetized: boolean
-): Promise<void> {
+): Promise<boolean> {
   await ensureAdminTokenReady();
   const profRef = doc(db, 'publicProfiles', userId);
-  const profSnap = await getDoc(profRef);
+  const profSnap = await withTimeout(getDocFromServer(profRef), 10_000);
   if (!profSnap.exists()) {
     throw new Error('This user profile is not synced in Firestore yet. Ask them to sign in once and retry.');
   }
   const targetMonetized = Boolean(monetized);
-  if (profSnap.data().monetized === targetMonetized) {
-    return;
+  if (Boolean(profSnap.data().monetized) !== targetMonetized) {
+    await writeWithBackoff(
+      () =>
+        updateDoc(profRef, {
+          monetized: targetMonetized,
+          updatedAt: serverTimestamp(),
+        }),
+      { maxRetries: 2, baseDelayMs: 450, timeoutMs: 12_000 }
+    );
   }
-  await updateDoc(profRef, {
-    monetized: targetMonetized,
-    updatedAt: serverTimestamp(),
-  });
+  const confirmSnap = await withTimeout(getDocFromServer(profRef), 10_000);
+  const persisted = Boolean(confirmSnap.exists() && confirmSnap.data().monetized);
+  if (persisted !== targetMonetized) {
+    throw new Error('Monetization update was not saved on the server. Please retry.');
+  }
+  return persisted;
+}
+
+/**
+ * Admin recovery helper: creates missing publicProfiles/{uid} documents for any
+ * accounts (Google or email/password) that exist in /users but failed to sync their
+ * public profile earlier. Never overwrites existing profiles.
+ */
+export async function syncMissingPublicProfilesForAdmin(): Promise<number> {
+  await ensureAdminTokenReady();
+  const [usersSnap, profilesSnap] = await Promise.all([
+    getDocsFromServer(query(collection(db, 'users'), limit(350))),
+    getDocsFromServer(query(collection(db, 'publicProfiles'), limit(350))),
+  ]);
+  const existingIds = new Set(profilesSnap.docs.map((d) => d.id));
+  let restored = 0;
+
+  for (const d of usersSnap.docs) {
+    if (existingIds.has(d.id)) continue;
+    const data = d.data() as Record<string, unknown>;
+    const rawEmail = String(data.email || '');
+    const emailPrefix = rawEmail.includes('@') ? rawEmail.split('@')[0] : 'student';
+    const safeName = String(data.displayName || emailPrefix || 'Student').trim().slice(0, 80) || 'Student';
+    const safeUsername = safeIdToken(emailPrefix || 'student', 'student');
+    const safeCombo = String(data.combination || '').slice(0, 60);
+    try {
+      await setDoc(doc(db, 'publicProfiles', d.id), {
+        uid: d.id,
+        name: safeName,
+        username: safeUsername,
+        bio: '',
+        age: null,
+        combination: safeCombo,
+        avatarUrl: '',
+        coverPhotoUrl: '',
+        followers: [],
+        following: [],
+        verified: false,
+        monetized: false,
+        lastActiveMs: Math.round(Date.now()),
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      restored += 1;
+    } catch (err) {
+      console.warn('Could not backfill publicProfile for', d.id, err);
+    }
+  }
+
+  return restored;
 }
 
 export function subscribeMonetizationConfig(

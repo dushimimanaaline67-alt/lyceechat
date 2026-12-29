@@ -214,11 +214,25 @@ function drawBg(
     const mh = mediaEl instanceof HTMLVideoElement ? mediaEl.videoHeight : mediaEl.naturalHeight;
     if (mw > 0 && mh > 0) {
       ctx.save();
-      ctx.filter = 'blur(42px) brightness(0.65)';
+      try {
+        ctx.filter = 'blur(42px) brightness(0.65)';
+      } catch {
+        // Older mobile browsers may not support CanvasRenderingContext2D.filter
+      }
       const cover = Math.max(w / mw, h / mh) * 1.15;
       const dw = mw * cover;
       const dh = mh * cover;
-      ctx.drawImage(mediaEl, (w - dw) / 2, (h - dh) / 2, dw, dh);
+      try {
+        ctx.drawImage(mediaEl, (w - dw) / 2, (h - dh) / 2, dw, dh);
+      } catch {
+        ctx.restore();
+        const fallbackGrad = ctx.createLinearGradient(0, 0, w * 0.4, h);
+        fallbackGrad.addColorStop(0, preset.colors[0]);
+        fallbackGrad.addColorStop(1, preset.colors[1]);
+        ctx.fillStyle = fallbackGrad;
+        ctx.fillRect(0, 0, w, h);
+        return;
+      }
       ctx.restore();
       return;
     }
@@ -493,7 +507,7 @@ export async function exportStoryImageDataUrl(
   opts: RenderStoryOptions,
   targetW = 720,
   targetH = 1280,
-  quality = 0.86
+  quality = 0.82
 ): Promise<string> {
   const canvas = document.createElement('canvas');
   canvas.width = targetW;
@@ -501,7 +515,11 @@ export async function exportStoryImageDataUrl(
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('Canvas rendering is not supported in this browser.');
   renderStoryToCanvas(ctx, targetW, targetH, opts);
-  return canvas.toDataURL('image/jpeg', quality);
+  try {
+    return canvas.toDataURL('image/jpeg', quality);
+  } catch {
+    return canvas.toDataURL('image/png');
+  }
 }
 
 /**
@@ -591,36 +609,65 @@ export async function renderMixedStoryVideoBlob(params: {
 
   return new Promise<Blob | null>((resolve) => {
     let rafId = 0;
+    let settled = false;
+    let safetyTimer = 0;
     const startTs = performance.now();
+
+    const finish = (result: Blob | null) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(safetyTimer);
+      cancelAnimationFrame(rafId);
+      try {
+        audioSource?.stop();
+      } catch {
+        // Ignore
+      }
+      audioCtx?.close().catch(() => {});
+      resolve(result);
+    };
+
+    safetyTimer = window.setTimeout(() => {
+      try {
+        if (recorder.state === 'recording') recorder.stop();
+      } catch {
+        // Ignore
+      }
+      finish(chunks.length ? new Blob(chunks, { type: recorder.mimeType || 'video/webm' }) : null);
+    }, totalMs + 6000);
 
     recorder.ondataavailable = (ev) => {
       if (ev.data && ev.data.size > 0) chunks.push(ev.data);
     };
     recorder.onerror = () => {
-      cancelAnimationFrame(rafId);
-      audioSource?.stop();
-      audioCtx?.close().catch(() => {});
-      resolve(null);
+      finish(null);
     };
     recorder.onstop = () => {
-      cancelAnimationFrame(rafId);
-      audioSource?.stop();
-      audioCtx?.close().catch(() => {});
-      resolve(chunks.length ? new Blob(chunks, { type: recorder.mimeType || 'video/webm' }) : null);
+      finish(chunks.length ? new Blob(chunks, { type: recorder.mimeType || 'video/webm' }) : null);
     };
 
     const drawFrame = (now: number) => {
+      if (settled) return;
       const elapsedMs = now - startTs;
       const pct = Math.min(100, Math.round((elapsedMs / totalMs) * 100));
       params.onProgress?.(pct);
-      renderStoryToCanvas(ctx, canvas.width, canvas.height, {
-        ...params.opts,
-        animTimeSec: elapsedMs / 1000,
-      });
+      try {
+        renderStoryToCanvas(ctx, canvas.width, canvas.height, {
+          ...params.opts,
+          animTimeSec: elapsedMs / 1000,
+        });
+      } catch {
+        finish(null);
+        return;
+      }
       if (elapsedMs < totalMs) {
         rafId = requestAnimationFrame(drawFrame);
       } else if (recorder.state === 'recording') {
-        recorder.stop();
+        try {
+          recorder.stop();
+        } catch {
+          finish(chunks.length ? new Blob(chunks, { type: recorder.mimeType || 'video/webm' }) : null);
+        }
       }
     };
 
@@ -634,7 +681,12 @@ export async function renderMixedStoryVideoBlob(params: {
       }
     }
 
-    recorder.start(250);
+    try {
+      recorder.start(250);
+    } catch {
+      finish(null);
+      return;
+    }
     if (audioSource && params.audioBuffer) {
       const offset = Math.max(0, Math.min(params.audioStartSec || 0, params.audioBuffer.duration - 0.5));
       try {

@@ -114,6 +114,7 @@ import {
   subscribeUserMessages,
   subscribeVerificationRequests,
   syncMessageToFirestore,
+  syncMissingPublicProfilesForAdmin,
   syncPostToFirestore,
   syncPublicProfileToFirestore,
   syncStoryToFirestore,
@@ -313,7 +314,12 @@ export default function App() {
   const storyLikeInFlightRef = useRef<Set<string>>(new Set());
   const postEngageInFlightRef = useRef<Set<string>>(new Set());
   const deletingPostIdsRef = useRef<Set<string>>(new Set());
+  const deletingStoryIdsRef = useRef<Set<string>>(new Set());
   const verifyingUserIdsRef = useRef<Set<string>>(new Set());
+  const monetizingUserIdsRef = useRef<Set<string>>(new Set());
+  const publishingPostRef = useRef<boolean>(false);
+  const publishingStoryRef = useRef<boolean>(false);
+  const syncedMissingProfilesRef = useRef<boolean>(false);
   const recordedPostViewsRef = useRef<Set<string>>(new Set());
   const postsRef = useRef<PostItem[]>([]);
   const usersRef = useRef<Record<string, UserProfile>>({});
@@ -494,6 +500,16 @@ export default function App() {
           showToast(formatFirestoreWriteError(err));
         });
       syncUserMetaToFirestore(fbUser, profile.combination || '').catch(() => {});
+      if (profile.isAdmin && fbUser.emailVerified && !syncedMissingProfilesRef.current) {
+        syncedMissingProfilesRef.current = true;
+        syncMissingPublicProfilesForAdmin()
+          .then((restored) => {
+            if (restored > 0) {
+              showToast(`Restored ${restored} missing member account(s) into the directory.`);
+            }
+          })
+          .catch(() => {});
+      }
       if (profile.isAdmin && fbUser.emailVerified && !cleanedDupLyceeRef.current) {
         cleanedDupLyceeRef.current = true;
         cleanupDuplicateLyceeAccounts(profile.id)
@@ -1620,70 +1636,109 @@ export default function App() {
     }
   }
 
+  async function blobToDataUrl(blob: Blob): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('Could not read story media file.'));
+      reader.readAsDataURL(blob);
+    });
+  }
+
   async function handlePublishStory(payload: StoryPublishPayload) {
-    if (!currentUser) return;
-    const storyId = makeId('s');
-
-    let finalMediaType: 'image' | 'video' = payload.mediaType;
-    let finalUrl = '';
-    let finalStoragePath = '';
-
-    // 1. Try uploading high-quality rendered video blob to Firebase Storage first
-    if (payload.renderedBlob && payload.renderedBlob.size > 0) {
-      const ext = payload.renderedBlob.type.includes('mp4') ? 'mp4' : 'webm';
-      const uploaded = await uploadBlobToStorage(
-        `stories/${currentUser.id}/${storyId}.${ext}`,
-        payload.renderedBlob
-      );
-      if (uploaded) {
-        finalMediaType = 'video';
-        finalUrl = uploaded.url;
-        finalStoragePath = uploaded.storagePath;
-      } else if (payload.src.startsWith('data:image/')) {
-        // Fallback to high-quality rendered JPEG when Storage is unavailable
-        finalMediaType = 'image';
-      }
+    if (!currentUser || publishingStoryRef.current) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      throw new Error('No internet connection. Connect and try publishing your story again.');
     }
-
-    // 2. Fallback to standard prepareMediaForCloud (Storage + compact Firestore sync)
-    if (!finalUrl) {
-      const prepared = await prepareMediaForCloud(
-        `stories/${currentUser.id}/${storyId}`,
-        payload.src,
-        finalMediaType,
-        320_000
-      );
-      if (!prepared) {
-        throw new Error(
-          finalMediaType === 'video'
-            ? 'Video upload needs Firebase Storage enabled. Try a photo story or smaller clip.'
-            : 'Image is too large for online sync. Try another photo.'
-        );
-      }
-      finalUrl = prepared.url;
-      finalStoragePath = prepared.storagePath || '';
-    }
-
-    const story: StoryItem = {
-      id: storyId,
-      userId: currentUser.id,
-      mediaType: finalMediaType,
-      src: finalUrl,
-      storagePath: finalStoragePath || null,
-      caption: (payload.caption || '').trim().slice(0, 240),
-      createdAt: Date.now(),
-      seenBy: [currentUser.id],
-      likedBy: [],
-      durationSec: Math.max(3, Math.min(30, Math.round(payload.durationSec || 6))),
-      privacy: payload.privacy || 'contacts',
-      allowedUserIds: payload.allowedUserIds || [],
-      excludedUserIds: payload.excludedUserIds || [],
-      bgStyle: payload.bgStyle || '',
-    };
-
-    setStories((prev) => [story, ...prev]);
+    publishingStoryRef.current = true;
     try {
+      const storyId = makeId('s');
+      let finalMediaType: 'image' | 'video' = payload.mediaType;
+      let finalUrl = '';
+      let finalStoragePath = '';
+      let triedBlobStorage = false;
+
+      // 1. Try uploading video/media blob to Firebase Storage first
+      if (payload.renderedBlob && payload.renderedBlob.size > 0) {
+        triedBlobStorage = true;
+        const mime = (payload.renderedBlob.type || '').toLowerCase();
+        const ext = mime.includes('mp4') ? 'mp4' : mime.includes('quicktime') ? 'mov' : 'webm';
+        const uploaded = await uploadBlobToStorage(
+          `stories/${currentUser.id}/${storyId}.${ext}`,
+          payload.renderedBlob
+        );
+        if (uploaded) {
+          finalMediaType = 'video';
+          finalUrl = uploaded.url;
+          finalStoragePath = uploaded.storagePath;
+        } else if (payload.src.startsWith('data:image/')) {
+          finalMediaType = 'image';
+        }
+      }
+
+      // 2. Fallback to compact inline Firestore sync (photos + small <=240KB videos)
+      if (!finalUrl) {
+        if (finalMediaType === 'video' && !payload.src.startsWith('data:image/')) {
+          if (payload.renderedBlob && payload.renderedBlob.size > 0 && payload.renderedBlob.size <= 240_000) {
+            const inlineVideo = await blobToDataUrl(payload.renderedBlob);
+            if (inlineVideo.startsWith('data:video/') && inlineVideo.length <= 330_000) {
+              finalUrl = inlineVideo;
+            }
+          } else if (payload.src.startsWith('data:video/') && payload.src.length <= 330_000) {
+            finalUrl = payload.src;
+          } else if (!triedBlobStorage && payload.src.startsWith('data:video/')) {
+            const prepared = await prepareMediaForCloud(
+              `stories/${currentUser.id}/${storyId}`,
+              payload.src,
+              'video',
+              320_000
+            );
+            if (prepared) {
+              finalUrl = prepared.url;
+              finalStoragePath = prepared.storagePath || '';
+            }
+          }
+
+          if (!finalUrl) {
+            throw new Error(
+              'Video story needs Firebase Storage enabled. Try a photo story or a very short clip (under 240 KB).'
+            );
+          }
+        } else {
+          const prepared = await prepareMediaForCloud(
+            `stories/${currentUser.id}/${storyId}`,
+            payload.src,
+            'image',
+            320_000
+          );
+          if (!prepared) {
+            throw new Error('Image is too large for online sync. Try another photo.');
+          }
+          finalMediaType = 'image';
+          finalUrl = prepared.url;
+          finalStoragePath = prepared.storagePath || '';
+        }
+      }
+
+      const story: StoryItem = {
+        id: storyId,
+        userId: currentUser.id,
+        mediaType: finalMediaType,
+        src: finalUrl,
+        storagePath: finalStoragePath || null,
+        caption: (payload.caption || '').trim().slice(0, 240),
+        createdAt: Date.now(),
+        seenBy: [currentUser.id],
+        likedBy: [],
+        durationSec: Math.max(3, Math.min(30, Math.round(payload.durationSec || 6))),
+        privacy: payload.privacy || 'contacts',
+        allowedUserIds: payload.allowedUserIds || [],
+        excludedUserIds: payload.excludedUserIds || [],
+        bgStyle: payload.bgStyle || '',
+      };
+
       await syncStoryToFirestore(story);
+      setStories((prev) => (prev.some((s) => s.id === storyId) ? prev : [story, ...prev]));
       const audienceCount =
         story.privacy === 'only'
           ? story.allowedUserIds?.length || 0
@@ -1697,8 +1752,9 @@ export default function App() {
           : `Story published to ${audienceCount} contact${audienceCount === 1 ? '' : 's'}! Expires in 24 hours.`
       );
     } catch (err) {
-      setStories((prev) => prev.filter((s) => s.id !== storyId));
-      throw err;
+      throw new Error(formatFirestoreWriteError(err));
+    } finally {
+      publishingStoryRef.current = false;
     }
   }
 
@@ -1756,16 +1812,18 @@ export default function App() {
   }
 
   async function handleDeleteStory(storyId: string) {
-    if (!currentUser) return;
+    if (!currentUser || deletingStoryIdsRef.current.has(storyId)) return;
     const target = stories.find((s) => s.id === storyId);
     if (!target || (target.userId !== currentUser.id && !currentUser.isAdmin)) return;
-    setStories((prev) => prev.filter((s) => s.id !== storyId));
+    deletingStoryIdsRef.current.add(storyId);
     try {
       await deleteStoryFromFirestore(storyId, target.storagePath, target.musicStoragePath);
+      setStories((prev) => prev.filter((s) => s.id !== storyId));
       showToast('Story deleted online.');
     } catch (err) {
-      setStories((prev) => [target, ...prev]);
       showToast(formatFirestoreWriteError(err));
+    } finally {
+      deletingStoryIdsRef.current.delete(storyId);
     }
   }
 
@@ -1775,73 +1833,76 @@ export default function App() {
     location: string;
     poll: { question: string; options: { text: string }[] } | null;
   }) {
-    if (!currentUser) return;
-
-    const postId = makeId('p');
-    const uploadedMedia: PostMediaItem[] = [];
-    const perImageBudget =
-      payload.media.length > 1
-        ? Math.max(100_000, Math.floor(620_000 / payload.media.length))
-        : 320_000;
-
-    for (let i = 0; i < payload.media.length; i += 1) {
-      const m = payload.media[i];
-      const prepared = await prepareMediaForCloud(
-        `posts/${currentUser.id}/${postId}_${i}`,
-        m.src,
-        m.type,
-        perImageBudget
-      );
-      if (!prepared) {
-        showToast(
-          m.type === 'video'
-            ? 'Video upload needs Firebase Storage enabled. Try posting photos or enable Storage in Firebase Console.'
-            : 'One photo is too large for online sync. Try fewer or smaller photos.'
-        );
-        return;
-      }
-      uploadedMedia.push({
-        type: m.type,
-        src: prepared.url,
-        storagePath: prepared.storagePath || null,
-      });
+    if (!currentUser || publishingPostRef.current) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      throw new Error('No internet connection. Connect and try posting again.');
     }
-
-    const post: PostItem = {
-      id: postId,
-      userId: currentUser.id,
-      location: (payload.location || 'Ruhango, Rwanda').trim().slice(0, 80),
-      media: uploadedMedia,
-      audio: null,
-      poll: payload.poll
-        ? {
-            question: payload.poll.question,
-            options: payload.poll.options.map((o) => ({ text: o.text, votes: 0 })),
-            votedBy: {},
-          }
-        : null,
-      reactions: {},
-      reposts: 0,
-      repostedBy: [],
-      repostedFrom: null,
-      pinned: false,
-      caption: (payload.caption || '').trim().slice(0, 1200),
-      likedBy: [],
-      viewedBy: [currentUser.id],
-      bookmarkedBy: [],
-      createdAt: Date.now(),
-      comments: [],
-    };
-
-    setPosts((prev) => [post, ...prev]);
+    publishingPostRef.current = true;
     try {
+      const postId = makeId('p');
+      const uploadedMedia: PostMediaItem[] = [];
+      const perImageBudget =
+        payload.media.length > 1
+          ? Math.max(95_000, Math.floor(600_000 / payload.media.length))
+          : 320_000;
+
+      for (let i = 0; i < payload.media.length; i += 1) {
+        const m = payload.media[i];
+        const prepared = await prepareMediaForCloud(
+          `posts/${currentUser.id}/${postId}_${i}`,
+          m.src,
+          m.type,
+          perImageBudget
+        );
+        if (!prepared) {
+          throw new Error(
+            m.type === 'video'
+              ? 'Video upload needs Firebase Storage enabled. Try posting photos or enable Storage in Firebase Console.'
+              : 'One photo is too large for online sync. Try fewer or smaller photos.'
+          );
+        }
+        uploadedMedia.push({
+          type: m.type,
+          src: prepared.url,
+          storagePath: prepared.storagePath || null,
+        });
+      }
+
+      const post: PostItem = {
+        id: postId,
+        userId: currentUser.id,
+        location: (payload.location || 'Ruhango, Rwanda').trim().slice(0, 80),
+        media: uploadedMedia,
+        audio: null,
+        poll: payload.poll
+          ? {
+              question: payload.poll.question,
+              options: payload.poll.options.map((o) => ({ text: o.text, votes: 0 })),
+              votedBy: {},
+            }
+          : null,
+        reactions: {},
+        reposts: 0,
+        repostedBy: [],
+        repostedFrom: null,
+        pinned: false,
+        caption: (payload.caption || '').trim().slice(0, 1200),
+        likedBy: [],
+        viewedBy: [currentUser.id],
+        bookmarkedBy: [],
+        createdAt: Date.now(),
+        comments: [],
+      };
+
       await syncPostToFirestore(post);
+      setPosts((prev) => (prev.some((p) => p.id === postId) ? prev : [post, ...prev]));
       setActiveTab('feed');
-      showToast('Post published online! Media auto-removes after 10 days.');
+      showToast('Post published for everyone! Media auto-removes after 10 days.');
     } catch (err) {
-      setPosts((prev) => prev.filter((p) => p.id !== postId));
       const friendly = formatFirestoreWriteError(err);
       throw new Error(friendly);
+    } finally {
+      publishingPostRef.current = false;
     }
   }
 
@@ -2328,26 +2389,27 @@ export default function App() {
   }
 
   async function handleToggleUserMonetized(userId: string) {
-    if (!currentUser?.isAdmin) return;
+    if (!currentUser?.isAdmin || monetizingUserIdsRef.current.has(userId)) return;
     const target = users[userId];
     if (!target) return;
-    const prevUser = cloudUsers[userId];
+    monetizingUserIdsRef.current.add(userId);
     const nextMonetized = !target.monetized;
-    if (prevUser) {
-      setCloudUsers((prev) => ({ ...prev, [userId]: { ...prevUser, monetized: nextMonetized } }));
-    }
     try {
-      await setMonetizedInFirestore(userId, nextMonetized);
+      const persisted = await setMonetizedInFirestore(userId, nextMonetized);
+      setCloudUsers((prev) => {
+        const existing = prev[userId];
+        if (!existing) return prev;
+        return { ...prev, [userId]: { ...existing, monetized: persisted } };
+      });
       showToast(
-        nextMonetized
-          ? `Monetization enabled for ${target.name}.`
+        persisted
+          ? `Monetization enabled for ${target.name} (live for everyone).`
           : `Monetization disabled for ${target.name}.`
       );
     } catch (err) {
-      if (prevUser) {
-        setCloudUsers((prev) => ({ ...prev, [userId]: prevUser }));
-      }
       showToast(formatFirestoreWriteError(err));
+    } finally {
+      monetizingUserIdsRef.current.delete(userId);
     }
   }
 

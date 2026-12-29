@@ -220,7 +220,9 @@ service cloud.firestore {
         && incoming().keys().hasAll(['uid', 'displayName', 'email', 'createdAt', 'updatedAt'])
         && incoming().keys().hasOnly(['uid', 'displayName', 'email', 'combination', 'createdAt', 'updatedAt'])
         && isValidUserMeta(incoming(), userId)
-        && incoming().email == request.auth.token.email
+        && 'email' in request.auth.token
+        && request.auth.token.email is string
+        && incoming().email.lower() == request.auth.token.email.lower()
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
@@ -244,7 +246,7 @@ service cloud.firestore {
 
       allow create: if isSignedIn()
         && isValidId(userId)
-        && isOwner(userId)
+        && (isOwner(userId) || isAdmin())
         && incoming().keys().hasAll(['uid', 'name', 'username', 'verified', 'createdAt', 'updatedAt'])
         && incoming().keys().hasOnly(['uid', 'name', 'username', 'bio', 'age', 'combination', 'avatarUrl', 'coverPhotoUrl', 'followers', 'following', 'verified', 'monetized', 'lastActiveMs', 'createdAt', 'updatedAt'])
         && isValidPublicProfile(incoming(), userId)

@@ -159,10 +159,18 @@ export function AuthView({
         store.mailboxes[profile.id] = { chats: {}, notifications: [] };
       }
       saveLocalStore(store);
-      await Promise.allSettled([
+      try {
+        localStorage.setItem('ikirezi_pending_profile', JSON.stringify(profile));
+      } catch {
+        // Ignore storage errors
+      }
+      const [metaRes, profRes] = await Promise.allSettled([
         syncUserMetaToFirestore(fbUser, profile.combination || ''),
         ensurePublicProfileExists(profile),
       ]);
+      if (profRes.status === 'rejected' || metaRes.status === 'rejected') {
+        onToast('Account created. Syncing your profile to campus directory...');
+      }
       onAuthenticated(profile, 'Account created! Check your email to verify.');
     } catch (err) {
       const msg = formatFirebaseAuthError(err);
@@ -196,10 +204,18 @@ export function AuthView({
         store.mailboxes[profile.id] = { chats: {}, notifications: [] };
       }
       saveLocalStore(store);
-      await Promise.allSettled([
+      try {
+        localStorage.setItem('ikirezi_pending_profile', JSON.stringify(profile));
+      } catch {
+        // Ignore storage errors
+      }
+      const [, profRes] = await Promise.allSettled([
         syncUserMetaToFirestore(fbUser, profile.combination || ''),
         ensurePublicProfileExists(profile),
       ]);
+      if (profRes.status === 'rejected') {
+        onToast('Signed in. Retrying profile sync...');
+      }
       onAuthenticated(profile, `Welcome back, ${profile.name}`);
     } catch (err) {
       const msg = formatFirebaseAuthError(err);
@@ -234,6 +250,11 @@ export function AuthView({
         store.mailboxes[profile.id] = { chats: {}, notifications: [] };
       }
       saveLocalStore(store);
+      try {
+        localStorage.setItem('ikirezi_pending_profile', JSON.stringify(profile));
+      } catch {
+        // Ignore storage errors
+      }
       await Promise.allSettled([
         syncUserMetaToFirestore(fbUser, profile.combination || ''),
         ensurePublicProfileExists(profile),
@@ -269,10 +290,18 @@ export function AuthView({
         store.mailboxes[profile.id] = { chats: {}, notifications: [] };
       }
       saveLocalStore(store);
-      await Promise.allSettled([
+      try {
+        localStorage.setItem('ikirezi_pending_profile', JSON.stringify(profile));
+      } catch {
+        // Ignore storage errors
+      }
+      const [, profRes] = await Promise.allSettled([
         syncUserMetaToFirestore(fbUser, profile.combination || ''),
         ensurePublicProfileExists(profile),
       ]);
+      if (profRes.status === 'rejected') {
+        onToast('Google sign-in worked. Retrying profile sync...');
+      }
       onAuthenticated(profile, `Welcome, ${profile.name}`);
     } catch (err) {
       const msg = formatFirebaseAuthError(err);

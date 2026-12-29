@@ -273,7 +273,7 @@ export async function syncUserMetaToFirestore(
   const ref = doc(db, 'users', user.uid);
   const run = (async () => {
     try {
-      const existing = await getDoc(ref);
+      const existing = await getDocFromServer(ref).catch(() => getDoc(ref));
       if (!existing.exists()) {
         await setDoc(ref, {
           uid: user.uid,
@@ -301,6 +301,10 @@ export async function syncUserMetaToFirestore(
       const code = (error as { code?: string })?.code || '';
       if (code === 'resource-exhausted') {
         console.warn('Firestore quota exceeded while syncing user metadata.');
+        return;
+      }
+      if (code === 'permission-denied' || code === 'unauthenticated') {
+        console.warn('Could not sync user metadata:', code);
         return;
       }
       handleFirestoreError(error, OperationType.WRITE, path);

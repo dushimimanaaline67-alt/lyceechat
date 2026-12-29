@@ -162,6 +162,19 @@ export function StoryStudio({
   const canvasBoxRef = useRef<HTMLDivElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const mediaFileRef = useRef<File | null>(null);
+  const mediaObjectUrlRef = useRef<string>('');
+
+  const revokeMediaObjectUrl = useCallback(() => {
+    if (mediaObjectUrlRef.current) {
+      URL.revokeObjectURL(mediaObjectUrlRef.current);
+      mediaObjectUrlRef.current = '';
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => revokeMediaObjectUrl();
+  }, [revokeMediaObjectUrl]);
 
   const dragRef = useRef<{
     type: 'layer' | 'media';
@@ -394,23 +407,19 @@ export function StoryStudio({
           onToast('Video must be 60 seconds or shorter.');
           return;
         }
-        const reader = new FileReader();
-        reader.onload = (ev) => {
-          URL.revokeObjectURL(url);
-          const dataUrl = String(ev.target?.result || '');
-          const dur = Math.max(MIN_STORY_DURATION_SEC, Math.min(MAX_STORY_DURATION_SEC, Math.round(vid.duration)));
-          pushHistory({ mediaScale: 1, mediaOffsetX: 0, mediaOffsetY: 0 });
-          setMediaType('video');
-          setMediaSrc(dataUrl);
-          setVideoDurationSec(vid.duration || 10);
-          setStoryDurationSec(dur);
-          onToast('Video loaded onto 9:16 canvas.');
-        };
-        reader.onerror = () => {
-          URL.revokeObjectURL(url);
-          onToast('Could not read video file.');
-        };
-        reader.readAsDataURL(file);
+        revokeMediaObjectUrl();
+        mediaFileRef.current = file;
+        mediaObjectUrlRef.current = url;
+        const dur = Math.max(
+          MIN_STORY_DURATION_SEC,
+          Math.min(MAX_STORY_DURATION_SEC, Math.round(vid.duration || 10))
+        );
+        pushHistory({ mediaScale: 1, mediaOffsetX: 0, mediaOffsetY: 0 });
+        setMediaType('video');
+        setMediaSrc(url);
+        setVideoDurationSec(vid.duration || 10);
+        setStoryDurationSec(dur);
+        onToast('Video loaded onto 9:16 canvas.');
       };
       vid.onerror = () => {
         URL.revokeObjectURL(url);
@@ -429,6 +438,8 @@ export function StoryStudio({
     reader.onload = (ev) => {
       const rawUrl = String(ev.target?.result || '');
       if (!rawUrl) return;
+      revokeMediaObjectUrl();
+      mediaFileRef.current = null;
       pushHistory({ mediaScale: 1, mediaOffsetX: 0, mediaOffsetY: 0 });
       setMediaType('image');
       setMediaSrc(rawUrl);
@@ -714,7 +725,47 @@ export function StoryStudio({
       let outSrc = '';
       let outBlob: Blob | null = null;
 
-      if (mediaType === 'video' && supportsMediaRecorderMux()) {
+      const isUneditedVideo =
+        mediaType === 'video' &&
+        layers.length === 0 &&
+        Math.abs(mediaScale - 1) < 0.01 &&
+        Math.abs(mediaOffsetX) < 0.01 &&
+        Math.abs(mediaOffsetY) < 0.01 &&
+        Boolean(mediaFileRef.current);
+
+      if (mediaType === 'image' && imgRef.current && !imgRef.current.complete) {
+        await new Promise<void>((resolve) => {
+          const el = imgRef.current;
+          if (!el) {
+            resolve();
+            return;
+          }
+          const done = () => resolve();
+          const timer = window.setTimeout(done, 4000);
+          el.addEventListener(
+            'load',
+            () => {
+              window.clearTimeout(timer);
+              resolve();
+            },
+            { once: true }
+          );
+          el.addEventListener(
+            'error',
+            () => {
+              window.clearTimeout(timer);
+              resolve();
+            },
+            { once: true }
+          );
+        });
+      }
+
+      if (isUneditedVideo && mediaFileRef.current) {
+        outMediaType = 'video';
+        outBlob = mediaFileRef.current;
+        outSrc = '';
+      } else if (mediaType === 'video' && supportsMediaRecorderMux()) {
         setPublishStatus('Rendering video story...');
         const rendered = await renderMixedStoryVideoBlob({
           opts: renderOpts,
@@ -723,20 +774,16 @@ export function StoryStudio({
           audioStartSec: 0,
           onProgress: (p) => setPublishPct(30 + Math.round(p * 0.45)),
         });
-        if (rendered && rendered.size > 0) {
-          outMediaType = 'video';
-          outBlob = rendered;
-          outSrc = mediaSrc;
-        } else {
-          outMediaType = 'video';
-          outSrc = mediaSrc;
-        }
+        outMediaType = 'video';
+        outBlob = rendered && rendered.size > 0 ? rendered : mediaFileRef.current;
+        outSrc = mediaSrc.startsWith('data:') ? mediaSrc : '';
       } else if (mediaType === 'video') {
         outMediaType = 'video';
-        outSrc = mediaSrc;
+        outBlob = mediaFileRef.current;
+        outSrc = mediaSrc.startsWith('data:') ? mediaSrc : '';
       } else {
         setPublishPct(55);
-        outSrc = await exportStoryImageDataUrl(renderOpts, 720, 1280, 0.88);
+        outSrc = await exportStoryImageDataUrl(renderOpts, 720, 1280, 0.82);
       }
 
       setPublishStatus('Uploading & publishing...');
@@ -772,6 +819,8 @@ export function StoryStudio({
 
   function resetAndClose() {
     stopCamera();
+    revokeMediaObjectUrl();
+    mediaFileRef.current = null;
     setMediaSrc('');
     setMediaType(null);
     setLayers([]);
