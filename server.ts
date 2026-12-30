@@ -7,7 +7,9 @@ import express from 'express';
 import { Server } from 'socket.io';
 import { createServer as createViteServer } from 'vite';
 import { adminAuth } from './src/lib/firebase-admin.ts';
+import { isSupabaseConfigured } from './src/lib/supabaseAdmin.ts';
 import { createSqlRouter } from './src/server/sqlRoutes.ts';
+import { createSupabaseRouter } from './src/server/supabaseRoutes.ts';
 import {
   LYCEE_COMBINATIONS,
   type AppNotification,
@@ -406,7 +408,10 @@ async function startServer() {
   });
 
   app.use(express.json({ limit: '22mb' }));
-  app.use('/api/sql', createSqlRouter());
+  app.use(
+    '/api/sql',
+    isSupabaseConfigured() ? createSupabaseRouter() : createSqlRouter()
+  );
 
   const onlineSockets = new Map<string, Set<string>>();
 
@@ -1293,13 +1298,30 @@ async function startServer() {
   // Frontend middleware / static serving
   const isProd = process.env.NODE_ENV === 'production';
   if (!isProd) {
+    process.env.DISABLE_HMR = 'true';
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
         hmr: false,
+        ws: false,
         watch: null,
       },
       appType: 'spa',
+    });
+    app.get('/@vite/client', async (_req, res, next) => {
+      try {
+        const result = await vite.transformRequest('/@vite/client');
+        if (!result?.code) return next();
+        const patched = result.code.replace(
+          'transport.connect(createHMRHandler(handleMessage));',
+          '/* HMR WebSocket disabled in preview */'
+        );
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res.send(patched);
+      } catch {
+        next();
+      }
     });
     app.use(vite.middlewares);
   } else {
