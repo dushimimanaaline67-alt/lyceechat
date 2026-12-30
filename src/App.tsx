@@ -128,7 +128,7 @@ import {
   updatePostOwnerFieldsInFirestore,
   updateStoryCaptionInFirestore,
   uploadBlobToStorage,
-} from './lib/firebaseSync';
+} from './lib/sqlSync';
 import {
   clearRealtimeTypingTimers,
   isRealtimeDatabaseConfigured,

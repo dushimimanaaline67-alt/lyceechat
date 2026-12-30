@@ -6,8 +6,8 @@ import { promisify } from 'util';
 import express from 'express';
 import { Server } from 'socket.io';
 import { createServer as createViteServer } from 'vite';
-import { getApp, getApps, initializeApp } from 'firebase-admin/app';
-import { getAuth } from 'firebase-admin/auth';
+import { adminAuth } from './src/lib/firebase-admin.ts';
+import { createSqlRouter } from './src/server/sqlRoutes.ts';
 import {
   LYCEE_COMBINATIONS,
   type AppNotification,
@@ -21,7 +21,7 @@ import {
   type PostPoll,
   type StoryItem,
   type UserProfile,
-} from './src/types';
+} from './src/types.ts';
 
 const scryptAsync = promisify(crypto.scrypt);
 const PORT = Number(process.env.PORT || 3000);
@@ -32,14 +32,7 @@ const DATA_DIR = path.resolve(process.cwd(), 'data');
 const DB_FILE = path.join(DATA_DIR, 'lruh-db.json');
 
 function getFirebaseAdminAuth() {
-  const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-  const raw = fs.readFileSync(cfgPath, 'utf-8');
-  const cfg = JSON.parse(raw) as { projectId?: string };
-  if (!cfg.projectId || cfg.projectId === 'remixed-project-id') {
-    throw new Error('Firebase project is not configured.');
-  }
-  const adminApp = getApps().length ? getApp() : initializeApp({ projectId: cfg.projectId });
-  return getAuth(adminApp);
+  return adminAuth;
 }
 
 function sanitizeStickerId(val: unknown): string | null {
@@ -413,6 +406,7 @@ async function startServer() {
   });
 
   app.use(express.json({ limit: '22mb' }));
+  app.use('/api/sql', createSqlRouter());
 
   const onlineSockets = new Map<string, Set<string>>();
 

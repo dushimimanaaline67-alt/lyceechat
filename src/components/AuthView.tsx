@@ -24,7 +24,7 @@ import {
   signInWithGooglePopup,
   syncUserMetaToFirestore,
 } from '../lib/firebase';
-import { ensurePublicProfileExists } from '../lib/firebaseSync';
+import { ensurePublicProfileExists } from '../lib/sqlSync';
 import {
   buildUserProfileFromFirebase,
   loadLocalStore,
