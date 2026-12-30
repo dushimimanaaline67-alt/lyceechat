@@ -319,6 +319,7 @@ export default function App() {
   const monetizingUserIdsRef = useRef<Set<string>>(new Set());
   const publishingPostRef = useRef<boolean>(false);
   const publishingStoryRef = useRef<boolean>(false);
+  const savingProfileRef = useRef<boolean>(false);
   const syncedMissingProfilesRef = useRef<boolean>(false);
   const recordedPostViewsRef = useRef<Set<string>>(new Set());
   const postsRef = useRef<PostItem[]>([]);
@@ -1910,20 +1911,32 @@ export default function App() {
     if (!currentUser) return;
     const lockKey = `like:${postId}`;
     if (postEngageInFlightRef.current.has(lockKey)) return;
-    const target = posts.find((p) => p.id === postId);
+    const target = postsRef.current.find((p) => p.id === postId);
     if (!target) return;
     postEngageInFlightRef.current.add(lockKey);
     const liked = target.likedBy.includes(currentUser.id);
     const willLike = !liked;
-    const likedBy = liked
-      ? target.likedBy.filter((id) => id !== currentUser.id)
-      : [...target.likedBy, currentUser.id];
-    setPosts((prev) => prev.map((p) => (p.id === postId ? { ...p, likedBy } : p)));
+    const myId = currentUser.id;
+    setPosts((prev) =>
+      prev.map((p) => {
+        if (p.id !== postId) return p;
+        const nextLikedBy = willLike
+          ? Array.from(new Set([...p.likedBy, myId]))
+          : p.likedBy.filter((id) => id !== myId);
+        return { ...p, likedBy: nextLikedBy };
+      })
+    );
     try {
-      await togglePostLikeInFirestore(postId, currentUser.id, willLike);
+      await togglePostLikeInFirestore(postId, myId, willLike);
     } catch (err) {
       setPosts((prev) =>
-        prev.map((p) => (p.id === postId ? { ...p, likedBy: target.likedBy } : p))
+        prev.map((p) => {
+          if (p.id !== postId) return p;
+          const revertedLikedBy = liked
+            ? Array.from(new Set([...p.likedBy, myId]))
+            : p.likedBy.filter((id) => id !== myId);
+          return { ...p, likedBy: revertedLikedBy };
+        })
       );
       showToast(formatFirestoreWriteError(err));
     } finally {
@@ -2100,22 +2113,35 @@ export default function App() {
 
   async function handleAddComment(postId: string, text: string, sticker?: string | null) {
     if (!currentUser) return;
-    const target = posts.find((p) => p.id === postId);
+    const target = postsRef.current.find((p) => p.id === postId);
     if (!target) return;
+    const commentId = makeId('c');
     const comment: PostComment = {
-      id: makeId('c'),
+      id: commentId,
       userId: currentUser.id,
       userName: currentUser.name,
-      userAvatar: currentUser.avatar,
+      // Avoid embedding base64 avatars inside post documents (Firestore 1 MiB limit)
+      userAvatar: currentUser.avatar.startsWith('data:') ? '' : currentUser.avatar,
       text: (text || '').trim().slice(0, 500),
       sticker: sticker || null,
       createdAt: Date.now(),
     };
-    const comments = [...target.comments, comment].slice(-200);
-    setPosts((prev) => prev.map((p) => (p.id === postId ? { ...p, comments } : p)));
+    const nextComments = [...target.comments, comment].slice(-200);
+    setPosts((prev) =>
+      prev.map((p) =>
+        p.id === postId ? { ...p, comments: [...p.comments, comment].slice(-200) } : p
+      )
+    );
     try {
-      await updatePostEngagementInFirestore(postId, { comments });
+      await updatePostEngagementInFirestore(postId, { comments: nextComments });
     } catch (err) {
+      setPosts((prev) =>
+        prev.map((p) =>
+          p.id === postId
+            ? { ...p, comments: p.comments.filter((c) => c.id !== commentId) }
+            : p
+        )
+      );
       showToast(formatFirestoreWriteError(err));
     }
   }
@@ -2221,55 +2247,64 @@ export default function App() {
     age: number | null;
     combination: string;
   }) {
-    if (!currentUser) return;
-    let avatar = payload.avatar;
-    let coverPhoto = payload.coverPhoto;
-    if (avatar.startsWith('data:')) {
-      const prepared = await prepareMediaForCloud(
-        `users/${currentUser.id}/avatar`,
-        avatar,
-        'image',
-        320_000
-      );
-      if (!prepared) {
-        throw new Error('Ifoto ya profile ni nini cyane. Ongera uyikore crop cyangwa uhitemo indi.');
-      }
-      avatar = prepared.url;
+    if (!currentUser || savingProfileRef.current) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      throw new Error('No internet connection. Connect and try saving your profile again.');
     }
-    if (coverPhoto && coverPhoto.startsWith('data:')) {
-      const prepared = await prepareMediaForCloud(
-        `users/${currentUser.id}/cover`,
-        coverPhoto,
-        'image',
-        320_000
-      );
-      if (!prepared) {
-        throw new Error('Cover photo ni nini cyane. Ongera uyikore crop cyangwa uhitemo indi.');
-      }
-      coverPhoto = prepared.url;
-    }
-
-    const updated: UserProfile = {
-      ...currentUser,
-      name: payload.name.trim().slice(0, 80) || currentUser.name,
-      username: sanitizeUsername(payload.username, currentUser.username),
-      bio: payload.bio.trim().slice(0, 240),
-      avatar,
-      coverPhoto,
-      age: sanitizeAge(payload.age),
-      combination: sanitizeCombination(payload.combination),
-      lastActive: Date.now(),
-    };
-    setCurrentUser(updated);
-    setCloudUsers((prev) => ({ ...prev, [updated.id]: updated }));
+    savingProfileRef.current = true;
     try {
-      if (auth.currentUser) {
-        await syncUserMetaToFirestore(auth.currentUser, updated.combination || '');
+      let avatar = payload.avatar;
+      let coverPhoto = payload.coverPhoto;
+      if (avatar.startsWith('data:')) {
+        const prepared = await prepareMediaForCloud(
+          `users/${currentUser.id}/avatar`,
+          avatar,
+          'image',
+          260_000
+        );
+        if (!prepared) {
+          throw new Error('Ifoto ya profile ni nini cyane. Ongera uyikore crop cyangwa uhitemo indi.');
+        }
+        avatar = prepared.url;
       }
+      if (coverPhoto && coverPhoto.startsWith('data:')) {
+        const prepared = await prepareMediaForCloud(
+          `users/${currentUser.id}/cover`,
+          coverPhoto,
+          'image',
+          260_000
+        );
+        if (!prepared) {
+          throw new Error('Cover photo ni nini cyane. Ongera uyikore crop cyangwa uhitemo indi.');
+        }
+        coverPhoto = prepared.url;
+      }
+
+      const updated: UserProfile = {
+        ...currentUser,
+        name: payload.name.trim().slice(0, 80) || currentUser.name,
+        username: sanitizeUsername(payload.username, currentUser.username),
+        bio: payload.bio.trim().slice(0, 240),
+        avatar,
+        coverPhoto,
+        age: sanitizeAge(payload.age),
+        combination: sanitizeCombination(payload.combination),
+        lastActive: Date.now(),
+      };
+
+      // Confirm public profile update on Firestore FIRST so UI never shows unsaved state
       await syncPublicProfileToFirestore(updated);
+      if (auth.currentUser) {
+        // Keep private metadata sync best-effort so it never blocks avatar/cover saves
+        await syncUserMetaToFirestore(auth.currentUser, updated.combination || '').catch(() => {});
+      }
+      setCurrentUser(updated);
+      setCloudUsers((prev) => ({ ...prev, [updated.id]: updated }));
       showToast('Profile saved online.');
     } catch (err) {
-      showToast(formatFirestoreWriteError(err));
+      throw new Error(formatFirestoreWriteError(err));
+    } finally {
+      savingProfileRef.current = false;
     }
   }
 
@@ -2287,39 +2322,57 @@ export default function App() {
   }
 
   async function handleConfirmCroppedCover(croppedDataUrl: string) {
-    if (!currentUser) return;
+    if (!currentUser || savingProfileRef.current) return;
     setCoverCropSrc(null);
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      showToast('No internet connection. Connect and try again.');
+      return;
+    }
+    savingProfileRef.current = true;
     try {
       const prepared = await prepareMediaForCloud(
         `users/${currentUser.id}/cover`,
         croppedDataUrl,
         'image',
-        320_000
+        260_000
       );
       if (!prepared) {
         showToast('Cover photo is too large. Try another image.');
         return;
       }
-      const updated: UserProfile = { ...currentUser, coverPhoto: prepared.url };
+      const updated: UserProfile = {
+        ...currentUser,
+        coverPhoto: prepared.url,
+        lastActive: Date.now(),
+      };
+      await syncPublicProfileToFirestore(updated);
       setCurrentUser(updated);
       setCloudUsers((prev) => ({ ...prev, [updated.id]: updated }));
-      await syncPublicProfileToFirestore(updated);
       showToast('Cover photo updated online!');
     } catch (err) {
       showToast(formatFirestoreWriteError(err));
+    } finally {
+      savingProfileRef.current = false;
     }
   }
 
   async function handleDeleteCoverPhoto() {
-    if (!currentUser) return;
-    const updated: UserProfile = { ...currentUser, coverPhoto: null };
-    setCurrentUser(updated);
-    setCloudUsers((prev) => ({ ...prev, [updated.id]: updated }));
+    if (!currentUser || savingProfileRef.current) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      showToast('No internet connection. Connect and try again.');
+      return;
+    }
+    savingProfileRef.current = true;
+    const updated: UserProfile = { ...currentUser, coverPhoto: null, lastActive: Date.now() };
     try {
       await syncPublicProfileToFirestore(updated);
+      setCurrentUser(updated);
+      setCloudUsers((prev) => ({ ...prev, [updated.id]: updated }));
       showToast('Cover photo deleted.');
     } catch (err) {
       showToast(formatFirestoreWriteError(err));
+    } finally {
+      savingProfileRef.current = false;
     }
   }
 
@@ -3237,6 +3290,7 @@ export default function App() {
 
       <CommentsModal
         post={commentPost}
+        users={users}
         onClose={() => setCommentPostId(null)}
         onSubmit={handleAddComment}
       />

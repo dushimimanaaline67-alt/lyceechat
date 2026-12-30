@@ -667,10 +667,15 @@ export function FeedView({
                     <button
                       type="button"
                       onClick={() => onOpenComments(post.id)}
-                      className="p-1 text-slate-700 dark:text-slate-200 hover:text-[#0066FF] tap-bounce"
-                      aria-label="View comments"
+                      className="p-1 inline-flex items-center gap-1 text-slate-700 dark:text-slate-200 hover:text-[#0066FF] tap-bounce"
+                      aria-label={`View ${post.comments.length} comments`}
                     >
                       <MessageCircle className="w-6 h-6" />
+                      {post.comments.length > 0 && (
+                        <span className="text-xs font-semibold tabular-nums">
+                          {post.comments.length}
+                        </span>
+                      )}
                     </button>
                     <button
                       type="button"

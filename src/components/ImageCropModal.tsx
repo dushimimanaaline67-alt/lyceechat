@@ -22,7 +22,7 @@ const COVER_RATIOS: AspectOption[] = [
   { id: '4:3', label: '4:3', value: 4 / 3 },
 ];
 
-const MAX_INLINE_CHARS = 320_000;
+const MAX_INLINE_CHARS = 260_000;
 
 export function ImageCropModal({
   open,
@@ -120,55 +120,61 @@ export function ImageCropModal({
       const effNatH = isQuarterTurn ? img.naturalWidth : img.naturalHeight;
       const coverScale = Math.max(fw / effNatW, fh / effNatH);
 
-      // Export steps so result is always crisp AND guaranteed <= 320 KB for Firestore sync
+      // Export steps so result is always crisp AND guaranteed <= 260 KB for Firestore sync
       const targetSteps: [number, number][] =
         mode === 'avatar'
           ? [
-              [640, 0.86],
-              [512, 0.8],
-              [420, 0.72],
-              [340, 0.64],
-              [260, 0.56],
+              [640, 0.84],
+              [512, 0.78],
+              [420, 0.7],
+              [340, 0.62],
+              [260, 0.54],
+              [200, 0.46],
             ]
           : [
-              [1200, 0.84],
-              [960, 0.76],
-              [800, 0.68],
-              [640, 0.6],
-              [480, 0.52],
+              [1200, 0.82],
+              [960, 0.74],
+              [800, 0.66],
+              [640, 0.58],
+              [480, 0.5],
+              [380, 0.42],
             ];
 
       let best = '';
       for (const [maxW, q] of targetSteps) {
-        const outW = maxW;
-        const outH = Math.max(1, Math.round(outW / activeRatio.value));
-        const ratioToFrame = outW / fw;
+        try {
+          const outW = maxW;
+          const outH = Math.max(1, Math.round(outW / activeRatio.value));
+          const ratioToFrame = outW / fw;
 
-        const canvas = document.createElement('canvas');
-        canvas.width = outW;
-        canvas.height = outH;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) continue;
+          const canvas = document.createElement('canvas');
+          canvas.width = outW;
+          canvas.height = outH;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) continue;
 
-        ctx.fillStyle = '#0B101B';
-        ctx.fillRect(0, 0, outW, outH);
-        ctx.save();
-        ctx.translate(outW / 2 + offsetX * ratioToFrame, outH / 2 + offsetY * ratioToFrame);
-        ctx.rotate(rad);
-        const drawScale = coverScale * zoom * ratioToFrame;
-        ctx.drawImage(
-          img,
-          (-img.naturalWidth * drawScale) / 2,
-          (-img.naturalHeight * drawScale) / 2,
-          img.naturalWidth * drawScale,
-          img.naturalHeight * drawScale
-        );
-        ctx.restore();
+          ctx.fillStyle = '#0B101B';
+          ctx.fillRect(0, 0, outW, outH);
+          ctx.save();
+          ctx.translate(outW / 2 + offsetX * ratioToFrame, outH / 2 + offsetY * ratioToFrame);
+          ctx.rotate(rad);
+          const drawScale = coverScale * zoom * ratioToFrame;
+          ctx.drawImage(
+            img,
+            (-img.naturalWidth * drawScale) / 2,
+            (-img.naturalHeight * drawScale) / 2,
+            img.naturalWidth * drawScale,
+            img.naturalHeight * drawScale
+          );
+          ctx.restore();
 
-        const dataUrl = canvas.toDataURL('image/jpeg', q);
-        best = dataUrl;
-        if (dataUrl.length <= MAX_INLINE_CHARS) {
-          break;
+          const dataUrl = canvas.toDataURL('image/jpeg', q);
+          best = dataUrl;
+          if (dataUrl.length <= MAX_INLINE_CHARS) {
+            break;
+          }
+        } catch {
+          // Try next smaller step
         }
       }
 

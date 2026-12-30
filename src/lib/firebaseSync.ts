@@ -1413,15 +1413,23 @@ export async function ensurePublicProfileExists(user: UserProfile): Promise<void
 
 export async function syncPublicProfileToFirestore(user: UserProfile): Promise<void> {
   const fbUser = auth.currentUser;
-  if (!fbUser || fbUser.uid !== user.id) return;
+  if (!fbUser || fbUser.uid !== user.id) {
+    throw new Error('Please sign in again to save your profile.');
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error('No internet connection. Please connect and try saving your profile again.');
+  }
   const admin = isAdminEmail(fbUser.email) && fbUser.emailVerified;
   const docRef = doc(db, 'publicProfiles', user.id);
   const avatarUrl = safeMediaField(
     user.avatar || (admin ? '/src/assets/images/lycee_avatar_1798283253012.jpg' : '')
   );
-  const coverPhotoUrl = safeMediaField(
-    user.coverPhoto || (admin ? '/src/assets/images/campus_banner_1798283255009.jpg' : '')
-  );
+  const coverPhotoUrl =
+    user.coverPhoto === null
+      ? ''
+      : safeMediaField(
+          user.coverPhoto || (admin ? '/src/assets/images/campus_banner_1798283255009.jpg' : '')
+        );
   const safeName = admin
     ? 'Lycée de Ruhango'
     : (user.name || 'Student').trim().slice(0, 80) || 'Student';
@@ -1466,10 +1474,15 @@ export async function syncPublicProfileToFirestore(user: UserProfile): Promise<v
       { maxRetries: 2, baseDelayMs: 450, timeoutMs: 12_000 }
     );
     lastPresenceWriteMs.set(user.id, now);
+    const verify = await getDocFromServer(docRef).catch(() => null);
+    if (verify && !verify.exists()) {
+      throw new Error('Profile could not be confirmed on the server. Please retry.');
+    }
   } else {
     const existing = snap.data();
     const patch: Record<string, unknown> = {};
     let changed = false;
+    let mediaChanged = false;
 
     if (String(existing.name || '') !== safeName) {
       patch.name = safeName;
@@ -1496,6 +1509,7 @@ export async function syncPublicProfileToFirestore(user: UserProfile): Promise<v
     if (avatarUrl && String(existing.avatarUrl || '') !== avatarUrl) {
       patch.avatarUrl = avatarUrl;
       changed = true;
+      mediaChanged = true;
     } else if (!existing.avatarUrl && user.avatar === '' && existing.avatarUrl !== '') {
       patch.avatarUrl = '';
       changed = true;
@@ -1504,9 +1518,11 @@ export async function syncPublicProfileToFirestore(user: UserProfile): Promise<v
     if (coverPhotoUrl && String(existing.coverPhotoUrl || '') !== coverPhotoUrl) {
       patch.coverPhotoUrl = coverPhotoUrl;
       changed = true;
+      mediaChanged = true;
     } else if (user.coverPhoto === null && String(existing.coverPhotoUrl || '') !== '') {
       patch.coverPhotoUrl = '';
       changed = true;
+      mediaChanged = true;
     }
     if (admin && existing.verified !== true) {
       patch.verified = true;
@@ -1519,8 +1535,27 @@ export async function syncPublicProfileToFirestore(user: UserProfile): Promise<v
 
     patch.lastActiveMs = now;
     patch.updatedAt = serverTimestamp();
-    await updateDoc(docRef, patch);
+    await writeWithBackoff(() => updateDoc(docRef, patch), {
+      maxRetries: 2,
+      baseDelayMs: 450,
+      timeoutMs: 15_000,
+    });
     lastPresenceWriteMs.set(user.id, now);
+    if (mediaChanged) {
+      const verify = await getDocFromServer(docRef).catch(() => null);
+      if (verify?.exists()) {
+        const saved = verify.data();
+        if (patch.avatarUrl !== undefined && String(saved.avatarUrl || '') !== String(patch.avatarUrl)) {
+          throw new Error('Profile photo could not be confirmed on Firebase. Please try again.');
+        }
+        if (
+          patch.coverPhotoUrl !== undefined &&
+          String(saved.coverPhotoUrl || '') !== String(patch.coverPhotoUrl)
+        ) {
+          throw new Error('Cover photo could not be confirmed on Firebase. Please try again.');
+        }
+      }
+    }
   }
 }
 
@@ -1719,20 +1754,36 @@ export async function updatePostEngagementInFirestore(
   }
 ): Promise<void> {
   if (!canWriteFirestore()) {
-    throw new Error('Please verify your email to react or comment.');
+    throw new Error('Please sign in again to react or comment.');
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error('No internet connection. Please connect and try again.');
   }
   const data: Record<string, unknown> = {
     updatedAt: serverTimestamp(),
   };
-  if (patch.likedBy !== undefined) data.likedBy = patch.likedBy.slice(0, 500);
-  if (patch.viewedBy !== undefined) data.viewedBy = patch.viewedBy.slice(0, 500);
-  if (patch.repostedBy !== undefined) data.repostedBy = patch.repostedBy.slice(0, 500);
-  if (patch.bookmarkedBy !== undefined) data.bookmarkedBy = patch.bookmarkedBy.slice(0, 500);
+  if (patch.likedBy !== undefined) data.likedBy = cleanStringList(patch.likedBy, 500);
+  if (patch.viewedBy !== undefined) data.viewedBy = cleanStringList(patch.viewedBy, 500);
+  if (patch.repostedBy !== undefined) data.repostedBy = cleanStringList(patch.repostedBy, 500);
+  if (patch.bookmarkedBy !== undefined) data.bookmarkedBy = cleanStringList(patch.bookmarkedBy, 500);
   if (patch.reactions !== undefined) data.reactions = patch.reactions;
-  if (patch.comments !== undefined) data.comments = patch.comments.slice(-200);
+  if (patch.comments !== undefined) {
+    // Strip inline base64 avatars from comments so post documents never exceed Firestore's 1 MiB limit
+    data.comments = patch.comments.slice(-200).map((c) => ({
+      ...c,
+      userAvatar:
+        typeof c.userAvatar === 'string' && c.userAvatar.startsWith('data:')
+          ? ''
+          : (c.userAvatar || '').slice(0, 600),
+    }));
+  }
   if (patch.poll !== undefined) data.poll = patch.poll;
   if (patch.reposts !== undefined) data.reposts = Math.max(0, Math.round(patch.reposts));
-  await updateDoc(doc(db, 'posts', postId), data);
+  await writeWithBackoff(() => updateDoc(doc(db, 'posts', postId), data), {
+    maxRetries: 2,
+    baseDelayMs: 400,
+    timeoutMs: 12_000,
+  });
 }
 
 export async function togglePostLikeInFirestore(
@@ -1741,12 +1792,19 @@ export async function togglePostLikeInFirestore(
   willLike: boolean
 ): Promise<void> {
   if (!canWriteFirestore() || !userId) {
-    throw new Error('Please verify your email to react or comment.');
+    throw new Error('Please sign in again to like posts.');
   }
-  await updateDoc(doc(db, 'posts', postId), {
-    likedBy: willLike ? arrayUnion(userId) : arrayRemove(userId),
-    updatedAt: serverTimestamp(),
-  });
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error('No internet connection. Please connect and try again.');
+  }
+  await writeWithBackoff(
+    () =>
+      updateDoc(doc(db, 'posts', postId), {
+        likedBy: willLike ? arrayUnion(userId) : arrayRemove(userId),
+        updatedAt: serverTimestamp(),
+      }),
+    { maxRetries: 2, baseDelayMs: 400, timeoutMs: 12_000 }
+  );
 }
 
 export async function togglePostBookmarkInFirestore(

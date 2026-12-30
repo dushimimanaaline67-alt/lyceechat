@@ -366,10 +366,12 @@ export function CreateStoryModal({
 
 export function CommentsModal({
   post,
+  users,
   onClose,
   onSubmit,
 }: {
   post: PostItem | null;
+  users?: Record<string, UserProfile>;
   onClose: () => void;
   onSubmit: (postId: string, text: string, sticker?: string | null) => Promise<void>;
 }) {
@@ -412,16 +414,18 @@ export function CommentsModal({
           {post.comments.length === 0 ? (
             <p className="text-sm text-slate-400 text-center py-6">No comments yet.</p>
           ) : (
-            post.comments.map((c) => (
+            post.comments.map((c) => {
+              const liveUser = users?.[c.userId];
+              return (
               <div
                 key={c.id}
                 className="flex items-start gap-2.5 bg-slate-50 dark:bg-slate-900/70 rounded-2xl px-3.5 py-2.5"
               >
-                <UserAvatar src={c.userAvatar} name={c.userName} size="xs" />
+                <UserAvatar src={liveUser?.avatar || c.userAvatar} name={liveUser?.name || c.userName} size="xs" />
                 <div className="min-w-0 flex-1">
                   <div className="flex items-baseline justify-between gap-2">
                     <span className="text-xs font-semibold text-slate-900 dark:text-white">
-                      {c.userName}
+                      {liveUser?.name || c.userName}
                     </span>
                     <span className="text-[10px] text-slate-400 tabular-nums">
                       {timeAgo(c.createdAt)}
@@ -438,7 +442,8 @@ export function CommentsModal({
                   )}
                 </div>
               </div>
-            ))
+              );
+            })
           )}
         </div>
 
@@ -762,7 +767,8 @@ export function PostViewerModal({
               <Repeat2 className="w-3.5 h-3.5" />
               {Math.max(post.reposts || 0, post.repostedBy?.length || 0)} reposts
             </span>
-            <span>{post.likedBy.length} likes</span>
+            <span>{post.likedBy.length} {post.likedBy.length === 1 ? 'like' : 'likes'}</span>
+            <span>{post.comments.length} {post.comments.length === 1 ? 'comment' : 'comments'}</span>
           </div>
 
           <div className="flex flex-wrap gap-1.5">
@@ -847,6 +853,7 @@ export function EditProfileModal({
   const [combination, setCombination] = useState(user.combination || '');
   const [currentPw, setCurrentPw] = useState('');
   const [newPw, setNewPw] = useState('');
+  const [saving, setSaving] = useState(false);
   const [cropDraft, setCropDraft] = useState<{ src: string; mode: CropMode } | null>(null);
 
   useEffect(() => {
@@ -858,6 +865,7 @@ export function EditProfileModal({
     setCoverPhoto(user.coverPhoto || null);
     setAge(user.age ? String(user.age) : '');
     setCombination(user.combination || '');
+    setSaving(false);
     setCropDraft(null);
   }, [open, user.id]);
 
@@ -895,6 +903,8 @@ export function EditProfileModal({
 
   async function handleProfileSubmit(e: FormEvent) {
     e.preventDefault();
+    if (saving) return;
+    setSaving(true);
     try {
       await onSaveProfile({
         name: name.trim(),
@@ -908,6 +918,8 @@ export function EditProfileModal({
       onClose();
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Failed to update profile.');
+    } finally {
+      setSaving(false);
     }
   }
 
@@ -1029,9 +1041,10 @@ export function EditProfileModal({
             />
             <button
               type="submit"
-              className="w-full py-2.5 rounded-xl bg-[#0066FF] hover:bg-[#1D4ED8] text-white font-semibold text-sm tap-bounce"
+              disabled={saving}
+              className="w-full py-2.5 rounded-xl bg-[#0066FF] hover:bg-[#1D4ED8] disabled:opacity-60 text-white font-semibold text-sm tap-bounce"
             >
-              Save Profile
+              {saving ? 'Saving to Firebase...' : 'Save Profile'}
             </button>
           </form>
 
