@@ -113,21 +113,18 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
-export async function authFetch(
-  input: string,
-  init: RequestInit = {}
-): Promise<Response> {
-  const user = auth.currentUser;
-  if (!user) {
-    throw new Error('Please sign in to continue.');
+async function testConnection() {
+  try {
+    await getDocFromServer(doc(db, 'test', 'connection'));
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
+      console.error('Please check your Firebase configuration.');
+    }
   }
-  const token = await user.getIdToken();
-  const headers = new Headers(init.headers || {});
-  headers.set('Authorization', `Bearer ${token}`);
-  if (init.body && !headers.has('Content-Type')) {
-    headers.set('Content-Type', 'application/json');
-  }
-  return fetch(input, { ...init, headers });
+}
+
+if (typeof window !== 'undefined') {
+  testConnection();
 }
 
 export async function signInWithEmail(email: string, password: string): Promise<User> {
@@ -272,20 +269,45 @@ export async function syncUserMetaToFirestore(
     return inflight;
   }
 
+  const path = `users/${user.uid}`;
+  const ref = doc(db, 'users', user.uid);
   const run = (async () => {
     try {
-      await authFetch('/api/sql/profiles/ensure', {
-        method: 'POST',
-        body: JSON.stringify({
-          name: displayName,
+      const existing = await getDocFromServer(ref).catch(() => getDoc(ref));
+      if (!existing.exists()) {
+        await setDoc(ref, {
+          uid: user.uid,
+          displayName,
           email: user.email,
           combination: safeCombo,
-          avatar: user.photoURL || '',
-        }),
-      });
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        const data = existing.data();
+        const prevName = String(data.displayName || '');
+        const prevCombo = String(data.combination || '');
+        if (prevName === displayName && prevCombo === safeCombo) {
+          lastSyncedUserMeta.set(user.uid, { displayName, combination: safeCombo });
+          return;
+        }
+        const patch: Record<string, unknown> = { updatedAt: serverTimestamp() };
+        if (prevName !== displayName) patch.displayName = displayName;
+        if (prevCombo !== safeCombo) patch.combination = safeCombo;
+        await updateDoc(ref, patch);
+      }
       lastSyncedUserMeta.set(user.uid, { displayName, combination: safeCombo });
     } catch (error) {
-      console.warn('Could not sync user metadata to PostgreSQL:', error);
+      const code = (error as { code?: string })?.code || '';
+      if (code === 'resource-exhausted') {
+        console.warn('Firestore quota exceeded while syncing user metadata.');
+        return;
+      }
+      if (code === 'permission-denied' || code === 'unauthenticated') {
+        console.warn('Could not sync user metadata:', code);
+        return;
+      }
+      handleFirestoreError(error, OperationType.WRITE, path);
     } finally {
       inflightSyncUserMeta.delete(user.uid);
     }
